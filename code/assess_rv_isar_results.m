@@ -24,6 +24,7 @@ assessCfg = struct( ...
     'rvPulseIndex',      1, ...         % RV 评估脉冲索引
     'expectedPeakCount', 4, ...         % ISAR 散射点评估期望亮点数
     'resolutionMethod',  "linear", ...  % 3dB 宽度计算方法
+    'crossRangeProjectionMode', "effectiveLos", ... % "effectiveLos" 使用 LOS 投影角速度；"ignoreLosProjection" 使用三维角速度模长
     'printSummary',      true);         % 是否向命令行打印各评估表
 
 saveOptsBase = struct('enable', enableSave, 'dir', saveDir, 'format', saveFormat);

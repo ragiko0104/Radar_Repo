@@ -11,6 +11,8 @@ function [fig, savedPath] = plot_isar_images(isarResOrPost, plotCfg, saveOpts)
 %   plotCfg       - (可选) 1×1 struct，绘图配置项：
 %     .targetIndices   1×K double，待绘制的目标索引（默认全部目标 1:N）
 %     .dynamicRangeDb  1×1 double，dB 显示动态范围（默认 30，对应 CLimDb=[-30, 0]）
+%     .crossRangeProjectionMode  char/string，方位轴以 LOS 投影角速度定标（默认 "effectiveLos"）；
+%                      "ignoreLosProjection" 改用三维角速度模长缩放方位轴
 %     .colormap        char/string，色图名（默认 'turbo'）
 %     .showColorbar    1×1 logical，是否显示色标（默认 true）
 %     .visible         char/string，图窗可见性 'on'（默认）或 'off'
@@ -44,13 +46,13 @@ dynRangeDb   = double(get_cfg(plotCfg, 'dynamicRangeDb', 30));
 cmapName     = char(string(get_cfg(plotCfg, 'colormap', 'turbo')));
 showColorbar = logical(get_cfg(plotCfg, 'showColorbar', true));
 figVisible   = char(string(get_cfg(plotCfg, 'visible', 'on')));
+projMode     = get_cfg(plotCfg, 'crossRangeProjectionMode', []);
 
-imgs       = post.image(idx);
-rangeAxes  = post.rangeAxisM(idx);
-crossAxes  = post.crossAxisM(idx);
+crossAxes  = cell(size(idx));
 titles     = strings(1, numel(idx));
 for k = 1:numel(idx)
     tIdx = idx(k);
+    crossAxes{k} = isar_resolve_cross_axis(isarResOrPost, tIdx, projMode);
     if ~isempty(priorRanges) && numel(priorRanges) >= tIdx
         titles(k) = sprintf('Target %d, R_{prior}=%.1f m, valid=%d', ...
             tIdx, priorRanges(tIdx), post.valid(tIdx));
@@ -60,7 +62,7 @@ for k = 1:numel(idx)
 end
 
 % radar.ISAR_imaging 已完成第 1 维 fftshift，此处 ApplyFftshiftDim1 设为 false
-fig = plotting.draw_isar_img(imgs, rangeAxes, crossAxes, ...
+fig = plotting.draw_isar_img(post.image(idx), post.rangeAxisM(idx), crossAxes, ...
     'Visible',           figVisible, ...
     'ApplyFftshiftDim1', false, ...
     'NormalizeDb',       true, ...

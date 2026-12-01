@@ -12,11 +12,13 @@ function [detail, summaryTbl, savedPath] = assess_isar_scatterers(isarResOrPost,
 %     .expectedPeakCount  1×1 或 1×K double，期望强亮点数（默认 4）
 %     .resolutionMethod   char/string，3dB 宽度计算方法（默认 "linear"）
 %     .resolutionConfig   1×1 struct，透传给 ResolutionConfig
+%     .crossRangeProjectionMode  char/string，方位定标模式。"effectiveLos"（默认）使用
+%                         LOS 投影角速度，"ignoreLosProjection" 使用三维角速度模长
 %     .printSummary       1×1 logical，是否打印汇总表（默认 false）
 %   saveOpts      - (可选) 1×1 struct，保存配置（enable/dir/fileName/format，默认不保存）
 %
 % 输出参数：
-%   detail     - K×1 struct，radar.assess_isar_scatterer_resolution 返回的逐目标明细
+%   detail     - K×1 struct，含逐目标散射点明细、targetIndex 和规范化的 crossRangeProjectionMode
 %   summaryTbl - K×5 table，逐目标期望/实测亮点数及距离/方位 3dB 均值分辨率汇总表
 %   savedPath  - 1×1 string，表格导出路径（未保存时为 ""）
 
@@ -55,6 +57,10 @@ if isfield(assessCfg, 'resolutionConfig') && isstruct(assessCfg.resolutionConfig
     resCfg = assessCfg.resolutionConfig;
 end
 printSummary = isfield(assessCfg, 'printSummary') && logical(assessCfg.printSummary);
+projMode = [];
+if isfield(assessCfg, 'crossRangeProjectionMode')
+    projMode = assessCfg.crossRangeProjectionMode;
+end
 
 scatOpts = struct( ...
     'ResolutionMethod', resMethod, ...
@@ -69,10 +75,12 @@ crossResMean  = nan(nEval, 1);
 
 for k = 1:nEval
     tIdx = idx(k);
+    [crossAxis, ~, resolvedMode] = isar_resolve_cross_axis(isarResOrPost, tIdx, projMode);
     q = radar.assess_isar_scatterer_resolution( ...
-        post.image{tIdx}, post.rangeAxisM{tIdx}, post.crossAxisM{tIdx}, ...
+        post.image{tIdx}, post.rangeAxisM{tIdx}, crossAxis, ...
         expectedPeaks(k), scatOpts);
     q.targetIndex    = tIdx;
+    q.crossRangeProjectionMode = resolvedMode;
     detailCells{k}   = q;
     detectedCount(k) = q.detectedPeakCount;
     rangeResMean(k)  = q.summary.range3dBMean;
