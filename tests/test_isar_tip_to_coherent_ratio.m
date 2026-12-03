@@ -1,8 +1,12 @@
 function test_isar_tip_to_coherent_ratio()
-%TEST_ISAR_TIP_TO_COHERENT_RATIO Behaviour of the tip/coherent-energy ratio.
-%   The denominator is the coherent total field, so the ratio is not bounded
-%   by one and must not be clamped; a zero denominator yields NaN plus an
-%   explicit invalid marker. The quantity is diagnostic only.
+%TEST_ISAR_TIP_TO_COHERENT_RATIO 验证锥尖与相干总场能量比及其诊断调用位置。
+%
+% 功能说明：
+%   检查相消时大于 1 的比值、零分母的无效标记、输入校验及计算核赋值位置。
+% 输入参数：
+%   无。
+% 输出参数：
+%   无；断言失败时抛出异常。
 
 root = fileparts(fileparts(mfilename('fullpath')));
 addpath(fullfile(root, 'functions'));
@@ -54,7 +58,10 @@ end
 assert(threw, 'A gate outside the range axis must be rejected.');
 
 % ---- 5. the diagnostic must not feed gating, tracks or the decision
-txt = fileread(fullfile(root, 'experiments', 'isar_chain_identify_ch1.m'));
+wrapper = fileread(fullfile(root, 'experiments', 'isar_chain_identify_ch1.m'));
+assert(~contains(wrapper, 'isar_tip_to_coherent_ratio'), ...
+    'The experiment wrapper must delegate the diagnostic to the computation.');
+txt = fileread(fullfile(root, 'functions', 'md_ca_run_chain.m'));
 hits = numel(regexp(txt, 'isar_tip_to_coherent_ratio', 'start'));
 assert(hits == 1, ['The ratio must appear once, as a reporting call; found ' ...
     '%d occurrences.'], hits);

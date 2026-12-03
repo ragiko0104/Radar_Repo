@@ -10,7 +10,7 @@ end
 projectRoot = fileparts(fileparts(mfilename('fullpath')));
 
 % 1. Add MD_ZT folders
-subdirs = {'code', 'functions', 'experiments', 'tests'};
+subdirs = {'config', 'code', 'functions', 'experiments', 'tests'};
 for idx = 1:numel(subdirs)
     sub = fullfile(projectRoot, subdirs{idx});
     if exist(sub, 'dir') == 7

@@ -1,14 +1,21 @@
 function result=run_isar_tip_motion_retest(options)
-%RUN_ISAR_TIP_MOTION_RETEST Per-scene native-RF tip analysis and stage gate.
-% Stage 2/3 cannot start unless stage 1 has finished and its tip-position
-% sampling audit passes. A spin Euler factor is not a tip motion frequency.
+%RUN_ISAR_TIP_MOTION_RETEST 按三阶段采样门控运行锥尖微动复测。
+%
+% 功能说明：
+%   保留逐场景断点、采样审计、相似度与图件清单，再合并所有已完成组。
+% 输入参数：
+%   options - 可选，标量 struct，Groups 默认 [1 2]，第三组使用 ThirdConingHalfAnglesDeg
+%             与 ThirdSwingAmplitudesDeg (°)，另支持 NativeWorkers 和 OutputDirectory。
+% 输出参数：
+%   result - 标量 struct，含运行状态、汇总表、图件清单与导出目录。
+
 if nargin<1,options=struct();end
 root=fileparts(fileparts(mfilename('fullpath')));
 [~,~,~,template]=isar_grid_setup();
 out=char(opt(options,'OutputDirectory',fullfile(root,'results','isar_tip_motion_retest_20261020')));
 if ~isfolder(out),mkdir(out);end
 groups=opt(options,'Groups',[1 2]);assert(issorted(groups));
-summary=table();manifest=table();status="COMPLETE_REQUESTED_GROUPS";
+status="COMPLETE_REQUESTED_GROUPS";
 for group=groups
     gateFile=fullfile(out,'first_group_sampling_gate.csv');
     if group>1
@@ -26,8 +33,7 @@ for group=groups
         'NativeWorkers',opt(options,'NativeWorkers',8),'DurationSec',5, ...
         'SavedDopplerHalfSpanHz',250,'GenerateFigures',false,'Resume',true, ...
         'CaseCompletedFcn',@(one) render_completed_scene(one,groupOut)));
-    [stats,images]=finish_group(groupOut);
-    summary=[summary;stats];manifest=[manifest;images]; %#ok<AGROW>
+    finish_group(cases,groupOut);
     if group==1
         gate=audit_first_group(cases,groupOut);
         writetable(gate,gateFile);
@@ -84,8 +90,7 @@ end
 end
 end
 
-function [summary,manifest]=finish_group(out)
-d=load(fullfile(out,'summary.mat'),'result');cases=d.result.cases;
+function finish_group(cases,out)
 summary=table();manifest=table();audit=table();
 for ci=1:height(cases)
     q=cases(ci,:);data=load(fullfile(out,q.caseId+"_tip_result.mat"),'one');one=data.one;
@@ -118,46 +123,16 @@ writetable(manifest,fullfile(out,'scene_figures.csv'));
 writetable(audit,fullfile(out,'scene_coupling_audit.csv'));
 end
 
-function names=render_scene(one,out,rho)
-q=one.scene;X=one.tracks;G=one.truth;
-names=[string(fullfile(out,q.caseId+"_colour_3s.png")), ...
-    string(fullfile(out,q.caseId+"_comparison_3s.png"))];
-if all(isfile(names)),return;end
-take=X.receiveMidpointSec<=3;dense=G.slowTimeSec<=3;
-colours=turbo(256);span=max(50,25*ceil((max(abs([G.tipPhysicalDopplerHz;X.extractedTipPeakHz]))+25)/25));
-span=min(span,250);tick=25;if span>100,tick=50;end
-top=sprintf('自旋 %g Hz，进动 %g Hz，半锥角 %g°', ...
-    q.spinFrequencyHz,q.precessionFrequencyHz,q.precessionHalfAngleDeg);
-if q.swingAmplitudeDeg>0
-    top={top,sprintf('固定Z轴摆动 ±%g°，%g Hz',q.swingAmplitudeDeg,q.swingFrequencyHz)};
-end
-for kind=1:2
-    if kind==1
-        names(1)=isar_tip_colour_overlay(one,out,rho);
-        continue;
-    end
-    fig=figure('Visible','off','Color','w','Position',[30 30 1440 1100]);
-    layout=tiledlayout(fig,1,1,'Padding','compact');ax=nexttile(layout);hold(ax,'on');
-        coupling=-4*6e13*(3400+100*G.slowTimeSec).*G.tipRelativeCentreRangeM/(3e8)^2;
-        h1=plot(ax,G.slowTimeSec(dense),G.tipPhysicalDopplerHz(dense),'k-','LineWidth',2);
-        h2=plot(ax,G.slowTimeSec(dense),G.tipPhysicalDopplerHz(dense)+coupling(dense), ...
-            '--','Color',[.05 .35 .75],'LineWidth',2);
-        h3=plot(ax,X.receiveMidpointSec(take),X.extractedTipPeakHz(take), ...
-            'o','Color',[.82 .12 .12],'LineWidth',1.5,'MarkerSize',8);
-        legend(ax,[h1 h2 h3],{'物理理论','理论＋耦合近似','处理峰值'}, ...
-            'Location','southoutside','Orientation','horizontal','FontSize',30, ...
-            'FontName','Microsoft YaHei');grid(ax,'on');
-        suffix="comparison_3s";subtitleText=sprintf('零时延 Pearson r = %.6f（s，Hz）',rho);
-    xlim(ax,[0 3]);xticks(ax,0:.5:3);ylim(ax,[-span span]);yticks(ax,-span:tick:span);
-    title(ax,top,'FontSize',30,'FontWeight','normal','FontName','Microsoft YaHei');
-    subtitle(ax,subtitleText,'FontSize',30,'FontName','Microsoft YaHei');
-    ax.FontSize=30;ax.FontName='Microsoft YaHei';ax.LineWidth=1.2;ax.TickDir='out';
-    ax.XLabel.String='';ax.YLabel.String='';set(findall(fig,'Type','text'),'FontSize',30);
-    fonts=arrayfun(@(h) double(h.FontSize),findall(fig,'-property','FontSize'));
-    assert(all(abs(fonts-30)<1e-9)&&isempty(ax.XLabel.String)&&isempty(ax.YLabel.String));
-    stem=q.caseId+"_"+suffix;names(kind)=string(fullfile(out,stem+".png"));
-    savefig(fig,fullfile(out,stem+".fig"));exportgraphics(fig,names(kind),'Resolution',120);close(fig);
-end
+function names = render_scene(one, out, rho)
+stem = fullfile(out, one.scene.caseId);
+names = [stem+"_colour_3s.png", stem+"_comparison_3s.png"];
+if all(isfile(names)), return; end
+saveOpts = struct('enable',true,'dir',out,'dpi',120,'saveFig',true);
+plotOpts = struct('visible','off','rho',rho);
+[fig, ~, ~, names(1)] = plot_md_tip_colour_overlay(one, rho, plotOpts, saveOpts);
+close(fig);
+[fig, names(2)] = plot_md_tip_comparison(one, plotOpts, saveOpts);
+close(fig);
 end
 
 function gate=audit_first_group(cases,out)
