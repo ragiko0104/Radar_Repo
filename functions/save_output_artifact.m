@@ -84,7 +84,7 @@ if kind == "figure"
     end
 else
     if strcmp(fmt, 'mat')
-        resultTable = artifact; %#ok<NASGU>
+        resultTable = artifact; 
         save(fullPath, 'resultTable');
     else
         writetable(artifact, fullPath);

@@ -1,11 +1,24 @@
 function [H,refs,audit]=isarpath_synthesize_profiles(target,sensor,cfg,prior,t,p)
-%ISARPATH_SYNTHESIZE_PROFILES Stream the actual original ISARpath frontend.
-% The target RF is synthesized by radar.echo_generate_target_lfm at 1 GHz.
-% Separate CV/CA centre-only reference RF uses prior parameters exclusively.
-% Every row passes unchanged radar.lfm_local_reference_beat (fold, filtering,
-% positive branch, resample, fast-time DC). Only small cropped HRRPs survive.
-% Four diagnostic point channels are summed AFTER this real-linear frontend.
-% A direct mixed-scene row checks this equivalence on the first pulse.
+%ISARPATH_SYNTHESIZE_PROFILES 逐脉冲合成目标与 CV/CA 先验参考的距离像。
+%
+% 功能说明：
+%   四点模型分别去斜后相干求和。RCS 模型通过 rcs_generate_isar_beat
+%   在单发射频缓冲中完成去斜与抽取。两者共用时域截窗与距离像处理。
+%
+% 输入参数：
+%   target - 四散射点目标或 metadata.rcs.enabled 为真的 RCS 目标，可为空。
+%   sensor, cfg - 雷达状态与 ISAR 波形配置，采样率单位 Hz，时长单位 s。
+%   prior - 单目标距离、速度、加速度先验及本振起点 loStartSec (s)。
+%   t, p - np 个脉冲的绝对慢时间 (s) 与 isarpath_settings 后处理参数。
+%
+% 输出参数：
+%   H - np×p.hrrfBins×5 复距离像，首通道为总场，后四通道为隔离点。
+%   refs - np×p.hrrfBins×2 复距离像，依次为 CV、CA，关闭先验时为零。
+%   audit - 合成诊断，hasIsolatedChannels 指示隔离点通道是否有效。
+hasTarget=~isempty(target);
+isRcs=hasTarget && isstruct(target) && isfield(target,'metadata') && ...
+    isfield(target.metadata,'rcs') && isfield(target.metadata.rcs,'enabled') && ...
+    logical(target.metadata.rcs.enabled);
 if isfield(cfg,'nativeWorkers')&&cfg.nativeWorkers>1&&numel(t)>1
     pool=gcp('nocreate');if isempty(pool),pool=parpool('Processes',cfg.nativeWorkers);end
     assert(~isa(pool,'parallel.ThreadPool'),'The library resample MEX requires process workers.');
@@ -17,25 +30,62 @@ if isfield(cfg,'nativeWorkers')&&cfg.nativeWorkers>1&&numel(t)>1
     end
     H=complex(zeros(numel(t),p.hrrfBins,5));refs=complex(zeros(numel(t),p.hrrfBins,2));
     audit=[];
+    if isRcs, pulseMeta=cell(numel(t),1); end
     for j=1:numel(t)
         [index,h,r,a]=fetchNext(futures);H(index,:,:)=h;refs(index,:,:)=r;
+        if isRcs, pulseMeta{index}=a.rcsMeta; end
         if isempty(audit),audit=a;
         else
             audit.coherentSumError=max(audit.coherentSumError,a.coherentSumError);
             audit.maximumRawBeatHz=max(audit.maximumRawBeatHz,a.maximumRawBeatHz);
         end
     end
+    if isRcs
+        % fetchNext 按完成顺序返回，逐发诊断按输入慢时间排列。
+        meta=vertcat(pulseMeta{:});
+        audit.rcsMeta.phiDegPerPulse=vertcat(meta.phiDegPerPulse);
+        audit.rcsMeta.rangeMPerPulse=vertcat(meta.rangeMPerPulse);
+        audit.rcsMeta.velocityMpsPerPulse=vertcat(meta.velocityMpsPerPulse);
+    end
     audit.generatedPulseCount=numel(t);return
 end
 if isfield(cfg,'workerThreadLimit'),maxNumCompThreads(cfg.workerThreadLimit);end
-tf=(0:round(cfg.fs*cfg.T)-1)/cfg.fs;np=numel(t);hasTarget=~isempty(target);
+np=numel(t);
 verifySceneSum=~isfield(prior,'verifySceneSum')||prior.verifySceneSum;
 nModel=2;
 if isfield(cfg,'generatePriorWaveform')&&~cfg.generatePriorWaveform,nModel=0;end
 H=complex(zeros(np,p.hrrfBins,5));refs=complex(zeros(np,p.hrrfBins,2));
 audit=struct('coherentSumError',0,'referenceQuantizationSec',NaN,'generatedPulseCount',np, ...
     'rfSampleRateHz',cfg.fs,'ifSampleRateHz',cfg.fs_scope,'recordLengthSec',cfg.T, ...
-    'motionCompensatedDuringGeneration',false,'maximumRawBeatHz',0);
+    'motionCompensatedDuringGeneration',false,'maximumRawBeatHz',0, ...
+    'hasIsolatedChannels',hasTarget && ~isRcs);
+beatOptions=struct('Mode','ANALYTIC_IF','RemoveMirrorFrequency',true, ...
+    'RemoveSamplingAlias',true,'RemoveTimeOverlapCrosstalk',true,'RemoveDc',true, ...
+    'LowpassCenterHz',cfg.fs_scope/4,'LowpassBandwidthHz',cfg.fs_scope/2, ...
+    'FilterSuppressionDb',120,'ReturnPerTarget',false);
+if isRcs
+    cfg.Na=np;
+    cfg.kr=(cfg.fH-cfg.fL)/cfg.Tr;
+    if ~isfield(cfg,'echoMode'), cfg.echoMode="fastTimeExact"; end
+    miniScene=struct('cfg',cfg,'nTargets',1,'fsHighHz',cfg.fs,'fsScopeHz',cfg.fs_scope, ...
+        'NHigh',round(cfg.T*cfg.fs),'NScope',round(cfg.T*cfg.fs_scope),'pulseTimeSec',t(:), ...
+        'referenceStartTimeSec',prior.loStartSec,'tauTxSec',0,'tauRefSec',0, ...
+        'radarState',sensor,'dechirpOptions',beatOptions);
+    [beatTotal,beatMeta]=rcs_generate_isar_beat(target,miniScene,1,ones(1,np),miniScene.dechirpOptions);
+    segment=isarpath_extract_segment(beatTotal,cfg,prior,t(:),p);clear beatTotal
+    H(:,:,1)=isarpath_range_profiles(segment,cfg,prior,t(:),p);clear segment
+    loSec=round(prior.loStartSec*cfg.fs)/cfg.fs;
+    audit.referenceQuantizationSec=loSec-prior.loStartSec;
+    audit.rfSampleRateHz=beatMeta.rfSampleRateHz;
+    audit.rcsMeta=beatMeta;
+    audit.maximumRawBeatHz=rcs_maximum_raw_beat_hz(beatMeta,cfg,loSec);
+    if nModel>0
+        % 空目标入口只合成先验波形，保证 CV/CA 与散射点路径使用同一实现。
+        [~,refs]=isarpath_synthesize_profiles([],sensor,cfg,prior,t,p);
+    end
+    return
+end
+tf=(0:round(cfg.fs*cfg.T)-1)/cfg.fs;
 if hasTarget
     provider=target;provider.groupId=(1:4)';provider.groupKeys=["P1";"P2";"P3";"P4"];provider.groupNames=provider.groupKeys;
     % Auto-gating asks only for centre position. Computing full 3-D attitude
@@ -50,10 +100,6 @@ options=struct('Mode','fastTimeExact','ReturnGroups',true,'ReturnPerTarget',fals
     'AutoFastTimeGate',true,'FastTimeChunkSize',32768,'ScattererChunkSize',4);
 beatRequest=struct('fastTimeSec',tf,'referenceStartTimeSec',prior.loStartSec, ...
     'f0Hz',cfg.fL,'f1Hz',cfg.fH,'pulseWidthSec',cfg.Tr,'referenceDelaySec',0,'outputSampleRateHz',cfg.fs_scope);
-beatOptions=struct('Mode','ANALYTIC_IF','RemoveMirrorFrequency',true, ...
-    'RemoveSamplingAlias',true,'RemoveTimeOverlapCrosstalk',true,'RemoveDc',true, ...
-    'LowpassCenterHz',cfg.fs_scope/4,'LowpassBandwidthHz',cfg.fs_scope/2, ...
-    'FilterSuppressionDb',120,'ReturnPerTarget',false);
 for j=1:np
     nch=nModel+4*hasTarget+double(hasTarget&&j==1&&verifySceneSum);
     rf=complex(zeros(nch,numel(tf)));first=1;
@@ -127,4 +173,36 @@ end
             'position_I',cached.position_I(indices,:,column),'velocity_I',cached.velocity_I(indices,:,column), ...
             'rangeRateMps',cached.rangeRateMps(indices,column),'dopplerHz',cached.dopplerHz(indices,column));
     end
+end
+
+function peakHz=rcs_maximum_raw_beat_hz(meta,cfg,loSec)
+%RCS_MAXIMUM_RAW_BEAT_HZ 估算各脉冲中心回波在有效本振交集内的最大绝对拍频。
+%
+% 功能说明：
+%   echo_generate_rcs_lfm 的接收相位取自发射时刻 scale*(t-arrival)。
+%   本振和接收瞬时频率之差在交集内为仿射函数，只需检查首末射频样点。
+%
+% 输入参数：
+%   meta, cfg - 逐发 RCS 运动元数据与波形配置。loSec - 量化本振起点 (s)。
+%
+% 输出参数：
+%   peakHz - 所有脉冲中心回波的最大绝对拍频 (Hz)，无交集时为零。
+v = meta.velocityMpsPerPulse;
+c = cfg.propagationSpeed;
+arrivalSec = 2 * meta.rangeMPerPulse ./ (c - v);
+scale = ones(size(v));
+if ~strcmpi(meta.intraPulseModel,'FROZEN')
+    scale = (c - v) ./ (c + v);
+end
+fs = meta.rfSampleRateHz;
+first = ceil(max(arrivalSec,loSec) * fs);
+recordSamples = round(cfg.T*cfg.fs_scope) * round(fs/cfg.fs_scope);
+loEnd = min(ceil(loSec*fs + cfg.Tr*fs), recordSamples);
+last = min(ceil((arrivalSec + cfg.Tr./scale) * fs), loEnd) - 1;
+active = first <= last;
+offsetSec = [first(active),last(active)] / fs - arrivalSec(active);
+scale = scale(active);
+beatAtArrivalHz = cfg.kr * (arrivalSec(active) - loSec) + (1-scale) * cfg.fL;
+rawHz = beatAtArrivalHz + cfg.kr * (1-scale.^2) .* offsetSec;
+peakHz = max([0; abs(rawHz(:))]);
 end

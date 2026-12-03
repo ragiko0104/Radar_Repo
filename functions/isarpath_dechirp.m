@@ -50,8 +50,12 @@ if nargin >= 3 && ~isempty(options)
     end
 end
 
-[isarBeat, isarBeatInfo] = radar.lfm_local_reference_beat( ...
-    isarTargetEcho, beatRequest, beatOptions);
+if isfield(isarEcho.perTarget,'isRcsDeferred') && any([isarEcho.perTarget.isRcsDeferred])
+    [isarBeat, isarBeatInfo] = dechirp_mixed(isarEcho.perTarget, isarScene, beatRequest, beatOptions);
+else
+    [isarBeat, isarBeatInfo] = radar.lfm_local_reference_beat( ...
+        isarTargetEcho, beatRequest, beatOptions);
+end
 
 if ~isfield(isarBeat, 'perTarget') || numel(isarBeat.perTarget) ~= nTarget
     error('RadarProject:ISARPerTargetBeatMissing', ...
@@ -69,5 +73,35 @@ if abs(isarBeat.sampleRateHz - isarScene.fsScopeHz) > ...
     error('RadarProject:ISARBeatSampleRateMismatch', ...
         '拍频采样率 %.12g Hz 与配置的 fs_scope %.12g Hz 不一致。', ...
         isarBeat.sampleRateHz, isarScene.fsScopeHz);
+end
+end
+
+function [beat, info] = dechirp_mixed(entries, scene, request, opts)
+n = scene.nTargets;
+beat = struct('total',complex(zeros(scene.cfg.Na,scene.NScope)), ...
+    'perTarget',repmat(struct('signal',[]),n,1), 'sampleRateHz',scene.fsScopeHz, ...
+    'fastTimeSec',(0:scene.NScope-1)/scene.fsScopeHz);
+info = struct('targetCount',n, 'pulseCount',scene.cfg.Na, 'outputFastTimeCount',scene.NScope, ...
+    'outputSampleRateHz',scene.fsScopeHz, 'mode',string(opts.Mode), 'highRateBeatRetained',false);
+info.perTarget = cell(n,1);
+for idx = 1:n
+    if entries(idx).isRcsDeferred
+        pulseScene = scene;
+        pulseScene.cfg.echoMode = entries(idx).echoMode;
+        [row, info.perTarget{idx}] = rcs_generate_isar_beat(scene.targetsISAR(idx), ...
+            pulseScene, idx, entries(idx).targetAmplitude, opts);
+    else
+        refs = idx;
+        if ~opts.RemoveTimeOverlapCrosstalk, refs = 1:n; end
+        row = complex(zeros(scene.cfg.Na,scene.NScope));
+        for ref = refs
+            request.referenceStartTimeSec = scene.referenceStartTimeSec(ref);
+            [part, info.perTarget{idx}] = radar.lfm_local_reference_beat( ...
+                {entries(idx).total}, request, opts);
+            row = row + part.total ./ n;
+        end
+    end
+    beat.perTarget(idx).signal = row;
+    beat.total = beat.total + row;
 end
 end

@@ -1,0 +1,236 @@
+function capture = hil_dso_capture(dsoConn, hilCfg, options)
+%HIL_DSO_CAPTURE 分段读取 UXR 的实数 WORD 波形并按实测波形头定标。
+%
+% 功能说明：
+%   配置采集或停止面板上的当前记录，锁定同一帧后以 1 为首点读取各块。
+%   逐块校验 IEEE 488.2 长度、字节序和终止符，复用缓冲区还原电压。
+%
+% 输入参数：
+%   dsoConn - 1×1 struct，hil_dso_connect 的返回值。
+%   hilCfg  - 1×1 struct，dso 含通道、采样率 (Hz)、采集时长 (s)、触发
+%             和读块点数。空时长默认所选波形 Na×Ta 加 10% 护卫余量。
+%   options - 可选标量结构。configureInstrument 默认 true；false 时停止并
+%             读取面板记录。saveMatPath 默认空，仅显式给定时保存 capture。
+%
+% 输出参数：
+%   capture - 1×1 struct，voltageV 为 N×1 single (V)，sampleRateHz、xinc、
+%             timeOriginSec 源自 preamble。第 k 点时刻为 timeOriginSec +
+%             (k-1)*xinc (s)。另含 channel、triggerSource、capturedAt 和
+%             scpiLog。面板模式回读当前边沿源，其他触发模式标记为 unknown。
+
+if nargin < 3 || isempty(options)
+    options = struct();
+end
+validateattributes(options,{'struct'},{'scalar'});
+configure = true;
+if isfield(options,'configureInstrument')
+    validateattributes(options.configureInstrument,{'logical','numeric'},{'scalar','binary'});
+    configure = logical(options.configureInstrument);
+end
+savePath = "";
+if isfield(options,'saveMatPath') && ~isempty(options.saveMatPath)
+    mustBeTextScalar(options.saveMatPath);
+    savePath = string(options.saveMatPath);
+end
+cfg = hilCfg.dso;
+validateattributes(cfg.channel,{'numeric'},{'scalar','integer','>=',1,'<=',4});
+chunk = cfg.readChunkSamples;
+validateattributes(chunk,{'numeric'},{'scalar','integer','positive','<=',floor(999999999/2)});
+chunk = double(chunk);
+firstLog = numel(dsoConn.getLog())+1;
+dsoConn.writeLine(':SYSTem:HEADer OFF');
+if configure
+    trigger = configure_capture(dsoConn,hilCfg);
+else
+    dsoConn.writeLine(':STOP');
+    wait_complete(dsoConn);
+    trigger = "unknown";
+    if strcmpi(strip(dsoConn.query(':TRIGger:MODE?')),'EDGE')
+        trigger = strip(string(dsoConn.query(':TRIGger:EDGE:SOURce?')));
+    end
+end
+capturedAt = datetime('now','TimeZone','local');
+dsoConn.writeLine(sprintf(':WAVeform:SOURce CHANnel%d',cfg.channel));
+dsoConn.writeLine(':WAVeform:FORMat WORD');
+dsoConn.writeLine(':WAVeform:BYTeorder LSBFirst');
+dsoConn.writeLine(':WAVeform:STReaming OFF');
+check_error(dsoConn);
+p = parse_preamble(dsoConn.query(':WAVeform:PREamble?'));
+voltageV = zeros(p.points,1,'single');
+received = 0;
+while received < p.points
+    count = min(chunk,p.points-received);
+    dsoConn.writeLine(sprintf(':WAVeform:DATA? %d,%d',received+1,count));
+    try
+        raw = read_words(dsoConn,count);
+    catch cause
+        % 错位后的剩余二进制字节不能作为下一次 SCPI 文本响应。
+        dsoConn.close();
+        rethrow(cause);
+    end
+    voltageV(received+1:received+count) = single((double(raw)-p.yref).*p.yinc+p.yorg);
+    received = received+numel(raw);
+end
+if received ~= p.points
+    error('hil:DsoPointCount','实际读取 %d 点，波形头声明 %d 点。',received,p.points);
+end
+check_error(dsoConn);
+log = dsoConn.getLog();
+capture = struct('voltageV',voltageV,'sampleRateHz',1/p.xinc,'xinc',p.xinc, ...
+    'timeOriginSec',p.xorg-p.xref*p.xinc,'preamble',p,'channel',cfg.channel, ...
+    'triggerSource',trigger,'capturedAt',capturedAt,'scpiLog',log(firstLog:end));
+if strlength(savePath) > 0
+    save(savePath,'capture','-v7.3');
+end
+end
+
+function trigger = configure_capture(conn,hilCfg)
+cfg = hilCfg.dso;
+mustBeMember(cfg.sampleRateHz,[200e6 1e9]);
+trigger = upper(string(cfg.triggerSource));
+mustBeMember(trigger,["AUX","EXT","CHAN2","IMMEDIATE"]);
+if trigger ~= "IMMEDIATE"
+    mustBeMember(upper(string(cfg.triggerSlope)),["POS","NEG","POSITIVE","NEGATIVE","EITH","EITHER"]);
+    validateattributes(cfg.triggerLevelV,{'numeric'},{'scalar','real','finite'});
+end
+duration = cfg.captureDurationSec;
+autoRange = isempty(duration);
+if autoRange
+    if startsWith(hilCfg.tx.waveformType,'isar')
+        timing = hilCfg.simCfg.isar;
+    else
+        timing = hilCfg.simCfg.rv;
+    end
+    pri = timing.T;
+    if isfield(timing,'Ta') && ~isempty(timing.Ta)
+        pri = timing.Ta;
+    end
+    duration = (timing.Na*pri)*1.1;
+end
+validateattributes(duration,{'numeric'},{'scalar','real','positive','finite'});
+points = ceil(duration*cfg.sampleRateHz);
+validateattributes(points,{'numeric'},{'scalar','positive','<=',flintmax});
+conn.writeLine(sprintf(':CHANnel%d:DISPlay ON',cfg.channel));
+conn.writeLine(':ACQuire:SRATe:ANALog:AUTO OFF');
+conn.writeLine(sprintf(':ACQuire:SRATe:ANALog %d',cfg.sampleRateHz));
+conn.writeLine(sprintf(':TIMebase:RANGe %.15g',duration));
+if autoRange
+    conn.writeLine(':TIMebase:REFerence LEFT');
+    conn.writeLine(':TIMebase:POSition 0');
+end
+check_error(conn);
+conn.writeLine(':ACQuire:POINts:ANALog:AUTO OFF');
+reply = string(conn.query(':SYST:ERR?'));
+if ~isempty(regexp(reply,'^\s*-113\s*,','once'))
+    % 部分 UXR 固件仅为 POINts:AUTO 提供无 ANALog 节点的拼写。
+    conn.writeLine(':ACQuire:POINts:AUTO OFF');
+else
+    validate_reply(reply);
+end
+conn.writeLine(sprintf(':ACQuire:POINts:ANALog %d',points));
+conn.writeLine(':TRIGger:MODE EDGE');
+if trigger == "IMMEDIATE"
+    conn.writeLine(':TRIGger:SWEep AUTO');
+else
+    source = trigger;
+    if trigger == "EXT"
+        source = "AUX";
+    end
+    conn.writeLine(':TRIGger:SWEep TRIGgered');
+    conn.writeLine(":TRIGger:EDGE:SOURce " + source);
+    conn.writeLine(":TRIGger:EDGE:SLOPe " + upper(string(cfg.triggerSlope)));
+    conn.writeLine(sprintf(':TRIGger:LEVel %s,%.15g',source,cfg.triggerLevelV));
+end
+check_error(conn);
+try
+    conn.writeLine(':SINGle');
+    if trigger == "IMMEDIATE"
+        conn.writeLine(':TRIGger:FORCe');
+    end
+    wait_complete(conn);
+catch cause
+    % 外触发超时可能留下等待中的采集及迟到的 OPC 响应。
+    try
+        conn.writeLine(':STOP');
+    catch stopError
+        cause = addCause(cause,stopError);
+    end
+    conn.close();
+    rethrow(cause);
+end
+end
+
+function wait_complete(conn)
+reply = conn.query('*OPC?');
+if str2double(reply) ~= 1
+    error('hil:DsoOpc','UXR *OPC? 返回 %s。',reply);
+end
+end
+
+function check_error(conn)
+validate_reply(conn.query(':SYST:ERR?'));
+end
+
+function validate_reply(reply)
+if isempty(regexp(strip(string(reply)),'^[+-]?0\s*,','once'))
+    error('hil:DsoScpi','UXR SCPI 错误：%s',reply);
+end
+end
+
+function p = parse_preamble(reply)
+p.raw = strip(string(reply));
+% 日期、型号等带引号的扩展文本可含逗号，按 CSV 字段边界分隔。
+fields = strip(string(regexp(char(p.raw),',(?=(?:[^"]*"[^"]*")*[^"]*$)','split')));
+if numel(fields) < 10
+    error('hil:DsoPreamble','UXR 波形头不足 10 项：%s',p.raw);
+end
+values = str2double(fields(1:10));
+if ~isreal(values) || any(~isfinite(values)) || values(1) ~= 2 || ...
+        values(3) < 1 || values(3) > flintmax || values(3) ~= fix(values(3)) || ...
+        values(5) <= 0 || values(8) <= 0
+    error('hil:DsoPreamble','无效的 UXR WORD 波形头：%s',p.raw);
+end
+names = {'format','type','points','count','xinc','xorg','xref','yinc','yorg','yref'};
+for k = 1:numel(names)
+    p.(names{k}) = values(k);
+end
+p.extraFields = fields(11:end);
+extraNames = {'coupling','xDisplayRange','xDisplayOrigin','yDisplayRange','yDisplayOrigin', ...
+    'date','time','frameModel','acquisitionMode','completion','xUnits','yUnits', ...
+    'maxBandwidthHz','minBandwidthHz','segmentCount'};
+for k = 1:min(numel(extraNames),numel(p.extraFields))
+    field = strip(p.extraFields(k),'both','"');
+    if k >= 6 && k <= 8
+        p.(extraNames{k}) = field;
+    else
+        p.(extraNames{k}) = str2double(field);
+    end
+end
+end
+
+function words = read_words(conn,count)
+head = conn.readBytes(2);
+if numel(head) ~= 2 || head(1) ~= uint8('#') || head(2) < 49 || head(2) > 57
+    error('hil:DsoBlockHeader','UXR 未返回 IEEE 488.2 定长二进制块。');
+end
+digits = conn.readBytes(double(head(2))-48);
+if any(digits < 48 | digits > 57) || str2double(char(digits(:).')) ~= 2*count
+    error('hil:DsoBlockLength','UXR 块长与请求的 %d 个 WORD 不匹配。',count);
+end
+bytes = conn.readBytes(count*2);
+if numel(bytes) ~= count*2
+    error('hil:DsoShortRead','UXR WORD 载荷不完整。');
+end
+term = conn.readBytes(1);
+if term == 13
+    term = conn.readBytes(1);
+end
+if term ~= 10
+    error('hil:DsoBlockTerminator','UXR 二进制块缺少换行终止符。');
+end
+words = typecast(bytes(:),'int16');
+[~,~,endian] = computer;
+if endian == 'B'
+    words = swapbytes(words);
+end
+end

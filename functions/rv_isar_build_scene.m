@@ -262,6 +262,25 @@ for targetIndex = 1:nTargets
     presetSpec   = presetCells{targetIndex};
     itemOverride = overrideCells{targetIndex};
 
+    kind = presetSpec;
+    if isstruct(presetSpec) && isfield(presetSpec, 'kind'), kind = presetSpec.kind; end
+    if (ischar(kind) || (isstring(kind) && isscalar(kind))) && ...
+            any(strcmpi(strtrim(kind), {'rcs','rcs_cone'}))
+        if isstruct(presetSpec)
+            specOpts = presetSpec;
+            if ~isempty(itemOverride)
+                names = fieldnames(itemOverride);
+                for k = 1:numel(names), specOpts.(names{k}) = itemOverride.(names{k}); end
+            end
+            itemOverride = specOpts;
+        end
+        [tgt, resolvedConfigs{targetIndex}] = rcs_build_target(motion(targetIndex), itemOverride);
+        tgt.name = string(sprintf('target%02d_rcs', targetIndex));
+        targetCells{targetIndex} = tgt;
+        activeModelTypes(targetIndex) = "rcs";
+        continue
+    end
+
     % projectedRange 需要结合 cfgRV 的脉冲时间轴构造兼容预设
     if is_projected_range_spec(presetSpec)
         projCfg = struct( ...

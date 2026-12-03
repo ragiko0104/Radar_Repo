@@ -22,13 +22,13 @@ switch lower(string(targetModel))
             simCfg = rv_isar_default_config();
 
             %% 2. 链路选择与核心计算开关（纯计算，不自动弹窗出图）
-            simCfg.switches.runMode           = "both";      % "rv" | "isar" | "both"
+            simCfg.switches.runMode           = "rv";      % "rv" | "isar" | "both"
             simCfg.switches.rvLfmSpectrumMode = 'floating';  % 'floating' | 'fixedPoint' | 'idealTime'
 
             %% 3. 目标个数、运动参数与散射体模型设置（统一调用 lib 预设函数）
             % simCfg.targets.targetIndices     = [1 2];
             % simCfg.targets.motionLosAngleDeg = 45;
-            simCfg.scatterer.modelTypes      = "legacy_ZXT4"; % legacy_ZXT4 / legacy_plane4 / rigid_cross4 / ideal_point / quad_small ...
+            simCfg.scatterer.modelTypes      = "rcs"; % legacy_ZXT4 / legacy_plane4 / rigid_cross4 / ideal_point / quad_small / "rcs"（频率-角度散射表）
             % simCfg.scatterer.overrides       = struct();                               % 可选：局部覆盖预设参数，如 struct('radiusM', 0.5)
 
             %% 4. RV / ISAR 波形、本振拍频偏置、回波性能选项与 RCMC/后处理参数按需覆盖
@@ -42,7 +42,7 @@ switch lower(string(targetModel))
             % 旋转与微动模式设置（按需取消注释）：
             % 1) 关闭微动，仅绕自定义体坐标系转轴匀速转动（如绕 +z 轴 1 Hz）：
             simCfg.isar.bodyRotationMode          = "constantBodyRate";
-            simCfg.isar.omegaBody_B               = [0, 0, pi/2];       % [wx, wy, wz] (rad/s)
+            simCfg.isar.omegaBody_B               = [0, 2*pi, 0];       % [wx, wy, wz] (rad/s)
             % 2) 开启锥旋（coneSpin）/ 摆动（swingSpin）/ 复合锥摆旋（coneSwingSpin）：
             % simCfg.isar.bodyRotationMode          = "coneSwingSpin";    % "spin" | "coneSpin" | "swingSpin" | "coneSwingSpin"
             % simCfg.isar.spinFrequencyHz           = 1;                  % 自旋频率 (Hz)

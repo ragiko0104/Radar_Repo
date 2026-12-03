@@ -38,15 +38,20 @@ end
 Na = wf.Na;
 N  = wf.N;
 nTargets = numel(targets);
+isRcs = arrayfun(@(t) isfield(t.metadata,'rcs') && isfield(t.metadata.rcs,'enabled') && ...
+    isequal(t.metadata.rcs.enabled,true), targets);
 
 if isfield(options, 'targetAmplitude') && ~isempty(options.targetAmplitude)
     targetAmp = double(options.targetAmplitude);
-    if iscolumn(targetAmp) || isrow(targetAmp)
+    if isscalar(targetAmp)
+        targetAmp = repmat(targetAmp,nTargets,Na);
+    elseif ~isequal(size(targetAmp), [nTargets, Na]) && isvector(targetAmp)
         targetAmp = targetAmp(:) .* ones(1, Na);
     end
 else
     targetAmp = ones(nTargets, Na);
 end
+validateattributes(targetAmp, {'numeric'}, {'finite','size',[nTargets,Na]});
 
 returnGroups = false;
 if isfield(wf, 'returnGroups') && ~isempty(wf.returnGroups)
@@ -74,7 +79,15 @@ rvEchoOptions = struct( ...
     'FastTimeChunkSize',  fastTimeChunkSize, ...
     'ScattererChunkSize', scattererChunkSize);
 
-for segmentIndex = 1:numel(wf.f0_v)
+pointTargets = targets;
+pointAmp = targetAmp;
+segments = 1:numel(wf.f0_v);
+if any(isRcs)
+    pointTargets = targets(~isRcs);
+    pointAmp = targetAmp(~isRcs,:);
+    if isempty(pointTargets), segments = []; end
+end
+for segmentIndex = segments
     radarStateSegment = radarState;
     segmentCarrierHz = wf.fc + 0.5 .* (wf.f0_v(segmentIndex) + wf.f1_v(segmentIndex));
     radarStateSegment.carrierFrequencyHz = segmentCarrierHz;
@@ -91,10 +104,10 @@ for segmentIndex = 1:numel(wf.f0_v)
         'deltaTauSec',      wf.delta_tau(segmentIndex), ...
         'propagationSpeed', c, ...
         'pathLossMode',     'none', ...
-        'targetAmplitude',  targetAmp);
+        'targetAmplitude',  pointAmp);
 
     segmentEcho = radar.echo_generate_target_lfm( ...
-        targets, radarStateSegment, echoRequestRV, rvEchoOptions);
+        pointTargets, radarStateSegment, echoRequestRV, rvEchoOptions);
 
     if returnGroups
         if isempty(rvEcho.groupKeys)
@@ -132,6 +145,24 @@ end
 
 rvCarrierRemoval = exp(-1j * 2 * pi * wf.fc .* wf.fastTimeSec);
 rvEchoBaseband   = rvEcho.total .* rvCarrierRemoval;
+for idx = reshape(find(isRcs), 1, [])
+    [rf, bb] = rcs_generate_rv_echo(targets(idx), radarState, wf, c, targetAmp(idx,:));
+    rvEcho.total = rvEcho.total + rf;
+    rvEchoBaseband = rvEchoBaseband + bb;
+    if returnGroups
+        group = find(strcmpi(rvEcho.groupKeys,'rcs'),1);
+        if isempty(group)
+            group = numel(rvEcho.groupKeys) + 1;
+            rvEcho.groupKeys(group,1) = "rcs";
+            rvEcho.groupNames(group,1) = "RCS";
+            rvEcho.groups(group,1).key = "rcs";
+            rvEcho.groups(group,1).name = "RCS";
+            rvEcho.groups(group,1).signal = rf;
+        else
+            rvEcho.groups(group).signal = rvEcho.groups(group).signal + rf;
+        end
+    end
+end
 end
 
 function chunkVal = resolve_chunk_opt(cfgStruct, optStruct, fieldName)

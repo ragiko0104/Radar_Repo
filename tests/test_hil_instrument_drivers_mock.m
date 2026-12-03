@@ -1,0 +1,394 @@
+function tests = test_hil_instrument_drivers_mock
+%TEST_HIL_INSTRUMENT_DRIVERS_MOCK 验证 HIL 仪器协议、流传输和物理定标。
+%
+% 功能说明：
+%   用独立的期望字节、完整命令序列和故障响应校验 AWG 三种输出模式
+%   及 UXR 两档采样率，覆盖块边界、复用连接、面板读取和异常退出。
+%
+% 输入参数：
+%   无。在仓库根目录运行 runtests('tests/test_hil_instrument_drivers_mock.m')。
+%
+% 输出参数：
+%   tests - matlab.unittest.FunctionTest 数组。各测试仅使用内存连接。
+
+tests = functiontests(localfunctions);
+end
+
+function setupOnce(tc)
+root = fileparts(fileparts(mfilename('fullpath')));
+tc.applyFixture(matlab.unittest.fixtures.PathFixture(fullfile(root,'functions','hil')));
+tc.applyFixture(matlab.unittest.fixtures.PathFixture(fullfile(root,'config')));
+cfg = hil_default_config();
+cfg.awg.useMock = true;
+cfg.dso.useMock = true;
+cfg.awg.amplitudeVpp = [0.25 0.5 0.75];
+cfg.awg.offsetV = [-0.125 0 0.125];
+cfg.awg.binblockChunkSamples = 512;
+cfg.awg.markerPulseWidthSec = 517/64e9;
+cfg.dso.readChunkSamples = 19;
+tc.TestData.cfg = cfg;
+end
+
+function test_awg_none(tc)
+verify_upload(tc,"none");
+end
+
+function test_awg_ch3(tc)
+verify_upload(tc,"ch3");
+end
+
+function test_awg_ch3_ch4(tc)
+verify_upload(tc,"ch3_ch4");
+end
+
+function verify_upload(tc,mode)
+cfg = tc.TestData.cfg;
+cfg.awg.markerMode = mode;
+conn = hil_awg_connect(cfg);
+[stream,idealCode] = sample_stream();
+progress = zeros(stream.numChunks,2);
+calls = zeros(1,stream.numChunks);
+originalReader = stream.getChunk;
+stream.getChunk = @observe_read;
+info = hil_awg_stream_upload(conn,stream,cfg,struct('progressFcn',@update));
+tc.verifyEqual(calls,ones(size(calls)));
+tc.verifyEqual(progress,[(1:4).' repmat(4,4,1)]);
+snap = conn.snapshot();
+marker = mode ~= "none";
+width = 1+double(marker);
+tc.verifyEqual(snap.segmentSamples,2304);
+tc.verifyEqual(info.totalSamples,2304);
+tc.verifyEqual(info.totalBytesSent,2304*width);
+tc.verifyEqual(info.numBinblocks,5);
+tc.verifyEqual(info.numChunks,4);
+tc.verifyEqual(info.peakScale,1.25);
+tc.verifyEqual(info.markerMode,mode);
+tc.verifyEqual(info.fsAwgHz,64e9);
+tc.verifyGreaterThanOrEqual(info.elapsedSec,0);
+tc.verifyEqual([snap.blocks.offsetSamples],[0 512 1024 1536 2048]);
+tc.verifyEqual([snap.blocks.numBytes],[512 512 512 512 256]*width);
+tc.verifyEqual(typecast(snap.segmentBytes(1:width:end),'int8'),idealCode);
+if marker
+    tc.verifyEqual(info.dataFormat,'int16');
+    idx = (0:2303).';
+    mask3 = idx < 517;
+    mask4 = false(2304,1);
+    if mode == "ch3_ch4"
+        mask4 = (idx<517 | (idx>=762 & idx<1279) | (idx>=1505 & idx<2022) | ...
+            idx>=2150) & idx<2187;
+    end
+    tc.verifyEqual(snap.segmentBytes(2:2:end),uint8(mask3)+2*uint8(mask4));
+else
+    tc.verifyEqual(info.dataFormat,'int8');
+end
+tc.verifyEqual(numel(snap.segmentBytes),2304*width);
+tc.verifyEqual(sum([snap.blocks.byteSum]),sum(snap.segmentBytes));
+
+log = ":OUTPut1 OFF";
+dac = ":INST:DACM SING";
+if marker
+    log = [log; ":OUTPut3 OFF"; ":OUTPut4 OFF"];
+    dac = ":INST:DACM MARK";
+end
+log = [log; ":ABOR"; dac; ":TRAC1:MMOD EXT"; ":INST:MEM:EXT:RDIV DIV1"; ...
+    ":FREQ:RAST 64000000000"; ":TRACe1:DELete 1"; ":SYST:ERR?"; ...
+    ":TRACe1:DEFine 1,2304"; ":SYST:ERR?"];
+offsets = [0 512 1024 1536 2048];
+sizes = [512 512 512 512 256]*width;
+wire = compose(":TRACe1:DATA 1,%d,#%d%d",offsets(:), ...
+    strlength(string(sizes(:))),sizes(:));
+log = [log; wire; "*OPC?"; ":SYST:ERR?"; ":TRACe1:SELect 1"; ...
+    ":VOLTage1:AMPLitude 0.25"; ":VOLTage1:OFFSet -0.125"; ":OUTPut1 ON"];
+if marker
+    log = [log; ":VOLTage3:AMPLitude 0.5"; ":VOLTage3:OFFSet 0"; ":OUTPut3 ON"];
+    if mode == "ch3"
+        log = [log; ":OUTPut4 OFF"];
+    else
+        log = [log; ":VOLTage4:AMPLitude 0.75"; ":VOLTage4:OFFSet 0.125"; ":OUTPut4 ON"];
+    end
+end
+tc.verifyEqual(info.scpiLog,[log; ":INIT:IMM"; "*OPC?"; ":SYST:ERR?"]);
+tc.verifyEqual(info.scpiLog,snap.scpiLog);
+
+    function [analog,offset,count] = observe_read(k)
+        calls(k) = calls(k)+1;
+        [analog,offset,count] = originalReader(k);
+    end
+    function update(k,n)
+        progress(k,:) = [k n];
+    end
+end
+
+function [stream,idealCode] = sample_stream()
+levels = [-1.3 -1 -0.5 0 0.5 1 1.3];
+codes = int8([-127 -127 -64 0 64 127 127]);
+idx = mod((0:2303).',7)+1;
+analog = reshape(levels(idx),[],1);
+idealCode = reshape(codes(idx),[],1);
+analog(2188:end) = 0;
+idealCode(2188:end) = 0;
+plan = struct('totalSamplesAwg',2304,'rawSamplesAwg',2187,'fsAwgHz',64e9, ...
+    'pulses',struct('offsetSamples',[0;762;1505;2150]));
+stream = struct('plan',plan,'numChunks',4,'getChunk',@take,'peakScale',1.25);
+    function [x,offset,count] = take(k)
+        boundaries = [0 1 1019 1024 2304];
+        offset = boundaries(k);
+        count = boundaries(k+1)-offset;
+        x = analog(offset+1:offset+count);
+        if mod(k,2) == 0
+            x = x.';
+        end
+    end
+end
+
+function test_awg_reuse_and_minimum_blocks(tc)
+cfg = tc.TestData.cfg;
+conn = hil_awg_connect(cfg);
+tc.verifyEqual(conn.visaAddress,"TCPIP0::"+cfg.awg.ipAddress+"::inst0::INSTR");
+stream = rmfield(sample_stream(),'peakScale');
+cfg.awg.binblockChunkSamples = 256;
+conn.enqueueError('-224,"Segment 1 does not exist"');
+info = hil_awg_stream_upload(conn,stream,cfg);
+tc.verifyTrue(isnan(info.peakScale));
+tc.verifyEqual(info.numBinblocks,5);
+cfg.awg.markerMode = "none";
+second = hil_awg_stream_upload(conn,stream,cfg);
+tc.verifyEqual(second.scpiLog(1:4),[":OUTPut1 OFF";":OUTPut3 OFF";":OUTPut4 OFF";":ABOR"]);
+tc.verifyFalse(any(second.scpiLog==":OUTPut3 ON" | second.scpiLog==":OUTPut4 ON"));
+tc.verifyEqual(numel(conn.snapshot().segmentBytes),2304);
+tc.verifyEqual(numel(conn.getLog()),numel(info.scpiLog)+numel(second.scpiLog));
+cfg.awg.visaAddress = "TCPIP0::awg.example::hislip0::INSTR";
+other = hil_awg_connect(cfg);
+tc.verifyEqual(other.visaAddress,cfg.awg.visaAddress);
+tc.verifyEmpty(other.getLog());
+conn.close();
+tc.verifyError(@()conn.query('*OPC?'),'hil:AwgClosed');
+tc.verifyEqual(other.query('*OPC?'),"1");
+end
+
+function test_awg_errors_and_rollback(tc)
+cfg = tc.TestData.cfg;
+stream = sample_stream();
+conn = hil_awg_connect(cfg);
+% 上传握手和启动握手分别故障，区分开启前拦截与开启后回退。
+for goodReplies = [2 3]
+    for k = 1:goodReplies
+        conn.enqueueError('+0,"No error"');
+    end
+    conn.enqueueError('-222,"Data out of range"');
+    tc.verifyError(@()hil_awg_stream_upload(conn,stream,cfg),'hil:AwgScpi');
+    log = conn.getLog();
+    if goodReplies == 2
+        tc.verifyFalse(any(log==":INIT:IMM" | log==":OUTPut1 ON"));
+    else
+        tc.verifyEqual(log(end-3:end),[":ABOR";":OUTPut1 OFF";":OUTPut3 OFF";":OUTPut4 OFF"]);
+    end
+end
+conn.enqueueError('-113,"Undefined header"');
+tc.verifyError(@()hil_awg_stream_upload(conn,stream,cfg),'hil:AwgScpi');
+end
+
+function test_awg_stream_gap_and_early_end(tc)
+cfg = tc.TestData.cfg;
+conn = hil_awg_connect(cfg);
+stream = sample_stream();
+stream.numChunks = 3;
+tc.verifyError(@()hil_awg_stream_upload(conn,stream,cfg),'hil:AwgStreamLength');
+stream.getChunk = @(k) deal(zeros(256,1),k*256,256);
+tc.verifyError(@()hil_awg_stream_upload(conn,stream,cfg),'hil:AwgStreamRange');
+tc.verifyFalse(any(conn.getLog()==":OUTPut1 ON"));
+end
+
+function test_awg_incomplete_handshake(tc)
+cfg = tc.TestData.cfg;
+conn = hil_awg_connect(cfg);
+original = conn.query;
+conn.query = @(cmd) override_reply(original,cmd,"*OPC?","0");
+tc.verifyError(@()hil_awg_stream_upload(conn,sample_stream(),cfg),'hil:AwgOpc');
+tc.verifyFalse(any(conn.getLog()==":INIT:IMM"));
+end
+
+function test_awg_large_mock_summary(tc)
+conn = hil_awg_connect(tc.TestData.cfg);
+conn.writeLine(':TRACe1:DEFine 1,33554432');
+conn.writeBinblock(':TRACe1:DATA 1,33553920,',repmat(int8(-1),512,1));
+s = conn.snapshot();
+tc.verifyEmpty(s.segmentBytes);
+tc.verifyEqual(s.blocks,struct('offsetSamples',33553920,'numBytes',512,'byteSum',512*255));
+end
+
+function test_scope_1g(tc)
+verify_scope(tc,1e9,"EXT","inst0");
+end
+
+function test_scope_200m(tc)
+verify_scope(tc,200e6,"CHAN2","hislip0");
+end
+
+function wave = scope_wave(rate)
+wave = struct('xinc',1/rate,'xorg',-2.7e-6,'xref',7,'yinc',2^-14, ...
+    'yorg',0.125,'yref',-23,'voltageV',0.8*sin((0:102).'*0.37)+0.0317);
+end
+
+function verify_scope(tc,rate,trigger,interface)
+cfg = tc.TestData.cfg;
+cfg.dso.sampleRateHz = rate;
+cfg.dso.triggerSource = trigger;
+cfg.dso.interface = interface;
+cfg.dso.captureDurationSec = 2e-6;
+wave = scope_wave(rate);
+conn = hil_dso_connect(cfg,wave);
+tc.verifyEqual(conn.visaAddress,"TCPIP0::"+cfg.dso.ipAddress+"::"+interface+"::INSTR");
+c = hil_dso_capture(conn,cfg);
+tc.verifyEqual(c.sampleRateHz,1/wave.xinc);
+tc.verifyEqual(c.xinc,wave.xinc);
+tc.verifyEqual(c.timeOriginSec,wave.xorg-wave.xref*wave.xinc);
+tc.verifyLessThan(max(abs(double(c.voltageV)-wave.voltageV)),wave.yinc);
+tc.verifySize(c.voltageV,[103 1]);
+tc.verifyClass(c.voltageV,'single');
+tc.verifyClass(c.capturedAt,'datetime');
+tc.verifyEqual(c.channel,1);
+tc.verifyEqual(c.triggerSource,trigger);
+tc.verifyEqual([c.preamble.format c.preamble.type c.preamble.points c.preamble.count],[2 1 103 1]);
+tc.verifyEqual([c.preamble.xinc c.preamble.xorg c.preamble.xref],[wave.xinc wave.xorg wave.xref]);
+tc.verifyEqual([c.preamble.yinc c.preamble.yorg c.preamble.yref],[wave.yinc wave.yorg wave.yref]);
+tc.verifyEqual(numel(c.preamble.extraFields),14);
+tc.verifyEqual(c.preamble.frameModel,"UXR Mock");
+tc.verifyEqual([c.preamble.completion c.preamble.xUnits c.preamble.yUnits],[100 2 1]);
+src = trigger;
+if src == "EXT"
+    src = "AUX";
+end
+expected = [":SYSTem:HEADer OFF"; ":CHANnel1:DISPlay ON"; ":ACQuire:SRATe:ANALog:AUTO OFF"; ...
+    compose(":ACQuire:SRATe:ANALog %d",rate); ":TIMebase:RANGe 2e-06"; ":SYST:ERR?"; ...
+    ":ACQuire:POINts:ANALog:AUTO OFF"; ":SYST:ERR?"; compose(":ACQuire:POINts:ANALog %d",2e-6*rate); ...
+    ":TRIGger:MODE EDGE"; ":TRIGger:SWEep TRIGgered"; ":TRIGger:EDGE:SOURce "+src; ...
+    ":TRIGger:EDGE:SLOPe POS"; ":TRIGger:LEVel "+src+",0.2"; ":SYST:ERR?"; ":SINGle"; "*OPC?"; ...
+    ":WAVeform:SOURce CHANnel1"; ":WAVeform:FORMat WORD"; ":WAVeform:BYTeorder LSBFirst"; ...
+    ":WAVeform:STReaming OFF"; ":SYST:ERR?"; ":WAVeform:PREamble?"; ...
+    ":WAVeform:DATA? 1,19"; ":WAVeform:DATA? 20,19"; ":WAVeform:DATA? 39,19"; ...
+    ":WAVeform:DATA? 58,19"; ":WAVeform:DATA? 77,19"; ":WAVeform:DATA? 96,8"; ":SYST:ERR?"];
+tc.verifyEqual(c.scpiLog,expected);
+end
+
+function test_scope_panel_and_mat(tc)
+cfg = tc.TestData.cfg;
+cfg.dso.visaAddress = "TCPIP0::scope.example::hislip0::INSTR";
+wave = scope_wave(200e6);
+conn = hil_dso_connect(cfg,wave);
+tc.verifyEqual(conn.visaAddress,cfg.dso.visaAddress);
+folder = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+path = fullfile(folder.Folder,'capture.mat');
+c = hil_dso_capture(conn,cfg,struct('configureInstrument',false,'saveMatPath',path));
+tc.verifyEqual(c.sampleRateHz,200e6);
+tc.verifyEqual(c.triggerSource,"AUX");
+tc.verifyEqual(c.scpiLog(2),":STOP");
+tc.verifyFalse(any(startsWith(c.scpiLog,[":ACQuire",":TIMebase",":SINGle"])));
+tc.verifyEqual(load(path,'capture').capture,c);
+conn.close();
+tc.verifyError(@()conn.query('*OPC?'),'hil:DsoClosed');
+end
+
+function test_scope_auto_duration_and_trigger(tc)
+cfg = tc.TestData.cfg;
+cfg.simCfg.isar.Na = 3;
+cfg.simCfg.isar.Ta = 1e-6;
+cfg.simCfg.rv.Na = 5;
+cfg.simCfg.rv.Ta = 1e-6;
+for mode = ["isar_rf","rv_bb_200m"]
+    cfg.tx.waveformType = mode;
+    if startsWith(mode,"isar")
+        cfg.dso.triggerSource = "IMMEDIATE";
+        timing = cfg.simCfg.isar;
+    else
+        cfg.dso.triggerSource = "AUX";
+        timing = cfg.simCfg.rv;
+    end
+    duration = timing.Na*timing.Ta*1.1;
+    c = hil_dso_capture(hil_dso_connect(cfg),cfg);
+    tc.verifyTrue(any(c.scpiLog==compose(":TIMebase:RANGe %.15g",duration)));
+    tc.verifyTrue(any(c.scpiLog==compose(":ACQuire:POINts:ANALog %d",ceil(duration*1e9))));
+    if cfg.dso.triggerSource == "IMMEDIATE"
+        arm = find(c.scpiLog==":SINGle");
+        tc.verifyEqual(c.scpiLog(arm:arm+2),[":SINGle";":TRIGger:FORCe";"*OPC?"]);
+    else
+        tc.verifyTrue(any(c.scpiLog==":TRIGger:EDGE:SOURce AUX"));
+    end
+end
+end
+
+function test_scope_wire_bytes(tc)
+cfg = tc.TestData.cfg;
+wave = struct('voltageV',[-32768; -246; 3338; 32767],'yinc',1);
+conn = hil_dso_connect(cfg,wave);
+conn.writeLine(':WAVeform:DATA? 1,4');
+wire = [uint8('#9000000008').'; uint8([0;128;10;255;10;13;255;127;10])];
+tc.verifyEqual(conn.readBytes(numel(wire)),wire);
+c = hil_dso_capture(conn,cfg,struct('configureInstrument',false));
+tc.verifyEqual(c.voltageV,single(wave.voltageV));
+end
+
+function test_scope_corrupt_blocks(tc)
+cfg = tc.TestData.cfg;
+responses = {uint8('#0'), uint8('#3100'), [uint8('#238') zeros(1,38,'uint8') uint8(7)], ...
+    [uint8('#238') uint8(9)]};
+ids = ["hil:DsoBlockHeader","hil:DsoBlockLength","hil:DsoBlockTerminator","hil:DsoShortRead"];
+for k = 1:numel(ids)
+    conn = hil_dso_connect(cfg,scope_wave(1e9));
+    conn.readBytes = damaged_reader(responses{k});
+    tc.verifyError(@()hil_dso_capture(conn,cfg,struct('configureInstrument',false)),ids(k));
+    tc.verifyError(@()conn.query('*OPC?'),'hil:DsoClosed');
+end
+end
+
+function test_scope_preamble_and_acquisition_errors(tc)
+cfg = tc.TestData.cfg;
+conn = hil_dso_connect(cfg);
+original = conn.query;
+panel = struct('configureInstrument',false);
+for pre = ["2,1,103","2,1,103,1,0,0,0,1,0,0","1,1,103,1,1e-9,0,0,1,0,0"]
+    conn.query = @(cmd) override_reply(original,cmd,":WAVeform:PREamble?",pre);
+    tc.verifyError(@()hil_dso_capture(conn,cfg,panel),'hil:DsoPreamble');
+end
+tc.verifyFalse(any(startsWith(conn.getLog(),":WAVeform:DATA?")));
+conn.query = @(cmd) override_reply(original,cmd,"*OPC?","0");
+tc.verifyError(@()hil_dso_capture(conn,cfg),'hil:DsoOpc');
+log = conn.getLog();
+tc.verifyEqual(log(end-2:end),[":SINGle";"*OPC?";":STOP"]);
+tc.verifyError(@()conn.writeLine(':SINGle'),'hil:DsoClosed');
+end
+
+function test_scope_manual_points_firmware(tc)
+cfg = tc.TestData.cfg;
+conn = hil_dso_connect(cfg);
+original = conn.query;
+rejectedCommand = ':ACQuire:POINts:ANALog:AUTO OFF';
+conn.query = @older_firmware;
+c = hil_dso_capture(conn,cfg);
+idx = find(c.scpiLog==rejectedCommand,1);
+tc.verifyEqual(c.scpiLog(idx+1:idx+2),[":SYST:ERR?";":ACQuire:POINts:AUTO OFF"]);
+    function reply = older_firmware(cmd)
+        prev = conn.getLog();
+        reply = original(cmd);
+        if strcmp(cmd,':SYST:ERR?') && prev(end)==rejectedCommand
+            reply = "-113,""Undefined header""";
+        end
+    end
+end
+
+function reply = override_reply(original,cmd,key,value)
+reply = original(cmd);
+if strcmp(cmd,key)
+    reply = value;
+end
+end
+
+function reader = damaged_reader(message)
+cursor = 1;
+reader = @read;
+    function part = read(count)
+        last = min(numel(message),cursor+count-1);
+        part = reshape(message(cursor:last),[],1);
+        cursor = last+1;
+    end
+end

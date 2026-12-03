@@ -23,6 +23,8 @@ function [isarEcho, isarEchoInfo] = isarpath_generate_echo(isarScene, options)
 %     .total       Na×NHigh complex double，所有目标相干叠加后的场景总回波
 %     .groups      Ng×1 struct，returnGroups=true 时保存分组回波（关闭时为空 struct([])）
 %     .perTarget   N×1 struct，逐目标独立回波（每项含 .total Na×NHigh）
+%                  RCS 项以空 total、isRcsDeferred 和逐脉冲幅度延迟到去斜阶段。
+%                  混排时顶层 total 仅含普通目标，全 RCS 时为空。
 %   isarEchoInfo - 1×1 struct，radar.echo_generate_target_lfm 返回的回波元信息
 
 if nargin < 2 || isempty(options)
@@ -35,12 +37,15 @@ Na_ISAR = cfgISAR.Na;
 
 if isfield(options, 'targetAmplitude') && ~isempty(options.targetAmplitude)
     targetAmp = double(options.targetAmplitude);
-    if isvector(targetAmp)
+    if isscalar(targetAmp)
+        targetAmp = repmat(targetAmp,nTarget,Na_ISAR);
+    elseif ~isequal(size(targetAmp), [nTarget, Na_ISAR]) && isvector(targetAmp)
         targetAmp = targetAmp(:) .* ones(1, Na_ISAR);
     end
 else
     targetAmp = ones(nTarget, Na_ISAR);
 end
+validateattributes(targetAmp, {'numeric'}, {'finite','size',[nTarget,Na_ISAR]});
 
 echoMode = cfgISAR.echoMode;
 if isfield(options, 'echoMode') && ~isempty(options.echoMode)
@@ -79,8 +84,39 @@ isarEchoRequest = struct( ...
     'pathLossMode',     'none', ...
     'targetAmplitude',  targetAmp);
 
-[isarEcho, isarEchoInfo] = radar.echo_generate_target_lfm( ...
-    isarScene.targetsISAR, isarScene.radarState, isarEchoRequest, isarEchoOptions);
+targets = isarScene.targetsISAR;
+isRcs = arrayfun(@(t) isfield(t.metadata,'rcs') && isfield(t.metadata.rcs,'enabled') && ...
+    isequal(t.metadata.rcs.enabled,true), targets);
+if ~any(isRcs)
+    [isarEcho, isarEchoInfo] = radar.echo_generate_target_lfm( ...
+        targets, isarScene.radarState, isarEchoRequest, isarEchoOptions);
+    return
+end
+entry = struct('name',"", 'kind',"", 'total',[], 'groups',struct([]));
+perTarget = repmat(entry,nTarget,1);
+if any(~isRcs)
+    isarEchoRequest.targetAmplitude = targetAmp(~isRcs,:);
+    [isarEcho, isarEchoInfo] = radar.echo_generate_target_lfm( ...
+        targets(~isRcs), isarScene.radarState, isarEchoRequest, isarEchoOptions);
+    perTarget(~isRcs) = isarEcho.perTarget;
+else
+    isarEcho = struct('total',[], 'groups',struct([]), ...
+        'groupKeys',strings(0,1), 'groupNames',strings(0,1));
+    isarEchoInfo = struct('mode',echoMode, 'pulseCount',Na_ISAR, ...
+        'fastTimeCount',isarScene.NHigh, 'activeFastTimeCount',0);
+end
+for idx = 1:nTarget
+    perTarget(idx).isRcsDeferred = isRcs(idx);
+    if isRcs(idx)
+        perTarget(idx).name = targets(idx).name;
+        perTarget(idx).kind = "rcs";
+        perTarget(idx).targetAmplitude = targetAmp(idx,:);
+        perTarget(idx).echoMode = echoMode;
+    end
+end
+isarEcho.perTarget = perTarget;
+isarEchoInfo.targetCount = nTarget;
+isarEchoInfo.hasRcsDeferred = true;
 end
 
 function chunkVal = resolve_chunk_opt(cfgStruct, optStruct, fieldName)
