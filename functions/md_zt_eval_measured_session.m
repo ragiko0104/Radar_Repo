@@ -1,0 +1,525 @@
+function result = md_zt_eval_measured_session(sessionDirOrData, options)
+%MD_ZT_EVAL_MEASURED_SESSION 从实测距速与板端距离像提取逐目标微动轨迹。
+%
+% 功能说明：
+%   在各自的物理历元关联 count 观测和锁存描述符，用距离二次拟合加速度。
+%   MODEL_CA 使用每帧实际本振槽和板内已对齐的 HRRP。全场门峰值进入 H0–H3 识别器。
+%
+% 输入参数：
+%   sessionDirOrData - 实验目录，或含 hrrpFrames 的标量结构。每帧为标量结构，
+%     含 iq (32×1024×N)、cpi、rangeM、velocityMps、epochSec（首脉冲时刻，s），
+%     可附 targetId（默认 0:N-1）。可选 rvMeasurements 含 epochSec、rangeM、
+%     velocityMps，可给逐历元结构数组或 K×N 数值记录。
+%   options - 可选标量结构。targetIds 默认全部，按首见的零基航迹编号筛选；
+%     associationGateM 默认 500 m。frequencyBiasHz 按当帧零基描述符槽循环，
+%     默认 [20e6 45e6]。frameEpochsSec 可按 CPI 升序指定各 ISAR 首脉冲时刻。
+%     若 CPI 与 relay 独立计数，可按同一顺序给 hrrpFrameIds（uint32 线缆帧号）。
+%     rcmcShifts 为已应用的位移 (bin)，默认零，支持 32×1、32×K、32×K×槽，
+%     或按帧给 cell，每项 32×N，K 轴按 CPI 升序。gateHalfWidthBins 取 ca_chain 默认。
+%     slowTimeZeroPaddingFactor 默认 8。idCfg 可覆盖识别参数。
+%     enablePlot、includeVarianceImage 默认 false。无计划时，isarDelaySec 默认取
+%     RV 时长，rvRefOffsetSec 默认 0；仅 CSV 时可用显式历元恢复压缩播放的物理时间。
+% 输出参数：
+%   result - 标量结构，含 summaryTable、perTarget、sessionInfo、figureHandles。
+%     perTarget 中 tracksHz、isarImages 与 tFrames 逐帧对应。rangeFitRmsM 仅在
+%     距离二次拟合可辨时有值；两点用速度斜率，单点按匀速成像并标注来源。
+
+if nargin < 2 || isempty(options), options = struct(); end
+validateattributes(options, {'struct'}, {'scalar'});
+board = rv_isar_default_config();
+cfg = md_zt_default_config("ca_chain", struct('waveform', struct( ...
+    'fL',board.isar.fL,'fH',board.isar.fH,'Tr',board.isar.Tr, ...
+    'Ta',board.isar.Ta,'fs',board.isar.fs,'fs_scope',board.isar.fs_scope)));
+w = cfg.waveform;
+p = isarpath_settings(w);
+p.timeWindowMode = "MOVING_PULSE";
+p.timeWindowSamples = 20000;
+p.rangeFftPoints = 32768;
+p.hrrfBins = 1024;
+p.timeMarginSamples = 128;
+p.dispersionCompensationEnabled = true;
+p.cropCenterOffsetBinsEffective = 110;
+p.phaseCompensationMode = "MODEL_CA";
+p.slowTimeZeroPaddingFactor = opt(options,'slowTimeZeroPaddingFactor',p.slowTimeZeroPaddingFactor);
+half = opt(options,'gateHalfWidthBins',cfg.ca.gateHalfWidthBins);
+gateM = opt(options,'associationGateM',500);
+bias = opt(options,'frequencyBiasHz',[20e6;45e6]);
+validateattributes(p.slowTimeZeroPaddingFactor,{'numeric'},{'scalar','integer','positive','finite'});
+validateattributes(half,{'numeric'},{'scalar','integer','nonnegative','finite'});
+validateattributes(gateM,{'numeric'},{'scalar','real','nonnegative','finite'});
+validateattributes(bias,{'numeric'},{'vector','real','finite','nonempty'});
+idCfg = isar_tip_motion_cfg(opt(options,'idCfg',struct()));
+idCfg.lambdaM = opt(opt(options,'idCfg',struct()),'lambdaM',w.lambda);
+idCfg.prfHz = 1/w.Ta;
+idCfg.dwellSec = w.Na*w.Ta;
+nf = w.Na*p.slowTimeZeroPaddingFactor;
+fd = ((0:nf-1).'-floor(nf/2))/(nf*w.Ta);
+[frames, rv, info] = load_session(sessionDirOrData,options,board);
+[slots, ids] = associate_frames(frames,gateM);
+measurements = associate_rv(frames,slots,rv,gateM);
+wanted = opt(options,'targetIds',ids);
+validateattributes(wanted,{'numeric'},{'vector','integer','nonnegative','finite'});
+[found,indices] = ismember(wanted(:),ids);
+assert(all(found) && numel(unique(indices)) == numel(indices), ...
+    'MD_ZT:TargetIds','targetIds 有重复或未出现的航迹号。');
+for i = 1:numel(indices)
+    j = indices(i);
+    [perTarget(i),rows(i)] = process_track(frames,slots(:,j),ids(j),measurements{j}, ...
+        w,p,fd,half,bias,idCfg,options); %#ok<AGROW>
+end
+info.hrrpFrames = frames;
+info.processingSettings = p;
+info.waveform = w;
+info.dopplerHz = fd;
+result = struct('summaryTable',struct2table(rows(:)), 'perTarget',perTarget, ...
+    'sessionInfo',info,'figureHandles',gobjects(0));
+if opt(options,'enablePlot',false)
+    result.figureHandles = plot_session(result,opt(options,'figureVisible','on'));
+end
+end
+
+function [frames,rv,info] = load_session(source,o,board)
+rv = zeros(0,3);  % [物理时间 s、距离 m、速度 m/s]，每行一个 count 观测
+explicit = opt(o,'frameEpochsSec',[]);
+if isstruct(source)
+    validateattributes(source,{'struct'},{'scalar'});
+    raw = source.hrrpFrames;
+    if isstruct(raw), raw = num2cell(raw); end
+    assert(iscell(raw) && ~isempty(raw),'MD_ZT:Frames','hrrpFrames 不能为空。');
+    info = struct('directory',"",'epochSource',"hrrpFrames.epochSec");
+    if isfield(source,'rvMeasurements') && ~isempty(source.rvMeasurements)
+        rv = unpack_rv(source.rvMeasurements);
+    end
+else
+    mustBeTextScalar(source);
+    assert(isfolder(source),'MD_ZT:SessionDir','找不到会话目录 %s。',source);
+    files = dir(fullfile(source,'cpi_*.bin'));
+    assert(~isempty(files),'MD_ZT:Frames','%s 中缺少 cpi_*.bin。',source);
+    raw = cell(numel(files),1);
+    for k = 1:numel(files)
+        raw{k} = read_bin(fullfile(files(k).folder,files(k).name));
+    end
+    info = struct('directory',string(source),'epochSource',"");
+end
+for k = 1:numel(raw)
+    f = raw{k};
+    n = size(f.iq,3);
+    assert(isnumeric(f.iq) && ndims(f.iq)<=3 && size(f.iq,1)==32 && ...
+        size(f.iq,2)==1024 && n>=1 && n<=16 && all(isfinite(f.iq(:))), ...
+        'MD_ZT:FrameSize','每帧需要 32×1024×N 有限 IQ，1≤N≤16。');
+    validateattributes(f.cpi,{'numeric'},{'scalar','integer','>=',0,'<=',2^32-1});
+    validateattributes(f.rangeM,{'numeric'},{'vector','numel',n,'real','finite','nonnegative'});
+    validateattributes(f.velocityMps,{'numeric'},{'vector','numel',n,'real','finite'});
+    id = opt(f,'targetId',0:n-1);
+    validateattributes(id,{'numeric'},{'vector','numel',n,'integer','nonnegative','finite'});
+    assert(numel(unique(id))==n,'MD_ZT:Descriptor','同帧 targetId 必须唯一。');
+    frames(k,1) = struct('cpi',double(f.cpi),'targetId',double(id(:)), ...
+        'rangeM',double(f.rangeM(:)),'velocityMps',double(f.velocityMps(:)), ...
+        'epochSec',opt(f,'epochSec',NaN),'iq',f.iq); %#ok<AGROW>
+end
+[cpi,order] = sort([frames.cpi].');
+frames = frames(order);
+assert(all(diff(cpi)>0),'MD_ZT:Cpi','会话含重复 CPI。');
+if ~isempty(explicit)
+    validateattributes(explicit,{'numeric'},{'vector','numel',numel(cpi),'real','finite'});
+end
+if ~isstruct(source)
+    [epochs,rv,timing] = disk_timing(source,cpi,explicit,o,board);
+    info.epochSource = timing.source;
+    info.timing = timing;
+elseif ~isempty(explicit)
+    epochs = explicit;
+    info.epochSource = "options.frameEpochsSec";
+else
+    epochs = [frames.epochSec];
+end
+validateattributes(epochs,{'numeric'},{'real','finite','vector','numel',numel(cpi)});
+assert(numel(unique(epochs))==numel(cpi),'MD_ZT:Epoch','各 CPI 的慢时间必须互异。');
+for k = 1:numel(frames), frames(k).epochSec = double(epochs(k)); end
+end
+
+function f = read_bin(file)
+[fid,msg] = fopen(file,'rb','ieee-le');
+assert(fid>=0,'MD_ZT:BinOpen','%s: %s',file,msg);
+guard = onCleanup(@() fclose(fid));
+magic = fread(fid,4,'*char').';
+version = fread(fid,1,'uint8');
+n = fread(fid,1,'uint8');
+header = fread(fid,1,'uint16');
+cpi = fread(fid,1,'uint32');
+bytes = fread(fid,1,'uint32');
+assert(strcmp(magic,'HRRP') && ~isempty(bytes) && version==1 && n>=1 && n<=16 ...
+    && header==8*ceil((16+12*n)/8) && bytes==32*1024*8*n, ...
+    'MD_ZT:BinHeader','HRRP 文件头无效：%s',file);
+d = fread(fid,[3 n],'*uint32');
+assert(numel(d)==3*n && isequal(double(d(1,:)),0:n-1), ...
+    'MD_ZT:Descriptor','HRRP 槽号或描述符长度无效：%s',file);
+padding = fread(fid,header-16-12*n,'*uint8');
+assert(~any(padding) && ftell(fid)==header,'MD_ZT:BinPad','HRRP 补零无效：%s',file);
+words = fread(fid,[2 bytes/8],'int32');
+assert(numel(words)==bytes/4 && isempty(fread(fid,1,'*uint8')), ...
+    'MD_ZT:BinSize','HRRP 载荷截断或末尾有多余字节：%s',file);
+f = struct('iq',permute(reshape(complex(words(1,:),words(2,:)),1024,32,n),[2 1 3]), ...
+    'cpi',cpi,'targetId',double(d(1,:)), 'rangeM',double(d(2,:))/32, ...
+    'velocityMps',double(typecast(d(3,:),'int32'))/32);
+end
+
+function rows = unpack_rv(data)
+if istable(data), data = table2struct(data); end
+assert(isstruct(data) && all(isfield(data,{'epochSec','rangeM','velocityMps'})), ...
+    'MD_ZT:RvFields','rvMeasurements 需要 epochSec、rangeM、velocityMps。');
+parts = cell(numel(data),1);
+for k = 1:numel(data)
+    t = double(data(k).epochSec(:));
+    r = double(data(k).rangeM);
+    v = double(data(k).velocityMps);
+    assert(isequal(size(r),size(v)),'MD_ZT:RvShape','距离和速度维度不一致。');
+    if isscalar(t)
+        times = repmat(t,numel(r),1);
+    elseif isvector(r) && numel(r)==numel(t)
+        times = t;
+    else
+        assert(size(r,1)==numel(t),'MD_ZT:RvShape','矩阵每一行必须对应一个历元。');
+        times = repmat(t,size(r,2),1);
+    end
+    parts{k} = [times,r(:),v(:)];
+end
+rows = vertcat(parts{:});
+assert(isreal(rows) && all(isfinite(rows),'all') && all(rows(:,2)>=0), ...
+    'MD_ZT:RvValues','count 测量含无效值。');
+end
+
+function [epochs,rv,timing] = disk_timing(folder,cpi,explicit,o,board)
+% base 表示 RV 段起始时刻。由同一物理时基分别定位 RV 测量和 ISAR 首脉冲。
+schedulePath = fullfile(folder,'epoch_schedule.json');
+manifestPath = fullfile(folder,'frame_manifest.jsonl');
+csvPath = fullfile(folder,'rv_frames.csv');
+delay = opt(o,'isarDelaySec',board.rv.Na*board.rv.Ta);
+offset = opt(o,'rvRefOffsetSec',0);
+planIds = [];
+planTimes = [];
+if isfile(schedulePath)
+    s = jsondecode(fileread(schedulePath));
+    planTimes = double(s.epochs(:));
+    validateattributes(planTimes,{'numeric'},{'real','finite','vector','nonempty'});
+    delay = s.isar_delay_s;
+    offset = s.rv_ref_offset_s;
+    first = opt(s,'first_frame_id',0);
+    validateattributes(first,{'numeric'},{'scalar','integer','>=',0,'<',2^32});
+    assert(numel(planTimes)>=2 && all(diff(planTimes)>0) && all(diff(planTimes)+delay-offset>=0), ...
+        'MD_ZT:Schedule','历元计划必须递增，且转发预测间隔必须非负。');
+    planIds = mod(first+(0:numel(planTimes)-1).',2^32);
+end
+validateattributes(delay,{'numeric'},{'scalar','real','finite'});
+validateattributes(offset,{'numeric'},{'scalar','real','finite'});
+% 每条 manifest 是 RV(k) -> HRRP(k+1)。末条 dt_sec=null，无后继约束。
+edges = zeros(0,3);
+if isfile(manifestPath)
+    lines = strip(readlines(manifestPath,'Encoding','UTF-8'));
+    lines(lines=="") = [];
+    edges = nan(numel(lines),3);
+    for k = 1:numel(lines)
+        row = jsondecode(char(lines(k)));
+        a = row.rv_frame_id;
+        b = row.hrrp_frame_id;
+        validateattributes(a,{'numeric'},{'scalar','integer','>=',0,'<',2^32});
+        assert(b==mod(a+1,2^32),'MD_ZT:Manifest','manifest 第 %d 行帧号不连续。',k);
+        edges(k,1:2) = [a,b];
+        if ~isempty(row.dt_sec)
+            validateattributes(row.dt_sec,{'numeric'},{'scalar','real','finite','nonnegative'});
+            edges(k,3) = row.dt_sec-delay+offset;
+        end
+    end
+end
+csv = table();
+csvIds = zeros(0,1);
+if isfile(csvPath)
+    imp = detectImportOptions(csvPath,'Delimiter',',','VariableNamingRule','preserve');
+    fields = {'rx_unix_ns','frame_id','sequence','proc_latency_cycles','proc_latency_us', ...
+        'target_index','range_m','vel_mps','r_q5','v_q5'};
+    assert(all(ismember(fields,imp.VariableNames)),'MD_ZT:RvCsv','缺少 relay CSV 列。');
+    imp = setvartype(imp,'rx_unix_ns','int64');
+    imp = setvartype(imp,fields(2:end),'double');
+    csv = readtable(csvPath,imp);
+    csvIds = csv.frame_id;
+    assert(all(isfinite(csvIds) & csvIds==fix(csvIds) & csvIds>=0 & csvIds<2^32) ...
+        && all(csv.range_m==csv.r_q5/32 & csv.vel_mps==csv.v_q5/32), ...
+        'MD_ZT:RvCsv','CSV 帧号或 Q5 测量不一致。');
+end
+wireIds = double(opt(o,'hrrpFrameIds',cpi));
+validateattributes(wireIds,{'double'},{'vector','numel',numel(cpi),'integer','>=',0,'<',2^32});
+wireIds = wireIds(:);
+assert(numel(unique(wireIds))==numel(cpi),'MD_ZT:WireIds','hrrpFrameIds 必须逐帧唯一。');
+% 显式按帧提供了时间，且两边各有 K 帧时，允许从 0 分别计数的文件按采集顺序配对。
+% 丢帧、回卷等非一一情况仍通过显式线缆号或 CPI 对齐。
+loggedIds = unique(csvIds,'stable');
+if isempty(loggedIds), loggedIds = edges(:,1); end
+if isempty(loggedIds), loggedIds = planIds; end
+indexed = ~isfield(o,'hrrpFrameIds') && ~isempty(explicit) && ...
+    numel(loggedIds)==numel(cpi) && ~all(ismember(cpi,loggedIds));
+if indexed, wireIds = loggedIds(:); end
+ids = unique([wireIds;planIds(:);edges(:,1);edges(:,2);csvIds]);
+base = nan(size(ids));
+[~,ci] = ismember(wireIds,ids);
+[~,si] = ismember(planIds,ids);
+[~,ri] = ismember(csvIds,ids);
+[~,from] = ismember(edges(:,1),ids);
+[~,to] = ismember(edges(:,2),ids);
+base(si) = planTimes;
+if ~isempty(explicit)
+    base(ci) = explicit(:)-delay;
+    source = "options.frameEpochsSec";
+elseif ~isempty(planTimes)
+    source = "epoch_schedule.json";
+elseif ~isempty(from)
+    base(from(1)) = 0;
+    source = "frame_manifest.jsonl (relative physical epochs)";
+elseif ~isempty(ri)
+    % CSV 独有接收机时钟，压缩播放与人工换批时无法据此反解场景物理历元。
+    [indices,firstRow] = unique(ri,'stable');
+    base(indices) = double(csv.rx_unix_ns(firstRow)-csv.rx_unix_ns(1))*1e-9;
+    source = "rv_frames.csv (relative host receive time)";
+    warning('MD_ZT:HostClock','仅有 CSV，本次采用主机接收相对时间。压缩播放或换批实验请提供 frameEpochsSec 或历元计划。');
+else
+    error('MD_ZT:Epoch','缺少时间记录，请按 CPI 升序给出 options.frameEpochsSec。');
+end
+for k = 1:numel(from)
+    if isfinite(edges(k,3)) && isnan(base(to(k)))
+        base(to(k)) = base(from(k))+edges(k,3);
+    end
+end
+for k = numel(from):-1:1
+    if isfinite(edges(k,3)) && isnan(base(from(k)))
+        base(from(k)) = base(to(k))-edges(k,3);
+    end
+end
+epochs = base(ci)+delay;
+if ~isempty(explicit), epochs = explicit(:); end
+assert(all(isfinite(epochs)),'MD_ZT:Epoch', ...
+    '时间记录未覆盖全部 CPI（可能有丢帧或计数器重置），请指定 frameEpochsSec。');
+rv = zeros(0,4);
+if ~isempty(ri)
+    mapped = isfinite(base(ri));
+    [~,capture] = ismember(csvIds(mapped),wireIds);
+    rv = [base(ri(mapped))+offset,csv.range_m(mapped),csv.vel_mps(mapped),capture];
+end
+timing = struct('source',source,'isarDelaySec',delay,'rvRefOffsetSec',offset, ...
+    'hrrpFrameIds',wireIds,'pairedByIndex',indexed,'manifestEdges',edges, ...
+    'numMappedCountRows',size(rv,1),'numCountRows',numel(ri));
+end
+
+function [slots,ids] = associate_frames(frames,gate)
+% slots(k,j) 为第 k 个 CPI 中航迹 j 的 MATLAB 槽下标，0 表示未检出。
+[~,order] = sort([frames.epochSec]);
+slots = zeros(numel(frames),0);
+ids = zeros(0,1);
+lastR = zeros(0,1); lastV = lastR; lastT = lastR;
+for k = order(:).'
+    f = frames(k);
+    predicted = lastR+lastV.*(f.epochSec-lastT);
+    [tracks,seen] = nearest_pairs(predicted,f.rangeM,gate);
+    new = setdiff((1:numel(f.rangeM)).',seen,'stable');
+    for s = new.'
+        id = f.targetId(s);
+        if ismember(id,ids), id = max(ids)+1; end
+        ids(end+1,1) = id; %#ok<AGROW>
+        tracks(end+1,1) = numel(ids); %#ok<AGROW>
+        seen(end+1,1) = s; %#ok<AGROW>
+    end
+    slots(k,tracks) = seen.';
+    lastR(tracks,1) = f.rangeM(seen);
+    lastV(tracks,1) = f.velocityMps(seen);
+    lastT(tracks,1) = f.epochSec;
+end
+end
+
+function [left,right] = nearest_pairs(predicted,observed,gate)
+% 在距离门内优先保留最大数目的配对，再使全体配对的距离和最小。
+d = abs(predicted(:)-observed(:).');
+if isempty(d)
+    left = zeros(0,1); right = zeros(0,1);
+    return
+end
+d(d>gate) = Inf;
+pairs = matchpairs(d/max(1,gate),min(size(d))+1);
+left = pairs(:,1); right = pairs(:,2);
+end
+
+function records = associate_rv(frames,slots,rv,gate)
+% 对独立采样的 RV 在其实际测量时刻做关联。第四列标记最近一次 HRRP 观测。
+t = [frames.epochSec].';
+records = repmat({zeros(0,4)},size(slots,2),1);
+for epoch = unique(rv(:,1)).'
+    obs = rv(rv(:,1)==epoch,:);
+    anchor = zeros(size(records));
+    prediction = nan(size(records));
+    for i = 1:numel(records)
+        present = find(slots(:,i)>0);
+        k = 0;
+        if size(obs,2)==4, k = obs(1,4); end
+        if k==0 || slots(k,i)==0
+            [~,near] = min(abs(t(present)-epoch));
+            k = present(near);
+        end
+        s = slots(k,i);
+        anchor(i) = k;
+        prediction(i) = frames(k).rangeM(s)+frames(k).velocityMps(s)*(epoch-t(k));
+    end
+    [ii,jj] = nearest_pairs(prediction,obs(:,2),gate);
+    for m = 1:numel(ii)
+        i = ii(m);
+        records{i}(end+1,:) = [obs(jj(m),1:3),anchor(i)];
+    end
+end
+end
+
+function [out,row] = process_track(frames,slots,id,measured,w,p,fd,half,bias,idCfg,o)
+kList = find(slots>0);
+[t,order] = sort([frames(kList).epochSec].');
+kList = kList(order);
+n = numel(t);
+r = zeros(n,1); v = zeros(n,1); wireIds = zeros(n,1);
+for j = 1:n
+    f = frames(kList(j));
+    s = slots(kList(j));
+    r(j) = f.rangeM(s); v(j) = f.velocityMps(s); wireIds(j) = f.targetId(s);
+end
+% 有 count 的帧只取 count，缺测帧以自身历元及锁存值补齐。
+useLatch = ~ismember(kList,measured(:,4));
+record = [measured(:,1:3);t(useLatch),r(useLatch),v(useLatch)];
+isCount = [true(size(measured,1),1);false(nnz(useLatch),1)];
+[record,order] = sortrows(record,1);
+isCount = isCount(order);
+x = record(:,1)-mean(record(:,1));
+aVel = NaN; rmsM = NaN;
+if numel(unique(x))>=2
+    cv = [ones(size(x)),x]\record(:,3);
+    aVel = cv(2);
+end
+if numel(unique(x))>=3
+    aHat = isar_ca_record_acceleration(struct('t',x,'rangeM',record(:,2)));
+    linear = [ones(size(x)),x];
+    detrended = record(:,2)-0.5*aHat*x.^2;
+    rmsM = sqrt(mean((detrended-linear*(linear\detrended)).^2));
+    fitSource = "range_quadratic";
+elseif isfinite(aVel)
+    aHat = aVel;
+    fitSource = "velocity_slope";
+else
+    aHat = 0;
+    fitSource = "single_epoch_cv";
+end
+latched = struct('t',t,'rangeM',r,'velocityMps',v,'mode',"measured");
+images = cell(n,1);
+variance = cell(0,1);
+doVariance = opt(o,'includeVarianceImage',false);
+if doVariance, variance = cell(n,1); end
+tracks = nan(n,1);
+gateBins = nan(n,1);
+for j = 1:n
+    k = kList(j);
+    s = slots(k);
+    hz = bias(mod(wireIds(j),numel(bias))+1);
+    prior = isar_cone_processing_prior(latched,j,aHat,hz,w);
+    shifts = frame_shifts(opt(o,'rcmcShifts',[]),k,s,numel(frames),numel(frames(k).targetId),w.Na);
+    pulseTime = t(j)+(0:w.Na-1).'*w.Ta;
+    ref = isarpath_prior_phase(w,prior,pulseTime,p,shifts,"MODEL_CA");
+    H = double(frames(k).iq(:,:,s));
+    total = isarpath_phase_compensate(H,p,ref);
+    [images{j},valid] = isarpath_azimuth_fft(total,p);
+    if valid
+        [tracks(j),gateBins(j)] = extract_peak(total,fd,half);
+    end
+    if doVariance
+        pv = p;
+        pv.phaseCompensationMode = "VARIANCE_UNIT";
+        variance{j} = isarpath_azimuth_fft(isarpath_phase_compensate(H,pv),pv);
+    end
+end
+good = isfinite(tracks);
+identification = [];
+mode = "";
+theta = nan(1,4);
+status = "INSUFFICIENT_FRAMES";
+if nnz(good)>=9
+    peaks = table(t(good),tracks(good),'VariableNames',{'slowTimeSec','extractedTipPeakHz'});
+    step = diff(peaks.slowTimeSec);
+    if max(abs(step-median(step))) <= 1e-8*median(step)
+        idCfg.sampleStepSec = median(step);
+        nyquist = 0.5/idCfg.sampleStepSec;
+        if nyquist>idCfg.minFrequencyHz
+            idCfg.maxFrequencyHz = min(idCfg.maxFrequencyHz,nyquist);
+        end
+    end
+    identification = md_identify_tip_mode_batch(peaks, ...
+        struct('Cfg',idCfg,'DopplerBinHz',fd(2)-fd(1)));
+    mode = identification.model;
+    theta = identification.selected.theta;
+    status = "OK";
+end
+row = struct('targetIndex',id,'numFrames',nnz(good),'fittedAccelMps2',aHat, ...
+    'velSlopeAccelMps2',aVel,'rangeFitRmsM',rmsM,'selectedMode',mode, ...
+    'fpHz',theta(1),'alphaDeg',theta(2),'swingAmpDeg',theta(3),'fwHz',theta(4),'status',status);
+out = struct('targetIndex',id,'tFrames',t,'cpi',[frames(kList).cpi].','targetId',wireIds, ...
+    'rangeM',r,'velocityMps',v,'tracksHz',tracks,'gateCenterBins',gateBins, ...
+    'isarImages',{images},'varianceIsarImages',{variance},'identification',identification, ...
+    'aHat',aHat,'accelerationSource',fitSource,'status',status,'fitRecord', ...
+    table(record(:,1),record(:,2),record(:,3),isCount, ...
+    'VariableNames',{'epochSec','rangeM','velocityMps','isCount'}));
+end
+
+function shifts = frame_shifts(allShifts,k,s,nFrames,nSlots,na)
+if isempty(allShifts)
+    shifts = zeros(na,1);
+elseif iscell(allShifts)
+    assert(numel(allShifts)==nFrames && isequal(size(allShifts{k}),[na,nSlots]), ...
+        'MD_ZT:RcmcShape','位移 cell 需逐帧提供 Na×N。');
+    shifts = allShifts{k}(:,s);
+elseif isvector(allShifts) && numel(allShifts)==na
+    shifts = allShifts(:);
+else
+    assert(isnumeric(allShifts) && size(allShifts,1)==na && size(allShifts,2)==nFrames, ...
+        'MD_ZT:RcmcShape','数值位移需为 Na×K 或 Na×K×槽。');
+    if ismatrix(allShifts), shifts = allShifts(:,k); else, shifts = allShifts(:,k,s); end
+end
+validateattributes(shifts,{'numeric'},{'real','finite','column','numel',na});
+shifts = double(shifts);
+end
+
+function [hz,b] = extract_peak(total,fd,half)
+[~,b] = max(sum(abs(total).^2,1));
+gate = max(1,b-half):min(size(total,2),b+half);
+spectrum = fftshift(fft(total(:,gate),numel(fd),1),1)/size(total,1);
+power = sum(abs(spectrum).^2,2);
+[~,i0] = max(power);
+hz = fd(i0);
+if i0>1 && i0<numel(fd)
+    bins = i0+[1 0 -1];
+    lp = log(max(power(bins),realmin));
+    if lp(3)-2*lp(2)+lp(1)<0, hz = signal.Peak_fit(fd(bins),lp); end
+end
+end
+
+function figs = plot_session(result,visible)
+figs = gobjects(2,1);
+figs(1) = figure('Name','实测锥尖多普勒轨迹','Visible',visible);
+ax = axes(figs(1)); hold(ax,'on');
+for t = result.perTarget
+    plot(ax,t.tFrames,t.tracksHz,'o-','DisplayName',sprintf('目标 %d',t.targetIndex));
+end
+grid(ax,'on'); legend(ax,'show'); xlabel(ax,'ISAR 首脉冲历元 (s)'); ylabel(ax,'锥尖峰值 (Hz)');
+figs(2) = figure('Name','实测加速度与微动识别','Visible',visible);
+ax = axes(figs(2));
+T = result.summaryTable;
+x = (1:height(T)).';
+plot(ax,x,T.fittedAccelMps2,'o',x,T.velSlopeAccelMps2,'x');
+labels = "目标 "+string(T.targetIndex)+" "+T.selectedMode;
+labels(T.status~="OK") = "目标 "+string(T.targetIndex(T.status~="OK"))+" 帧数不足";
+xticks(ax,1:height(T)); xticklabels(ax,labels);
+ylabel(ax,'径向加速度 (m/s²)'); legend(ax,{'成像用加速度','速度斜率'}); grid(ax,'on');
+end
+
+function value = opt(s,key,fallback)
+if isfield(s,key) && ~isempty(s.(key)), value = s.(key); else, value = fallback; end
+end
+
