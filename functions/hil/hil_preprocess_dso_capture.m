@@ -10,7 +10,8 @@ function prep = hil_preprocess_dso_capture(capture, scene, hilCfg, options)
 %             启用 useTimeOrigin 时使用首样本时刻 timeOriginSec (s)。也可传入 prep。
 %   scene   - rv_isar_build_scene 返回的标量场景。
 %   hilCfg  - HIL 配置，rx.hardwareDelaySec 单位 s，正值表示采集信号滞后。
-%   options - 可选标量结构，chain 默认由波形推断，useTimeOrigin 默认 false。
+%   options - 可选标量结构，chain 默认由波形及 compositeSliceMode 推断，
+%             useTimeOrigin 默认 false。segmentOffsetSec 为段首相对触发的偏移 (s)，默认 0。
 %
 % 输出参数：
 %   prep - 标量结构，frameMatrix 为 Na×round(T*fsHz) 复解析电压矩阵 (V)。
@@ -21,7 +22,20 @@ if nargin < 4 || isempty(options), options = struct(); end
 validateattributes(capture, {'struct'}, {'scalar'});
 validateattributes(options, {'struct'}, {'scalar'});
 chain = extractBefore(string(hilCfg.tx.waveformType), "_");
-if isfield(options, 'chain'), chain = string(options.chain); end
+composite = chain == "composite";
+if isfield(options,'chain')
+    chain = string(options.chain);
+elseif composite
+    mode = string(hilCfg.rx.compositeSliceMode);
+    if ~ismember(mode,["rv_only","isar_only"])
+        error('hil:AmbiguousSlice','复合采集需指定 options.chain 或选择 rv_only / isar_only。');
+    end
+    chain = extractBefore(mode,"_");
+end
+segmentOffsetSec = 0;
+if isfield(options,'segmentOffsetSec'), segmentOffsetSec = options.segmentOffsetSec; end
+validateattributes(segmentOffsetSec,{'numeric'},{'scalar','real','finite'});
+segmentOffsetSec = double(segmentOffsetSec);
 mustBeTextScalar(chain);
 mustBeMember(chain, ["rv","isar"]);
 fsHz = 200e6;
@@ -45,10 +59,11 @@ if isfield(capture, 'frameMatrix')
     end
     validateattributes(capture.frameMatrix, {'double'}, {'size',[timing.Na,nRecord],'finite'});
     prep = capture;
+    if ~isfield(prep,'segmentOffsetSec'), prep.segmentOffsetSec = segmentOffsetSec; end
     return
 end
 
-validateattributes(capture.voltageV, {'numeric'}, {'vector','real','finite','nonempty'});
+validateattributes(capture.voltageV, {'numeric'}, {'vector','real','nonempty'});
 inputHz = double(capture.sampleRateHz);
 validateattributes(inputHz, {'double'}, {'scalar','real','positive','finite'});
 % UXR 驱动从 preamble 的 XINC 取倒数，允许浮点舍入误差。
@@ -69,13 +84,28 @@ if isfield(options, 'useTimeOrigin')
 end
 delaySec = hilCfg.rx.hardwareDelaySec;
 validateattributes(delaySec, {'numeric'}, {'scalar','real','finite'});
-offset = (delaySec - originSec) * fsHz;
+offset = (delaySec + segmentOffsetSec - originSec) * fsHz;
 if abs(offset - round(offset)) <= 16*eps(max(1,abs(offset)))
     offset = round(offset);
 end
 first = floor(offset);
 fraction = offset - first;
-v = double(capture.voltageV(:));
+if composite
+    % 先隔离本段再做直流估计和 Hilbert 变换。截取起点保持在原抽取网格上。
+    begin = max(0,first)*decimation;
+    stop = (offset+timing.Na*timing.Ta*fsHz)*decimation;
+    if abs(stop-round(stop)) <= 16*eps(max(1,abs(stop))), stop = round(stop); end
+    stop = min(numel(capture.voltageV),ceil(stop));
+    if begin >= stop
+        error('hil:MissingPulse','所选段的第 1 个脉冲在采集范围之外。');
+    end
+    v = double(capture.voltageV(begin+1:stop));
+    v = v(:);
+    first = first - begin/decimation;
+else
+    v = double(capture.voltageV(:));
+end
+validateattributes(v,{'double'},{'finite'});
 lastSample = (numel(v)-1)/decimation;
 if decimation ~= 1
     v = resample(v, 1, decimation);
@@ -118,5 +148,5 @@ end
 prep = struct('chain',chain,'frameMatrix',frame,'fsHz',fsHz,'Na',timing.Na, ...
     'Ta',timing.Ta,'T',timing.T,'inputSampleRateHz',inputHz, ...
     'hardwareDelaySec',delaySec,'timeOriginSec',originSec,'dcOffsetV',dcOffsetV, ...
-    'paddedSamples',padded);
+    'paddedSamples',padded,'segmentOffsetSec',segmentOffsetSec);
 end

@@ -9,7 +9,7 @@ function stream = hil_stream_rv_rf(scene, hilCfg, options)
 %   scene   - 1×1 struct，rv_isar_build_scene 返回的通用场景。
 %   hilCfg  - 1×1 struct，hil_default_config 返回的 HIL 配置。
 %   options - 可选 1×1 struct，targetAmplitude 为目标数×Na 或目标数×1
-%             的相干幅度（无量纲），默认全 1。
+%             的相干幅度（无量纲），默认全 1。applyMicroMotion 默认 false。
 %
 % 输出参数：
 %   stream - 1×1 struct，含 plan、wf、peakScale、numChunks 和 getChunk。
@@ -26,19 +26,15 @@ wf = rvpath_derive_waveform(scene.cfgRV);
 % 两个入口共用同一分块合成器。此描述已含绝对射频和各段状态查询波长。
 rf.plan = plan;
 rf.targets = scene.targets;
-rf.radarState = repmat(scene.radarState, 1, numel(wf.f0_v));
-for j = 1:numel(wf.f0_v)
-    rf.radarState(j).carrierFrequencyHz = wf.fc_v(j);
-    rf.radarState(j).wavelengthM = scene.constants.c / wf.fc_v(j);
+if isfield(options,'applyMicroMotion')
+    validateattributes(options.applyMicroMotion,{'logical'},{'scalar'});
+    if options.applyMicroMotion && ~strcmpi(scene.cfgISAR.bodyRotationMode,'none')
+        rf.targets = isar_apply_micro_motion(scene.targets,scene.cfgISAR);
+    end
 end
-rf.f0Hz = wf.fc + wf.f0_v;
-rf.f1Hz = wf.fc + wf.f1_v;
-rf.deltaSec = wf.delta_tau;
-rf.widthSec = wf.Tr;
-rf.recordSec = wf.T;
-rf.epochSec = wf.slowTimeSec;
+rf.rvWf = wf;
+rf.radarState = scene.radarState;
 rf.c = scene.constants.c;
-rf.frozen = false;
 stream = hil_stream_isar_rf(struct('lfmSequence', rf), hilCfg, options);
 stream.wf = wf;
 end

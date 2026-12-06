@@ -24,7 +24,8 @@ hilCfg.tx = struct('waveformType', "isar_rf", 'fsAwgHz', 64e9, ...
     'fsBasebandHz', 200e6, 'chunkSamples', 16384000, ...
     'normalizationMode', "exactScan", 'peakHeadroom', 1.05, ...
     'resampleHalfFilterLen', 10, 'resamplePadSamplesIn', 16, ...
-    'rfInterpSampleRateHz', 1e6, 'saveToDisk', false);
+    'rfInterpSampleRateHz', 1e6, 'saveToDisk', false, ...
+    'frameEpochsSec', 0, 'rvIsarGapSec', 0, 'interFrameGapSec', 0);
 hilCfg.awg = struct('ipAddress', "169.254.213.173", 'visaAddress', "", ...
     'timeoutSec', 120, 'binblockChunkSamples', 512000, ...
     'markerMode', "ch3_ch4", 'ch3MarkerType', "frame_sync", ...
@@ -34,10 +35,11 @@ hilCfg.dso = struct('ipAddress', "169.254.0.10", 'visaAddress', "", ...
     'interface', "inst0", 'channel', 1, 'sampleRateHz', 1e9, ...
     'captureDurationSec', [], 'triggerSource', "EXT", ...
     'triggerLevelV', 0.2, 'triggerSlope', "POS", 'readChunkSamples', 4e6, ...
-    'timeoutSec', 60, 'useMock', false);
+    'timeoutSec', 60, 'useMock', false, 'waveformFormat', "WORD");
 hilCfg.rx = struct('loMode', "multi_lo", 'sharedLoStartSec', [], ...
     'sharedBeatOffsetHz', [], 'hardwareDelaySec', 0, 'removeDc', true, ...
-    'analyticMethod', "hilbert");
+    'analyticMethod', "hilbert", 'compositeSliceMode', "auto", ...
+    'frameIndex', 1, 'useRvPriorForIsar', true);
 
 if nargin >= 1 && ~isempty(overrides)
     validateattributes(overrides, {'struct'}, {'scalar'}, mfilename, 'overrides');
@@ -46,7 +48,16 @@ end
 tx = hilCfg.tx;
 mustBeTextScalar(tx.waveformType);
 mustBeTextScalar(tx.normalizationMode);
-mustBeMember(tx.waveformType, ["isar_rf","rv_rf","isar_if_200m","rv_bb_200m"]);
+mustBeMember(tx.waveformType, ["isar_rf","rv_rf","isar_if_200m","rv_bb_200m","composite_rf","composite_200m"]);
+validateattributes(tx.frameEpochsSec, {'numeric'}, {'real','finite','vector','nonempty'});
+if ~issorted(tx.frameEpochsSec(:))
+    error('hil:FrameEpochOrder', 'frameEpochsSec 必须非递减。');
+end
+hilCfg.tx.frameEpochsSec = double(tx.frameEpochsSec(:));
+validateattributes(tx.rvIsarGapSec, {'numeric'}, {'scalar','real','finite','nonnegative'});
+validateattributes(tx.interFrameGapSec, {'numeric'}, {'scalar','real','finite','nonnegative'});
+hilCfg.tx.rvIsarGapSec = double(tx.rvIsarGapSec);
+hilCfg.tx.interFrameGapSec = double(tx.interFrameGapSec);
 mustBeMember(tx.normalizationMode, ["exactScan","marginEstimate"]);
 if ~isequal(tx.fsAwgHz, 64e9) || ~isequal(tx.fsBasebandHz, 200e6)
     error('hil:SampleRates', '要求 64 GSa/s 和 200 MSa/s 两个固定时钟，倍率为 320。');
@@ -73,9 +84,16 @@ validateattributes(awg.markerPulseWidthSec, {'double'}, {'scalar','real','finite
 validateattributes(awg.amplitudeVpp, {'double'}, {'vector','numel',3,'real','finite','positive'});
 validateattributes(awg.offsetV, {'double'}, {'vector','numel',3,'real','finite'});
 mustBeMember(hilCfg.dso.interface, ["inst0","hislip0"]);
-mustBeMember(hilCfg.dso.sampleRateHz, [1e9 200e6]);
+mustBeMember(hilCfg.dso.sampleRateHz, [200e6 1e9 40e9 50e9 64e9 80e9 128e9]);
+mustBeTextScalar(hilCfg.dso.waveformFormat);
+hilCfg.dso.waveformFormat = upper(string(hilCfg.dso.waveformFormat));
+mustBeMember(hilCfg.dso.waveformFormat, ["WORD","BYTE"]);
 mustBeMember(hilCfg.dso.triggerSource, ["AUX","CHAN2","EXT","IMMEDIATE"]);
 mustBeMember(hilCfg.rx.loMode, ["multi_lo","shared_lo"]);
+mustBeTextScalar(hilCfg.rx.compositeSliceMode);
+mustBeMember(hilCfg.rx.compositeSliceMode, ["auto","both","rv_only","isar_only"]);
+validateattributes(hilCfg.rx.frameIndex, {'numeric'}, {'scalar','real','finite','positive','integer'});
+validateattributes(hilCfg.rx.useRvPriorForIsar, {'logical'}, {'scalar'});
 end
 
 function base = merge_fields(base, overrides)

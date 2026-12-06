@@ -37,31 +37,29 @@ mustBeMember(awg.markerMode, ["ch3","ch3_ch4"]);
 mustBeMember(awg.ch3MarkerType, "frame_sync");
 validateattributes(awg.markerPulseWidthSec, {'double'}, {'scalar','real','nonnegative','finite'});
 width = min(plan.rawSamplesAwg, round(awg.markerPulseWidthSec * plan.fsAwgHz));
-frameCount = max(0, min(count, width - chunkOffsetSamples));
-marker1(1:frameCount) = true;
+frameStarts = 0;
+if isfield(plan,'frames'), frameStarts = plan.frames.offsetSamples; end
+marker1 = mark_intervals(marker1,frameStarts,chunkOffsetSamples,width,plan.rawSamplesAwg);
 if strcmp(awg.markerMode, 'ch3_ch4')
     mustBeMember(awg.ch4MarkerType, ["frame_sync","pri_sync"]);
     if strcmp(awg.ch4MarkerType, 'frame_sync')
         marker2 = marker1;
-    elseif count > 0 && width > 0
-        % 合并相邻或重叠区间，直接置位，临时索引数至多为 Na。
-        starts = plan.pulses.offsetSamples - chunkOffsetSamples;
-        stops = min(starts + width, plan.rawSamplesAwg - chunkOffsetSamples);
-        active = (starts < count) & (stops > 0) & (starts < stops);
-        starts = max(0, starts(active));
-        stops = min(count, stops(active));
-        if ~isempty(starts)
-            newRun = [true; starts(2:end) > stops(1:end-1)];
-            starts = starts(newRun);
-            stops = stops([newRun(2:end); true]);
-            for idx = 1:numel(starts)
-                marker2(starts(idx)+1:stops(idx)) = true;
-            end
-        end
+    else
+        marker2 = mark_intervals(marker2,plan.pulses.offsetSamples,chunkOffsetSamples,width,plan.rawSamplesAwg);
     end
 end
+
 lowByte = uint16(typecast(q8(:), 'uint8'));
 word = lowByte + uint16(256) .* uint16(marker1(:)) + uint16(512) .* uint16(marker2(:));
 packedData = reshape(typecast(word, 'int16'), size(q8));
 dataFormat = 'int16';
+end
+
+function mask = mark_intervals(mask,starts,offset,width,rawCount)
+starts = starts(:) - offset;
+stops = min(starts + width, rawCount-offset);
+active = (starts < numel(mask)) & (stops > 0) & (starts < stops);
+for idx = find(active).'
+    mask(max(0,starts(idx))+1:min(numel(mask),stops(idx))) = true;
+end
 end

@@ -25,27 +25,38 @@ if nargin < 3 || isempty(options)
     options = struct();
 end
 validateattributes(options, {'struct'}, {'scalar'});
-% RV 入口传入已展开的六段波形，复用本文件的稀疏调度和公共库算子。
+% RV 和复合入口只传扫频参数，共用下方的调度和分块合成器。
 if isfield(scene, 'lfmSequence')
     stream = build_rf_stream(scene.lfmSequence, hilCfg.tx, options);
     return
 end
 hilCfg.tx.waveformType = "isar_rf";
-plan = hil_plan_waveforms(scene, hilCfg);
 if ~isfield(options, 'priorMotion'), options.priorMotion = []; end
 if ~isfield(options, 'sceneOptions'), options.sceneOptions = struct(); end
+noMotion = isfield(scene.cfgISAR,'bodyRotationMode') && strcmpi(scene.cfgISAR.bodyRotationMode,'none');
+if noMotion
+    scene.cfgISAR.bodyRotationMode = "constantBodyRate";
+    scene.cfgISAR.omegaBody_B = [0 0 0];
+end
 try
     isarScene = isarpath_build_scene(scene, options.priorMotion, options.sceneOptions);
 catch err
     if ~strcmp(err.identifier, 'RadarProject:ISARMotion:UnobservableAspect'), rethrow(err), end
     isarScene = acquisition_without_cross_range(scene, options);
 end
+if noMotion
+    isarScene.cfg.bodyRotationMode = "none";
+    isarScene.microMotion.mode = "none";
+end
+if isfield(options,'sceneOnly') && options.sceneOnly
+    stream = struct('isarScene',isarScene);
+    return
+end
 cfg = isarScene.cfg;
 mustBeMember(cfg.echoMode, ["fastTimeExact","stopAndGo"]);
-rf = struct('plan', plan, 'targets', isarScene.targetsISAR, 'radarState', isarScene.radarState, ...
-    'f0Hz', cfg.fL, 'f1Hz', cfg.fH, 'deltaSec', isarScene.tauTxSec, ...
-    'widthSec', cfg.Tr, 'recordSec', cfg.T, 'epochSec', isarScene.pulseTimeSec, ...
-    'c', cfg.propagationSpeed, 'frozen', strcmp(cfg.echoMode, 'stopAndGo'));
+plan = hil_plan_waveforms(scene,hilCfg);
+rf = struct('plan',plan,'targets',isarScene.targetsISAR,'radarState',isarScene.radarState, ...
+    'isarScene',isarScene,'c',cfg.propagationSpeed);
 stream = build_rf_stream(rf, hilCfg.tx, options);
 stream.isarScene = isarScene;
 end
@@ -101,6 +112,23 @@ plan = rf.plan;
 fs = plan.fsAwgHz;
 nTarget = numel(rf.targets);
 nPulse = height(plan.pulses);
+if isfield(rf,'rvWf') || isfield(rf,'isarScene')
+    rf = expand_sequence(rf);
+end
+% 一行对应一个扫频分量。单链 RV 的六个分量可映射到同一记录。
+if ~isfield(rf,'pulseIndex'), rf.pulseIndex = (1:nPulse).'; end
+nChirps = numel(rf.pulseIndex);
+if ~isfield(rf,'originSec'), rf.originSec = plan.pulses.startTimeSec(rf.pulseIndex); end
+for name = ["f0Hz","f1Hz","deltaSec","widthSec","recordSec","epochSec","frozen","radarState"]
+    value = rf.(name);
+    if isscalar(value)
+        rf.(name) = repmat(value,nChirps,1);
+    elseif ~isvector(value) || numel(value) ~= nChirps
+        error('hil:RfSequenceLength','%s 必须是标量或逐扫频分量向量。',name);
+    else
+        rf.(name) = value(:);
+    end
+end
 amp = ones(nTarget, nPulse);
 if isfield(options, 'targetAmplitude') && ~isempty(options.targetAmplitude)
     a = options.targetAmplitude;
@@ -113,48 +141,51 @@ if isfield(options, 'targetAmplitude') && ~isempty(options.targetAmplitude)
     end
     amp = double(a);
 end
-validateattributes(rf.widthSec, {'double'}, {'scalar','positive','finite'});
+validateattributes(rf.widthSec, {'double'}, {'real','positive','finite'});
+validateattributes(rf.recordSec, {'double'}, {'real','positive','finite'});
+validateattributes(rf.epochSec, {'double'}, {'real','finite'});
+validateattributes(rf.deltaSec, {'double'}, {'real','finite'});
 validateattributes(rf.c, {'double'}, {'scalar','positive','finite'});
-if any(abs([rf.f0Hz rf.f1Hz]) >= fs/2)
+if any(~isfinite([rf.f0Hz;rf.f1Hz]) | abs([rf.f0Hz;rf.f1Hz]) >= fs/2)
     error('hil:RfNyquist', '射频端点须位于 AWG 的第一奈奎斯特区。');
 end
-if ~rf.frozen && any(~[rf.targets.supportsFastTimeExact])
+if any(~rf.frozen) && any(~[rf.targets.supportsFastTimeExact])
     error('hil:FastTimeModel', '所选目标不支持脉内连续状态查询。');
 end
 
 blocks = cell(plan.numChunks, 1);
-for p = 1:nPulse
-    origin = plan.pulses.startTimeSec(p) * fs;
+for j = 1:nChirps
+    p = rf.pulseIndex(j);
+    origin = rf.originSec(j) * fs;
     recordFirst = plan.pulses.offsetSamples(p);
-    recordLast = plan.pulses.recordEndExclusiveSamples(p) - 1;
-    for j = 1:numel(rf.deltaSec)
-        for m = find(amp(:,p) ~= 0).'
-            target = rf.targets(m);
-            radarState = rf.radarState(j);
-            edges = echo_edges(rf, p, j, target, radarState);
-            % 外扩一个 AWG 点，最终门限由公共库逐点判定，含两端点。
-            first = max(recordFirst, floor(origin + edges(1)*fs) - 1);
-            last = min(recordLast, ceil(origin + edges(2)*fs) + 1);
-            if first > last, continue, end
-            for k = floor(first/plan.chunkSamples)+1:floor(last/plan.chunkSamples)+1
-                b = plan.chunks(k);
-                w.first = max(first, b.offsetSamples);
-                w.last = min(last, b.offsetSamples + b.lengthSamples - 1);
-                w.origin = origin;
-                w.target = m;
-                w.segment = j;
-                w.epochSec = rf.epochSec(p);
-                w.amplitude = amp(m,p);
-                w.f0Hz = rf.f0Hz(j);
-                w.f1Hz = rf.f1Hz(j);
-                w.echoOptions = struct('DeltaTauSec', rf.deltaSec(j), ...
-                    'PulseWidthSec', rf.widthSec, 'PropagationSpeed', rf.c, ...
-                    'FastTimeChunkSize', 16384, 'ScattererChunkSize', 16);
-                if isempty(blocks{k})
-                    blocks{k} = w;
-                else
-                    blocks{k}(end+1) = w;
-                end
+    recordEnd = round((rf.originSec(j)+rf.recordSec(j))*fs);
+    recordLast = min(plan.pulses.recordEndExclusiveSamples(p),recordEnd) - 1;
+    for m = find(amp(:,p) ~= 0).'
+        target = rf.targets(m);
+        radarState = rf.radarState(j);
+        edges = echo_edges(rf, j, target, radarState);
+        % 外扩一个 AWG 点，最终门限由公共库逐点判定，含两端点。
+        first = max(recordFirst, floor(origin + edges(1)*fs) - 1);
+        last = min(recordLast, ceil(origin + edges(2)*fs) + 1);
+        if first > last, continue, end
+        for k = floor(first/plan.chunkSamples)+1:floor(last/plan.chunkSamples)+1
+            b = plan.chunks(k);
+            w.first = max(first, b.offsetSamples);
+            w.last = min(last, b.offsetSamples + b.lengthSamples - 1);
+            w.origin = origin;
+            w.target = m;
+            w.segment = j;
+            w.epochSec = rf.epochSec(j);
+            w.amplitude = amp(m,p);
+            w.f0Hz = rf.f0Hz(j);
+            w.f1Hz = rf.f1Hz(j);
+            w.echoOptions = struct('DeltaTauSec', rf.deltaSec(j), ...
+                'PulseWidthSec', rf.widthSec(j), 'PropagationSpeed', rf.c, ...
+                'FastTimeChunkSize', 16384, 'ScattererChunkSize', 16);
+            if isempty(blocks{k})
+                blocks{k} = w;
+            else
+                blocks{k}(end+1) = w;
             end
         end
     end
@@ -194,20 +225,85 @@ stream = struct('plan', plan, 'peakScale', scale, 'numChunks', plan.numChunks, .
     'getChunk', @(k) read_chunk(k, rf, blocks, tx.rfInterpSampleRateHz, scale));
 end
 
-function edges = echo_edges(rf, p, j, target, radarState)
+function rf = expand_sequence(rf)
+plan = rf.plan;
+pulses = plan.pulses;
+composite = plan.waveformType == "composite_rf";
+if ismember('segmentKind',pulses.Properties.VariableNames)
+    rvRows = pulses.segmentKind == "rv";
+else
+    rvRows = repmat(isfield(rf,'rvWf'),height(pulses),1);
+end
+repeat = ones(height(pulses),1);
+if ~composite, repeat(rvRows) = 6; end
+p = reshape(repelem((1:height(pulses)).',repeat),[],1);
+rv = rvRows(p);
+n = numel(p);
+epochs = plan.frames.epochSec;
+if ismember('frameIndex',pulses.Properties.VariableNames)
+    frame = pulses.frameIndex(p);
+else
+    frame = ones(n,1);
+end
+rf.pulseIndex = p;
+rf.originSec = pulses.startTimeSec(p);
+rf.epochSec = reshape(epochs(frame),[],1);
+rf.f0Hz = zeros(n,1);
+rf.f1Hz = zeros(n,1);
+rf.deltaSec = zeros(n,1);
+rf.widthSec = zeros(n,1);
+rf.recordSec = zeros(n,1);
+rf.frozen = false(n,1);
+rf.radarState = repmat(rf.radarState,n,1);
+if any(rv)
+    wf = rf.rvWf;
+    segment = repmat((1:6).',wf.Na*numel(epochs),1);
+    rf.f0Hz(rv) = wf.fc + wf.f0_v(segment);
+    rf.f1Hz(rv) = wf.fc + wf.f1_v(segment);
+    rf.deltaSec(rv) = wf.delta_tau(segment);
+    rf.widthSec(rv) = wf.Tr;
+    rf.recordSec(rv) = wf.T;
+    slowTime = reshape(repelem(wf.slowTimeSec,6),[],1);
+    rf.epochSec(rv) = rf.epochSec(rv) + repmat(slowTime,numel(epochs),1);
+    if composite
+        % 一条记录内六个发射起点共享同一快时间原点和接收窗。
+        origins = rf.originSec(rv);
+        rf.originSec(rv) = reshape(repelem(origins(1:6:end),6),[],1);
+    end
+    carriers = num2cell(reshape(wf.fc_v(segment),[],1));
+    wavelengths = num2cell(rf.c ./ reshape(wf.fc_v(segment),[],1));
+    [rf.radarState(rv).carrierFrequencyHz] = carriers{:};
+    [rf.radarState(rv).wavelengthM] = wavelengths{:};
+end
+if any(~rv)
+    s = rf.isarScene;
+    cfg = s.cfg;
+    rf.f0Hz(~rv) = cfg.fL;
+    rf.f1Hz(~rv) = cfg.fH;
+    rf.deltaSec(~rv) = s.tauTxSec;
+    rf.widthSec(~rv) = cfg.Tr;
+    rf.recordSec(~rv) = cfg.T;
+    rf.frozen(~rv) = strcmp(cfg.echoMode,'stopAndGo');
+    first = cfg.startTimeSec;
+    if composite, first = pulses.startTimeSec(find(~rvRows,1)); end
+    rf.epochSec(~rv) = rf.epochSec(~rv) + repmat(first + s.slowTimeRelativeSec,numel(epochs),1);
+end
+end
+
+function edges = echo_edges(rf, j, target, radarState)
 % 对低速目标，t - 2R(t)/c 严格递增。用接收时刻更新包络两端，
 % 避免以脉首距离截断靠近/远离目标的首尾。查询限制在记录窗内。
 query = 0;
 for iter = 1:8
-    state = scatterermodel.evaluateTarget(target, radarState, rf.epochSec(p)+query);
+    state = scatterermodel.evaluateTarget(target, radarState, rf.epochSec(j)+query);
     range = [min(state.rangeM(:,1)), max(state.rangeM(:,end))];
-    edges = rf.deltaSec(j) + 2*range/rf.c + [0 rf.widthSec];
-    next = min(rf.recordSec, max(0, edges));
-    if rf.frozen || max(abs(next-query))*rf.plan.fsAwgHz < 0.25, return, end
+    edges = rf.deltaSec(j) + 2*range/rf.c + [0 rf.widthSec(j)];
+    next = min(rf.recordSec(j), max(0, edges));
+    if rf.frozen(j) || max(abs(next-query))*rf.plan.fsAwgHz < 0.25, return, end
     query = next;
 end
 % 极端情况下保留整段记录，由算子的逐散射点门控确定支持区间。
-edges = [0 rf.recordSec];
+edges = [0 rf.recordSec(j)];
 end
 
 function windows = sample_windows(windows, rf, interpRateHz)
@@ -216,7 +312,7 @@ for j = 1:numel(windows)
     w = windows(j);
     t0 = (w.first-w.origin)/fs;
     t1 = (w.last-w.origin)/fs;
-    if rf.frozen
+    if rf.frozen(w.segment)
         t = 0;
     else
         % 含交集首末样点，短窗也保留足够的三次插值节点。

@@ -1,5 +1,5 @@
 function capture = hil_dso_capture(dsoConn, hilCfg, options)
-%HIL_DSO_CAPTURE 分段读取 UXR 的实数 WORD 波形并按实测波形头定标。
+%HIL_DSO_CAPTURE 分块读取 UXR 的 WORD 或 BYTE 波形并按实测波形头定标。
 %
 % 功能说明：
 %   配置采集或停止面板上的当前记录，锁定同一帧后以 1 为首点读取各块。
@@ -8,7 +8,7 @@ function capture = hil_dso_capture(dsoConn, hilCfg, options)
 % 输入参数：
 %   dsoConn - 1×1 struct，hil_dso_connect 的返回值。
 %   hilCfg  - 1×1 struct，dso 含通道、采样率 (Hz)、采集时长 (s)、触发
-%             和读块点数。空时长默认所选波形 Na×Ta 加 10% 护卫余量。
+%             和读块点数。空时长默认一帧（含复合段间隙）加 10% 余量。
 %   options - 可选标量结构。configureInstrument 默认 true；false 时停止并
 %             读取面板记录。saveMatPath 默认空，仅显式给定时保存 capture。
 %
@@ -35,7 +35,12 @@ end
 cfg = hilCfg.dso;
 validateattributes(cfg.channel,{'numeric'},{'scalar','integer','>=',1,'<=',4});
 chunk = cfg.readChunkSamples;
-validateattributes(chunk,{'numeric'},{'scalar','integer','positive','<=',floor(999999999/2)});
+format = "WORD";
+if isfield(cfg,'waveformFormat'), format = upper(string(cfg.waveformFormat)); end
+mustBeTextScalar(format);
+mustBeMember(format,["WORD","BYTE"]);
+bytesPerPoint = 1 + double(format == "WORD");
+validateattributes(chunk,{'numeric'},{'scalar','integer','positive','<=',floor(999999999/bytesPerPoint)});
 chunk = double(chunk);
 firstLog = numel(dsoConn.getLog())+1;
 dsoConn.writeLine(':SYSTem:HEADer OFF');
@@ -51,18 +56,20 @@ else
 end
 capturedAt = datetime('now','TimeZone','local');
 dsoConn.writeLine(sprintf(':WAVeform:SOURce CHANnel%d',cfg.channel));
-dsoConn.writeLine(':WAVeform:FORMat WORD');
-dsoConn.writeLine(':WAVeform:BYTeorder LSBFirst');
+dsoConn.writeLine(":WAVeform:FORMat " + format);
+if format == "WORD"
+    dsoConn.writeLine(':WAVeform:BYTeorder LSBFirst');
+end
 dsoConn.writeLine(':WAVeform:STReaming OFF');
 check_error(dsoConn);
-p = parse_preamble(dsoConn.query(':WAVeform:PREamble?'));
+p = parse_preamble(dsoConn.query(':WAVeform:PREamble?'),format,cfg.useMock);
 voltageV = zeros(p.points,1,'single');
 received = 0;
 while received < p.points
     count = min(chunk,p.points-received);
     dsoConn.writeLine(sprintf(':WAVeform:DATA? %d,%d',received+1,count));
     try
-        raw = read_words(dsoConn,count);
+        raw = read_block(dsoConn,count,bytesPerPoint);
     catch cause
         % 错位后的剩余二进制字节不能作为下一次 SCPI 文本响应。
         dsoConn.close();
@@ -86,7 +93,7 @@ end
 
 function trigger = configure_capture(conn,hilCfg)
 cfg = hilCfg.dso;
-mustBeMember(cfg.sampleRateHz,[200e6 1e9]);
+mustBeMember(cfg.sampleRateHz,[200e6 1e9 40e9 50e9 64e9 80e9 128e9]);
 trigger = upper(string(cfg.triggerSource));
 mustBeMember(trigger,["AUX","EXT","CHAN2","IMMEDIATE"]);
 if trigger ~= "IMMEDIATE"
@@ -96,16 +103,15 @@ end
 duration = cfg.captureDurationSec;
 autoRange = isempty(duration);
 if autoRange
-    if startsWith(hilCfg.tx.waveformType,'isar')
-        timing = hilCfg.simCfg.isar;
+    if startsWith(hilCfg.tx.waveformType,'composite_')
+        duration = chain_duration(hilCfg.simCfg.rv) + hilCfg.tx.rvIsarGapSec + ...
+            chain_duration(hilCfg.simCfg.isar);
+    elseif startsWith(hilCfg.tx.waveformType,'isar')
+        duration = chain_duration(hilCfg.simCfg.isar);
     else
-        timing = hilCfg.simCfg.rv;
+        duration = chain_duration(hilCfg.simCfg.rv);
     end
-    pri = timing.T;
-    if isfield(timing,'Ta') && ~isempty(timing.Ta)
-        pri = timing.Ta;
-    end
-    duration = (timing.Na*pri)*1.1;
+    duration = duration*1.1;
 end
 validateattributes(duration,{'numeric'},{'scalar','real','positive','finite'});
 points = ceil(duration*cfg.sampleRateHz);
@@ -167,6 +173,12 @@ if str2double(reply) ~= 1
 end
 end
 
+function duration = chain_duration(timing)
+pri = timing.T;
+if isfield(timing,'Ta') && ~isempty(timing.Ta), pri = timing.Ta; end
+duration = timing.Na*pri;
+end
+
 function check_error(conn)
 validate_reply(conn.query(':SYST:ERR?'));
 end
@@ -177,7 +189,7 @@ if isempty(regexp(strip(string(reply)),'^[+-]?0\s*,','once'))
 end
 end
 
-function p = parse_preamble(reply)
+function p = parse_preamble(reply,format,mock)
 p.raw = strip(string(reply));
 % 日期、型号等带引号的扩展文本可含逗号，按 CSV 字段边界分隔。
 fields = strip(string(regexp(char(p.raw),',(?=(?:[^"]*"[^"]*")*[^"]*$)','split')));
@@ -185,10 +197,13 @@ if numel(fields) < 10
     error('hil:DsoPreamble','UXR 波形头不足 10 项：%s',p.raw);
 end
 values = str2double(fields(1:10));
-if ~isreal(values) || any(~isfinite(values)) || values(1) ~= 2 || ...
+% UXR 手册表 19 的 BYTE 编号是 1；测试用 Mock 还支持约定的编号 0。
+validFormat = values(1) == 1 + double(format == "WORD") || ...
+    (mock && format == "BYTE" && values(1) == 0);
+if ~isreal(values) || any(~isfinite(values)) || ~validFormat || ...
         values(3) < 1 || values(3) > flintmax || values(3) ~= fix(values(3)) || ...
         values(5) <= 0 || values(8) <= 0
-    error('hil:DsoPreamble','无效的 UXR WORD 波形头：%s',p.raw);
+    error('hil:DsoPreamble','无效的 UXR %s 波形头：%s',format,p.raw);
 end
 names = {'format','type','points','count','xinc','xorg','xref','yinc','yorg','yref'};
 for k = 1:numel(names)
@@ -208,18 +223,19 @@ for k = 1:min(numel(extraNames),numel(p.extraFields))
 end
 end
 
-function words = read_words(conn,count)
+function raw = read_block(conn,count,bytesPerPoint)
 head = conn.readBytes(2);
 if numel(head) ~= 2 || head(1) ~= uint8('#') || head(2) < 49 || head(2) > 57
     error('hil:DsoBlockHeader','UXR 未返回 IEEE 488.2 定长二进制块。');
 end
 digits = conn.readBytes(double(head(2))-48);
-if any(digits < 48 | digits > 57) || str2double(char(digits(:).')) ~= 2*count
-    error('hil:DsoBlockLength','UXR 块长与请求的 %d 个 WORD 不匹配。',count);
+byteCount = count*bytesPerPoint;
+if any(digits < 48 | digits > 57) || str2double(char(digits(:).')) ~= byteCount
+    error('hil:DsoBlockLength','UXR 块长与请求的 %d 字节不匹配。',byteCount);
 end
-bytes = conn.readBytes(count*2);
-if numel(bytes) ~= count*2
-    error('hil:DsoShortRead','UXR WORD 载荷不完整。');
+bytes = conn.readBytes(byteCount);
+if numel(bytes) ~= byteCount
+    error('hil:DsoShortRead','UXR 块载荷不完整。');
 end
 term = conn.readBytes(1);
 if term == 13
@@ -228,9 +244,13 @@ end
 if term ~= 10
     error('hil:DsoBlockTerminator','UXR 二进制块缺少换行终止符。');
 end
-words = typecast(bytes(:),'int16');
+if bytesPerPoint == 1
+    raw = typecast(bytes(:),'int8');
+    return
+end
+raw = typecast(bytes(:),'int16');
 [~,~,endian] = computer;
 if endian == 'B'
-    words = swapbytes(words);
+    raw = swapbytes(raw);
 end
 end

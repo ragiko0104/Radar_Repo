@@ -1,5 +1,5 @@
 function dsoConn = hil_dso_connect(hilCfg, mockWaveform)
-%HIL_DSO_CONNECT 建立 UXR 的 LAN VISA 会话或带 WORD 波形的内存模拟器。
+%HIL_DSO_CONNECT 建立 UXR 的 LAN VISA 会话或带 BYTE/WORD 波形的内存模拟器。
 %
 % 功能说明：
 %   真实会话和模拟器提供相同的文本和字节读取接口。模拟器保留输入记录
@@ -11,8 +11,8 @@ function dsoConn = hil_dso_connect(hilCfg, mockWaveform)
 %   mockWaveform - 可选 1×1 struct。voltageV 为 N 点实数向量 (V)，
 %                  xinc (s)、xorg (s)、xref (点)、yinc (V/码)、yorg (V)、
 %                  yref (码) 可直接给出，也可置于 preamble 子结构。
-%                  默认 1024 点零电压，xinc 为配置采样周期，yinc 为 1 mV/码，
-%                  原点和参考码为零。模拟量化饱和至有符号 16 位范围。
+%                  默认 1024 点零电压，xinc 为配置采样周期。WORD 默认 1 mV/码，
+%                  BYTE 未指定 yinc 时自适应满幅，量化范围为 [-127,127]。
 %
 % 输出参数：
 %   dsoConn - 1×1 struct，含 visaAddress、writeLine(cmd)、query(cmd)、
@@ -36,7 +36,8 @@ if mock
     validateattributes(mockWaveform.voltageV, {'double','single'}, ...
         {'real','finite','vector','nonempty','nonsparse'});
     volts = mockWaveform.voltageV(:);
-    [cal,preText] = mock_preamble(mockWaveform,cfg.sampleRateHz,numel(volts));
+    format = "WORD";
+    [cal,preText] = mock_preamble(mockWaveform,cfg.sampleRateHz,volts,format);
 else
     try
         device = visadev(addr);
@@ -73,6 +74,13 @@ dsoConn = struct('visaAddress',addr,'writeLine',@write_line,'query',@query, ...
         end
         if startsWith(cmd,":TRIGGER:EDGE:SOURCE ")
             edgeSource = extractAfter(cmd," ");
+        elseif startsWith(cmd,":WAVEFORM:FORMAT ")
+            requested = strip(extractAfter(cmd," "));
+            mustBeMember(requested,["BYTE","WORD"]);
+            if requested ~= format
+                format = requested;
+                [cal,preText] = mock_preamble(mockWaveform,cfg.sampleRateHz,volts,format);
+            end
         elseif startsWith(cmd,":WAVEFORM:DATA?")
             args = regexp(char(cmd),'^:WAVEFORM:DATA\?\s+(\d+)\s*,\s*(\d+)$','tokens','once');
             if isempty(args)
@@ -84,11 +92,15 @@ dsoConn = struct('visaAddress',addr,'writeLine',@write_line,'query',@query, ...
                 error('hil:DsoMockRange','DATA? 请求超出模拟记录。');
             end
             v = double(volts(first:first+count-1));
-            codes = int16(round((v-cal.yorg)./cal.yinc + cal.yref));
-            u = typecast(codes(:),'uint16');
-            payload = zeros(2*count,1,'uint8');
-            payload(1:2:end) = uint8(bitand(u,255));
-            payload(2:2:end) = uint8(bitshift(u,-8));
+            codes = round((v-cal.yorg)./cal.yinc + cal.yref);
+            if format == "BYTE"
+                payload = typecast(int8(max(-127,min(127,codes(:)))),'uint8');
+            else
+                u = typecast(int16(codes(:)),'uint16');
+                payload = zeros(2*count,1,'uint8');
+                payload(1:2:end) = uint8(bitand(u,255));
+                payload(2:2:end) = uint8(bitshift(u,-8));
+            end
             header = sprintf('#9%09d',numel(payload));
             response = [uint8(header(:)); payload; uint8(10)];
             cursor = 1;
@@ -156,7 +168,8 @@ dsoConn = struct('visaAddress',addr,'writeLine',@write_line,'query',@query, ...
     end
 end
 
-function [cal,text] = mock_preamble(wave,rate,n)
+function [cal,text] = mock_preamble(wave,rate,volts,format)
+n = numel(volts);
 if isfield(wave,'preamble')
     wave = wave.preamble;
 end
@@ -169,12 +182,25 @@ for k = 1:numel(names)
         cal.(name) = double(wave.(name));
     end
 end
+formatCode = 2;
+levelCount = 65536;
+if format == "BYTE"
+    formatCode = 0;
+    levelCount = 256;
+    if ~isfield(wave,'yinc')
+        peak = max(abs(double([min(volts),max(volts)])-cal.yorg));
+        if abs(cal.yref) >= 127
+            error('hil:DsoMockScale','BYTE 自动量程要求 abs(yref) < 127。');
+        end
+        if peak > 0, cal.yinc = peak/(127-abs(cal.yref)); end
+    end
+end
 if min(cal.xinc,cal.yinc) <= 0
     error('hil:DsoMockScale','模拟 UXR 的 xinc 和 yinc 必须为正数。');
 end
 % UXR WORD=2、RAW=1。扩展字段包含耦合、显示范围、日期、型号及单位等。
-text = string(sprintf(['2,1,%d,1,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,' ...
+text = string(sprintf(['%d,1,%d,1,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g,' ...
     '1,%.17g,%.17g,%.17g,%.17g,"01 JAN 2025","00:00:00","UXR Mock",0,100,2,1,0,0'], ...
-    n,cal.xinc,cal.xorg,cal.xref,cal.yinc,cal.yorg,cal.yref, ...
-    n*cal.xinc,cal.xorg,65536*cal.yinc,cal.yorg));
+    formatCode,n,cal.xinc,cal.xorg,cal.xref,cal.yinc,cal.yorg,cal.yref, ...
+    n*cal.xinc,cal.xorg,levelCount*cal.yinc,cal.yorg));
 end
