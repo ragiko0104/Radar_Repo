@@ -19,6 +19,65 @@ classdef test_hil_lo_delay_eval < matlab.unittest.TestCase
     end
 
     methods (Test)
+        function composite_marker_selection(tc)
+            fs = 64e9;
+            frames = [0;160];
+            rv = (0:2:10).';
+            isar = (16:4:140).';  % 每帧 6 个 RV 子脉冲、32 个 ISAR PRI
+            allPri = reshape([rv;isar]+frames.',[],1);
+            isarPri = reshape(isar+frames.',[],1);
+            plan = struct('waveformType',"composite_rf",'fsAwgHz',fs, ...
+                'rawSamplesAwg',320,'totalSamplesAwg',512);
+            plan.frames = table(frames,frames+isar(1),'VariableNames',{'offsetSamples','isarOffsetSamples'});
+            kinds = repmat([repmat("rv",6,1);repmat("isar",32,1)],2,1);
+            plan.pulses = table(allPri,kinds,'VariableNames',{'offsetSamples','segmentKind'});
+            types = ["frame_sync","isar_frame_sync","isar_pri_sync","pri_sync"];
+            expectedStarts = {frames,frames+isar(1),isarPri,allPri};
+            samples = (1:325).';  % 块首在第一个两点脉冲中间，块尾含对齐补零
+            expected = false(numel(samples),numel(types));
+            for k = 1:numel(types)
+                expected(:,k) = ismember(samples,expectedStarts{k}) | ismember(samples-1,expectedStarts{k});
+            end
+            for ch3 = 1:numel(types)
+                for ch4 = 1:numel(types)
+                    cfg = hil_default_config(struct('awg',struct('ch3MarkerType',types(ch3), ...
+                        'ch4MarkerType',types(ch4),'markerPulseWidthSec',2/fs)));
+                    [words,m3,m4] = hil_build_marker_chunk(zeros(size(samples)),samples(1),plan,cfg);
+                    tc.verifyEqual(m3,expected(:,ch3));
+                    tc.verifyEqual(m4,expected(:,ch4));
+                    tc.verifyEqual(words,int16(256*double(expected(:,ch3))+512*double(expected(:,ch4))));
+                end
+            end
+        end
+
+        function noncomposite_marker_fallback(tc)
+            cfg = hil_default_config(struct('awg',struct('ch3MarkerType',"isar_frame_sync", ...
+                'ch4MarkerType',"isar_pri_sync",'markerPulseWidthSec',1/64e9)));
+            plan = struct('waveformType',"rv_rf",'fsAwgHz',64e9,'rawSamplesAwg',16,'totalSamplesAwg',256);
+            plan.frames = struct('offsetSamples',0,'isarOffsetSamples',16);  % RV 单帧的 ISAR 偏移在帧尾
+            plan.pulses = struct('offsetSamples',[0;8]);  % 旧计划没有 segmentKind
+            [~,m3,m4] = hil_build_marker_chunk(zeros(1,18),0,plan,cfg);
+            tc.verifyEqual(find(m3),1);
+            tc.verifyEqual(find(m4),[1 9]);
+        end
+
+        function dual_marker_batch_budget(tc)
+            tmp = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+            scriptPath = fullfile(fileparts(fileparts(mfilename('fullpath'))),'code','hil_run_multiframe_batch_tx.m');
+            hilCfg = struct('awg',struct('useMock',true)); %#ok<NASGU>
+            scheduleOnly = true; %#ok<NASGU>
+            allFrameEpochsSec = [0 1.9]; %#ok<NASGU>
+            sessionDir = fullfile(tmp.Folder,'bench'); %#ok<NASGU>
+            maxBatchSamplesAwg = 8e9; %#ok<NASGU>
+            run(scriptPath);
+            tc.verifyEqual(multiframeTxResult.batchTable.numFrames,2);
+            tc.verifyEqual(multiframeTxResult.batchTable.samplesAwg,4249600000);
+            sessionDir = fullfile(tmp.Folder,'below_pair'); %#ok<NASGU>
+            maxBatchSamplesAwg = 4249600000-1; %#ok<NASGU>
+            run(scriptPath);
+            tc.verifyEqual(multiframeTxResult.batchTable.numFrames,[1;1]);
+        end
+
         function nominal_full_size(tc)
             cfg = fixture_config(1);
             start = expected_times(cfg)+37.4e-9;

@@ -4,10 +4,12 @@
 % firstFrameId 是完整计划第一个 RV 历元的线缆帧号，跨批采集保持板上计数连续。
 % 若从中间某批独立启动，firstFrameId = mod(该批首个线缆帧号-(firstFrame-1),2^32)。
 % pair_first_and_n 示例：pairEpochsSec=[0 1.9]；两帧播放位置连续，场景历元相差 1.9 s。
+% maxBatchSamplesAwg 为每批 AWG 点数上限。双标记沿用 4e9 兼容预算，台架示例显式传 8e9。
 if ~exist('hilCfg','var'), hilCfg = struct(); end
 if ~exist('batchMode','var'), batchMode = "multi_batch"; end
 if ~exist('allFrameEpochsSec','var'), allFrameEpochsSec = 0:0.2:2.0; end
 if ~exist('framesPerBatch','var'), framesPerBatch = 2; end
+if ~exist('maxBatchSamplesAwg','var'), maxBatchSamplesAwg = []; end
 if ~exist('batchIndex','var'), batchIndex = 1; end
 if ~exist('targetEpochSec','var'), targetEpochSec = 1.9; end
 if ~exist('pairEpochsSec','var'), pairEpochsSec = []; end  % 空时取 [0,targetEpochSec]
@@ -20,14 +22,22 @@ if ~exist('sessionDir','var')
 end
 multiframeTxResult = run_batches(hilCfg,batchMode,allFrameEpochsSec,framesPerBatch, ...
     batchIndex,pairEpochsSec,targetEpochSec,firstFrameId,rvRefOffsetSec,autoContinue,scheduleOnly, ...
-    sessionDir,fileparts(fileparts(mfilename('fullpath'))));
+    sessionDir,fileparts(fileparts(mfilename('fullpath'))),maxBatchSamplesAwg);
 
 function result = run_batches(cfg,mode,epochs,perBatch,selection,pair,targetEpoch,firstId,refOffset, ...
-    autoNext,planOnly,folder,root)
+    autoNext,planOnly,folder,root,limit)
 if isempty(which('hil_default_config')) || isempty(which('hil_stream_composite_rf'))
     run(fullfile(root,'startup_project.m'));
 end
-if ~isfield(cfg,'awg') || ~isfield(cfg.awg,'markerMode'), cfg.awg.markerMode = "ch3"; end
+benchAwg = struct('ipAddress',"192.168.1.102",'markerMode',"ch3_ch4", ...
+    'ch3MarkerType',"frame_sync",'ch4MarkerType',"frame_sync", ...
+    'amplitudeVpp',[0.5 0.8 1.0],'offsetV',[0 0.4 0.5]);
+if ~isfield(cfg,'awg'), cfg.awg = struct(); end
+names = fieldnames(benchAwg);
+for k = 1:numel(names)
+    name = names{k};
+    if ~isfield(cfg.awg,name), cfg.awg.(name) = benchAwg.(name); end
+end
 cfg.tx.waveformType = "composite_rf";
 cfg = hil_default_config(cfg);
 if isempty(autoNext), autoNext = cfg.awg.useMock; end
@@ -52,16 +62,22 @@ cfg.tx.frameEpochsSec = epochs(1);
 one = hil_plan_waveforms(scene,cfg);
 delay = one.rvDurationSec+cfg.tx.rvIsarGapSec;
 assert(all(diff(epochs)+delay-refOffset>=0),'hil:EpochSchedule','RV 到下一次 ISAR 的间隔为负。');
-% 两标记为 4 GSa。单标记使用 8 GSa；无标记按 8 GSa 的保守上限规划。
-limit = 8e9;
-if string(cfg.awg.markerMode)=="ch3_ch4", limit = 4e9; end
-assert(one.totalSamplesAwg<=limit,'hil:BatchCapacity','单帧需 %.6g GSa，超过 %.0f GSa。', ...
+% MARK 的两个同步位共用一个 int16。4 GSa 是既有双标记会话的默认规划预算。
+if isempty(limit)
+    limit = 8e9;
+    if strcmp(cfg.awg.markerMode,'ch3_ch4'), limit = 4e9; end
+end
+validateattributes(limit,{'numeric'},{'real','scalar','integer','positive','finite','<=',flintmax}, ...
+    mfilename,'maxBatchSamplesAwg');
+limit = double(limit);
+assert(one.totalSamplesAwg<=limit,'hil:BatchCapacity','单帧需 %.6g GSa，超过 %.6g GSa。', ...
     one.totalSamplesAwg/1e9,limit/1e9);
 gap = cfg.tx.interFrameGapSec;
-fitCount = floor((limit/one.fsAwgHz+gap)/(one.durationSec+gap));
-count = max(1,min([fitCount,perBatch,numel(epochs)]));
+frameCounts = 1:min(double(perBatch),numel(epochs));
+rawSamples = round((frameCounts*one.durationSec+(frameCounts-1)*gap)*one.fsAwgHz);
+count = find(rawSamples<=floor(limit/256)*256,1,'last');
 if mode=="pair_first_and_n"
-    assert(count==2,'hil:PairCapacity','该标记模式或间隙下双帧超过 %.0f GSa；双帧需装入同一段。',limit/1e9);
+    assert(count==2,'hil:PairCapacity','双帧需装入同一段，当前每批上限为 %.6g GSa。',limit/1e9);
 end
 starts = (1:count:numel(epochs)).';
 stops = min(numel(epochs),starts+count-1);
@@ -72,7 +88,7 @@ for b = 1:numel(starts)
     ix = starts(b):stops(b);
     cfg.tx.frameEpochsSec = epochs(ix);
     plan = hil_plan_waveforms(scene,cfg);
-    assert(plan.totalSamplesAwg<=limit,'hil:BatchCapacity','第 %d 批的对齐后点数超过物理容量。',b);
+    assert(plan.totalSamplesAwg<=limit,'hil:BatchCapacity','第 %d 批的对齐后点数超过每批上限。',b);
     batchTable.samplesAwg(b) = plan.totalSamplesAwg;
     item = struct('batch_index',b,'first_frame_index',ix(1),'last_frame_index',ix(end), ...
         'first_frame_id',mod(double(firstId)+ix(1)-1,2^32),'samples_awg',plan.totalSamplesAwg);
