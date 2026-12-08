@@ -8,8 +8,8 @@
 flowchart LR
     awg["M8195A"] -->|"CH1 复合回波"| rf["1 分 2 功分器"]
     rf --> image["匹配滤波机箱 · DDMZM 拍频 · HRRP_UDP"]
-    rf --> bp["带通滤波器"] --> count["运动参数测量机箱 · DDMZM 下变频 · count"]
-    awg -->|"CH3 帧沿 0 → 0.8 V"| lo["信号产生机箱 · 十本振"]
+    rf --> bp["带通滤波器"] --> count["测速测距机箱 · DDMZM 下变频 · count"]
+    awg -->|"CH3 → B12，0 → 0.8 V"| lo["信号产生机箱 · 十本振 · DDS_MultiLFM_UDP"]
     awg -->|"CH4 帧沿 0 → 1.0 V"| trig["1 分 2 功分器"]
     trig --> count
     trig --> image
@@ -18,8 +18,7 @@ flowchart LR
     count <-->|"QSFP → SFP"| router["三层光路由 · MTU ≥ 9000"]
     image <-->|"QSFP → SFP"| router
     lo <-->|"QSFP → SFP"| router
-    ctl["独立控制 PC"] -->|"控制十本振"| lo
-    router <-->|"单根 SFP → SFP"| host["AMD 服务器 · 192.168.10.100/24"]
+    router <-->|"单根 SFP → SFP，以太网 5，MTU 9000"| host["AMD 服务器 · 192.168.10.100/24 · 统一控三板"]
     host -->|"千兆仪器 LAN"| awg
     host <-->|"千兆仪器 LAN"| scope
     host --> relay["relay 保存 RV 并准备下一帧参数"]
@@ -38,7 +37,7 @@ flowchart LR
 |成像板|FPGA · `repo/script/hrrp_board_arm.tcl`|Vivado Tcl|配置网络、参数源、各槽偏置、延时、采集模式|BIT/LTX 或已配置器件 → VIO 状态|
 |性能抓数|FPGA · `repo/script/hrrp_ila_export.tcl`|Vivado Tcl|在处理开始时触发、只采有效事件|性能 ILA → 新的 HEX CSV|
 |性能解码|FPGA · `repo/script/hrrp_stage_timing.py`|Python|把本板时间戳和逐目标起止边沿转换为耗时|HEX CSV → 标准输出或新 CSV|
-|中控|FPGA · `repo/script/rv_hrrp_host_relay.py`|Python|接收原始 RV，外推并下发下一帧参数|count UDP、计划 → 四个日志文件、HRRP 参数包、可选本振 PUSH|
+|中控|FPGA · `repo/script/rv_hrrp_host_relay.py`|Python|接收原始 RV，预测下一帧参数|count UDP、计划 → 四个日志文件、HRRP 参数包、十本振 `PUSH_BURST`|
 |成像接收|FPGA · `repo/script/hrrp_realtime_isar_viewer.py`|Python|完整帧落盘，独立进程显示最新成像|HRRP UDP → BIN、JSONL、指标、可选 PNG|
 |单帧复核|FPGA · `repo/script/read_hrrp.m`|MATLAB 函数|校验并解析板端应用帧|单个完整 BIN → `iq`、`meta`|
 |多帧计算|MD · `functions/md_zt_eval_measured_session.m`|MATLAB 函数|重建物理时轴、关联航迹、估计加速度并识别微动|会话目录或内存帧 → `result`|
@@ -51,14 +50,21 @@ flowchart LR
 
 |链路|台架接法与可检查项|
 |---|---|
-|机箱数据网|三台机箱各用 QSFP→SFP 接入同一台支持巨帧的三层光路由，路由经单根 SFP→SFP 接 AMD 服务器光口 `192.168.10.100/24`。三块板与该光口处于同一二层广播域，可直接 ARP。板端、路由所经端口及服务器光口全程启用 MTU ≥ 9000。HRRP 单包最多 8000 B 应用数据，加协议头共 8044 B IP 包。|
-|count → AMD relay|MAC `02:00:00:00:00:01`，`192.168.10.1:5000 → 192.168.10.100:12000`，board 1。|
-|HRRP_UDP ↔ AMD|MAC `02:00:00:00:00:02`，`192.168.10.2:5000 → 192.168.10.100:12001`，board 2。relay 向板端 5000 提交成像参数，viewer 在服务器 12001 收帧。两板上电默认地址重合时，先单独配置成像板，确认地址生效后再接入 count。|
-|信号产生机箱 ↔ 独立控制 PC|由另一台电脑控制十本振。另分配唯一 MAC、IP 和控制 PC 的接收端口，避开上述两块板的 MAC、`.1/.2` 和端口 12000/12001。例如在地址空闲时可用 `02:00:00:00:00:03`、`192.168.10.3`、PC 端口 12002，按现场分配登记。|
+|机箱数据网|AMD 服务器统一控制三板。三台机箱各用 QSFP→SFP 接同一台三层光路由，路由经单根 SFP→SFP 接 AMD 光口 `以太网 5`（`192.168.10.100/24`，`MTU = 9000`）。三板与光口在同一二层广播域，可直接 ARP。板端及路由所经端口支持 MTU ≥ 9000。HRRP 单包最多 8000 B 应用数据，加协议头共 8044 B IP 包。|
+|十本振 DDS_MultiLFM_UDP ↔ AMD relay|MAC `02:00:00:00:00:01`，`192.168.10.1:5000 ↔ 192.168.10.100:12000`，`board_id = 1`。`PDAC` 分支固件硬编码网络参数，无 VIO。AMD 的 MLF1 客户端绑定 12000，发送控制请求并接收应答。|
+|匹配滤波 HRRP_UDP ↔ AMD|MAC `02:00:00:00:00:02`，`192.168.10.2:5000 ↔ 192.168.10.100:12001`，`board_id = 2`。VIO 在线配置，relay 向板端 5000 提交成像参数，viewer 在 AMD 的 12001 收帧。预留 JTAG SN `47DRHRRP0002`、串口段 `COM21～COM25`，待实板上电核实。|
+|测速测距 count ↔ AMD relay|MAC `02:00:00:00:00:03`，`192.168.10.3:5000 ↔ 192.168.10.100:12002`，`board_id = 3`。新版 `myrftest_udp_vio_v1` 支持 VIO 在线配置，AMD 在 12002 接收原始 RV。|
 |AMD 千兆仪器网|台架实测已确认 UXR `192.168.1.100`（16U/20U，20 GHz 带宽，可直采 12–18 GHz）与 M8195A `192.168.1.102`（OPT 002）均经千兆网连接 AMD。UXR 的 RF 输入接合路本振测量点，外触发使用已定义的同步参考。|
-|AWG CH1 回波|CH1 经 1 分 2 功分器，一路直入匹配滤波机箱（DDMZM 拍频、`HRRP_UDP`），另一路经带通滤波器进入运动参数测量机箱（DDMZM 下变频、`count`）。|
-|AWG CH3 帧触发|直连信号产生机箱。模式 A（`frame_sync`），每帧起点输出一个正脉冲，0.8 Vpp / +0.4 V offset，低/高电平为 0 / 0.8 V。机箱从帧沿计入 RV 段和段间隙，再启动 ISAR 的 32 个 PRI。|
-|AWG CH4 帧触发|CH4 经另一只 1 分 2 功分器接 `count` 与 `HRRP_UDP`，与 CH3 同一帧起点。AWG 端设置 `frame_sync`、1.0 Vpp / +0.5 V offset，低/高电平为 0 / 1.0 V。在实际终端负载下核对功分后两端的电平、极性与到达时间。|
+|AWG CH1 回波|CH1 经 1 分 2 功分器，一路直入匹配滤波机箱（DDMZM 拍频、`HRRP_UDP`），另一路经带通滤波器进入测速测距机箱（DDMZM 下变频、`count`）。|
+|AWG CH3 本振触发|直连信号产生机箱 B12。AWG 端设 `0.8 Vpp / +0.4 V`，低/高为 0 / 0.8 V，已与 `DDS_MultiLFM_UDP/MATLAB/bench/m8195a_single_trigger.py` 实板脚本核对。上升沿时刻按下表与机箱模式配对。|
+|AWG CH4 帧触发|CH4 经 1 分 2 功分器接 `count` 与 `HRRP_UDP`。两种本振模式均用 `frame_sync` 在帧起点触发两板。AWG 端设 `1.0 Vpp / +0.5 V`，低/高为 0 / 1.0 V。按实际终端负载核对功分后两路的电平、极性与到达时间。|
+
+**CH3 与 SET_BURST 配对。** 下表以 CH4 帧沿为 `t = 0`，测速段 1.2 ms，RV→ISAR 间隙为零。本振配置及本帧时延表须在预定触发前就绪。
+
+|实验与 CH3 Marker|本振机箱设置|B12 上升沿后的行为|
+|---|---|---|
+|稀疏多帧或双帧，`isar_frame_sync` 在 ISAR 起点 `t = 1.2 ms` 上升|`prepare_chassis18.m` 默认调用 `setBurstMode(true)`，即 3 字单次 `SET_BURST(true)`，线上为 `[11, version, 1]`，`quiet_words = 0`。|立即输出一组 32 × 1 ms 的 PRI，然后等待下一次触发和时延表。若设置了 RV→ISAR 间隙，此 Marker 随 ISAR 起点后移。|
+|模式 A，`frame_sync` 在帧起点 `t = 0` 上升|须选 5 字循环 `SET_BURST(11, version, 1, 480000, 32)`。480000 个 400 MHz 时钟字对应 1.200 ms。|先静默 1.200 ms，再输出 32 × 1 ms。没有新触发也会按原表自主重复，直至 `STOP`。|
 
 **PS 初始化先于采集。** 两块板分别核实板号、JTAG 线缆、PL 镜像、探针与 PS 软件。成像板用 `exports/dly_d2/myrftest_dual_trig_delay.bit`、同名 `.ltx` 和同目录 `47DR_ISAR_HRRP_UDP.xsa`。用该 XSA 的 Vitis standalone 平台/BSP 生成并在本板 A53 上运行初始化 ELF。`repo/sw/isar_pl_udp_init/pl_udp_startup.c` 经 SPI/GPIO 配置 LMK04828，等待双 PLL 锁定，再启动 RFDC ADC tile 0。UART 成功标志为 `PL_UDP_INIT_READY: LMK and RFDC initialized, no PS TCP`。再以 `ready=3` 核对 DDR。三个 Hardware Manager 脚本都没有加载 ELF 的步骤。
 
@@ -69,14 +75,16 @@ Set-Location D:\FPGAproj\47DR_ISAR_HRRP_UDP
 xsct repo/script/build_pl_udp_init.tcl exports/dly_d2/47DR_ISAR_HRRP_UDP.xsa vitis/bench_dly_d2
 ```
 
-测速板候选文件在 `D:\FPGAproj\echoProcess_decompCFARwithTCP_count\udp10g\rvudp\output\myrftest_udp_normal32_candidate_20260928.{bit,ltx}`。**count 板的 PS 初始化 ELF 待后续补充。** 上台时加载配对的 BIT/LTX，运行经 count 平台验证的 PS 时钟/RFDC 初始化程序，再读 count 的 VIO。备板或更换平台时先核对相应 XSA/BSP 的来源。完整换镜像时宜在 Hardware Manager 分步加载 PL、运行对应 PS 初始化，再执行 arm。成像板的 `-program` 会在同一次 Tcl 调用中继续配置并等待 DDR。
+**count 实机映射与启动记录。** JTAG SN 已改为 `47DRCOUNT001`，Vivado 器件匹配串为 `*/47DRCOUNT001A/xczu47dr*`，XSCT 线缆匹配串为 `*47DRCOUNT001A*`。固定串口段为 `COM11～COM15`。`COM11` 接 FPGA PS UART0（115200 baud），用来读初始化日志。`COM13` 接 DDMZM 偏置点控制板，发送 `W1` 启动、`S1` 停止偏置点控制。
+
+count 已验证的交付件位于 `D:\FPGAproj\count_rvudp_vio\deliverables`，包括 `myrftest_udp_vio_v1.bit`、同名 `.ltx` 和 `.xsa`。配套脚本 `rvudp_vio/scripts/launch_count_ps_init.tcl`（相对 count 工程根目录）加载 `count_rvudp_vio_fsbl.elf` 和 `count_rvudp_vio_init.elf`。该组合已实板上电通过，LMK 双 PLL 锁相、RFdc MTS 成功，count 与 AMD 经光路由双向 ARP 已打通。运行 PS 初始化后再按 3.3 配置网络与采集。成像板的启动验证另见第 5 节。
 
 ### 三种时间与 AWG 容量
 
 - **场景物理时间**由 `epochs` 给出。RV 测量在 `epochs[k] + rv_ref_offset_s`，目标帧的 ISAR 首样点在 `epochs[k+1] + isar_delay_s`。故外推间隔 `dt = epochs[k+1] − epochs[k] + isar_delay_s − rv_ref_offset_s`。
 - **台架播放时间**由波形段决定。基准每帧测速 1.2 ms、32 个 1 ms 成像 PRI，无间隙共 33.2 ms。即使 `pairEpochsSec=[0,1.9]`，同段两个帧沿仍只相隔 33.2 ms。`rx_unix_ns` 是第三种时间，用于定位主机事件。
 - **M8195A 容量**按 AWG 样点数规划。`:INST:DACM MARK` 将 CH1 码字与两个标记共用一个 `int16`，bit 8 为 CH3、bit 9 为 CH4（从 0 编号）。`ch3` 与 `ch3_ch4` 都传 2 B/sample。未指定容量时，脚本沿用历史会话预算，双标记 4 GSa、单标记或无标记 8 GSa。台架示例显式设 `maxBatchSamplesAwg=8e9`。按 64 GSa/s、零间隙计算，单帧 2.1248 GSa、两帧 4.2496 GSa，分别适用于 4 GSa 和 8 GSa 的预算。批表计入间隙及 256 点对齐。通用规划器保留双标记超过 4 GSa 的 `awgMemoryWarning`。实发可用段长由已装扩展内存和采样率分频决定，可按 MARK/DIV1 设置核对后填写本次预算。[Keysight M8195A 用户手册，第 1.5.5 节](https://www.keysight.com/de/de/assets/9018-04320/user-manuals/9018-04320.pdf#page=32)
-- **启动时**，第 1 个公共触发只取得可用 RV。两端初始无待用成像配置。RV1 用于准备配置 2。触发 2 时使用这一组，本轮 RV2 同时服务下一帧。成像采集延迟覆盖 RV 段及 RV→ISAR 间隙，随后采 32 ms。下一个 DDR 槽写入时可处理上一个槽。波形每帧均含成像段，首帧舍弃的是未配置的采集。预置参数或队列遗留会改变这个时间线。
+- **启动时**，成像板从空参数队列开始，第 1 帧只保留有效 RV。单次模式下，本振机箱可锁存先于时延表到达的 B12 沿。阶段 B/C 用一张已知首帧表消耗首个 B12，或用已验证的门控屏蔽首个 B12，以免首沿留待配置 2 到达时立即播放。RV1 用于准备配置 2。第 2 帧使用这组参数，RV2 同时服务下一帧。成像板从 CH4 起延迟一个 RV 段及 RV→ISAR 间隙，随后采 32 ms。下一个 DDR 槽写入时可处理上一个槽。
 - **选择场景时注意目标数。** `hil_default_config` 的 HIL 发射缺省是两个理想点。`hil_eval_lo_delays` 缺省采用 `rv_isar_default_config` 的十个距离。十本振支路可以独立核验。做十目标整链时显式配置 AWG 的十个目标及所需微动模型，核对实际启用的本振槽、板端偏置和评测先验。
 
 ## 3. 脚本与函数参考
@@ -103,7 +111,7 @@ xsct repo/script/build_pl_udp_init.tcl exports/dly_d2/47DR_ISAR_HRRP_UDP.xsa vit
 
 常用嵌套参数为 `hilCfg.tx.rvIsarGapSec`、`interFrameGapSec`（均默认 0 s，分别在同帧两个段之间、同批相邻帧之间）。`fsAwgHz=64e9`、`fsBasebandHz=200e6`、`chunkSamples=16384000`，`normalizationMode="exactScan"`（另有 `"marginEstimate"`），`peakHeadroom=1.05`。通用 `tx` 还含 `rfInterpSampleRateHz=1e6, resampleHalfFilterLen=10, resamplePadSamplesIn=16, saveToDisk=false`。批脚本逐批写入 `tx.frameEpochsSec`。
 
-台架批脚本默认 `ipAddress="192.168.1.102"`、`markerMode="ch3_ch4"`，CH3、CH4 均为 `frame_sync`。按 CH1/3/4 顺序设置 `amplitudeVpp=[0.5 0.8 1.0]` V、`offsetV=[0 0.4 0.5]` V。`markerPulseWidthSec=1e-6`、`visaAddress=""`、`timeoutSec=120`、`binblockChunkSamples=512000`、`useMock=false`。通用 `hil_default_config()` 保留 CH4 的 `pri_sync`、三个 0.5 Vpp 和零偏置。
+台架批脚本默认 `ipAddress="192.168.1.102"`、`markerMode="ch3_ch4"`，CH3、CH4 均为 `frame_sync`，对应第 2 节的模式 A。下面两个实验示例使用本振单次模式，因此显式将 CH3 改为 `isar_frame_sync`。按 CH1/3/4 顺序设置 `amplitudeVpp=[0.5 0.8 1.0]` V、`offsetV=[0 0.4 0.5]` V。`markerPulseWidthSec=1e-6`、`visaAddress=""`、`timeoutSec=120`、`binblockChunkSamples=512000`、`useMock=false`。通用 `hil_default_config()` 保留 CH4 的 `pri_sync`、三个 0.5 Vpp 和零偏置。
 
 |CH3、CH4 可独立选择的 Marker 类型|脉冲起点|
 |---|---|
@@ -118,7 +126,9 @@ xsct repo/script/build_pl_udp_init.tcl exports/dly_d2/47DR_ISAR_HRRP_UDP.xsa vit
 rvRoot = 'D:\MatlabRepo\RV_ISAR_Path';
 run(fullfile(rvRoot,'startup_project.m'));
 sessionDir = fullfile(rvRoot,'results','session_B01');
-hilCfg = struct();  % 使用台架 CH3/CH4 帧同步和实测仪器地址
+hilCfg = struct();
+hilCfg.awg.ch3MarkerType = "isar_frame_sync";  % 配对 prepare_chassis18 的单次 burst
+hilCfg.awg.ch4MarkerType = "frame_sync";       % count 与 HRRP 从 RV 段起点计时
 maxBatchSamplesAwg = 8e9;
 batchMode = "pair_first_and_n"; pairEpochsSec = [0 1.9];
 batchIndex = "all"; firstFrameId = 0; rvRefOffsetSec = 0;
@@ -134,6 +144,8 @@ rvRoot = 'D:\MatlabRepo\RV_ISAR_Path';
 run(fullfile(rvRoot,'startup_project.m'));
 sessionDir = fullfile(rvRoot,'results','session_C01');
 hilCfg = struct();
+hilCfg.awg.ch3MarkerType = "isar_frame_sync";  % 换批等待期间，本振单次播放
+hilCfg.awg.ch4MarkerType = "frame_sync";
 maxBatchSamplesAwg = 8e9;
 sim = rv_isar_default_config();
 hilCfg.simCfg.targets = sim.targets;
@@ -258,9 +270,8 @@ run(fullfile(rvRoot,'code','hil_run_lo_delay_eval.m'));
 
 ```powershell
 Set-Location D:\FPGAproj\47DR_ISAR_HRRP_UDP
-$countDev = Read-Host '输入 count 的唯一 JTAG 匹配串，如 */实际序列号/xczu47dr_0'
-$imageDev = Read-Host '输入成像板的唯一 JTAG 匹配串'
-vivado -mode batch -source repo/script/count_board_arm.tcl -tclargs -device $countDev -status_only
+$imageDev = Read-Host '按 Hardware Manager 实际枚举输入成像板的唯一匹配串（预留 SN 47DRHRRP0002）'
+vivado -mode batch -source repo/script/count_board_arm.tcl -tclargs -device "*/47DRCOUNT001A/xczu47dr*" -status_only
 vivado -mode batch -source repo/script/hrrp_board_arm.tcl -tclargs -device $imageDev -status_only
 ```
 
@@ -268,17 +279,18 @@ vivado -mode batch -source repo/script/hrrp_board_arm.tcl -tclargs -device $imag
 
 |`-tclargs` 参数|默认|行为|
 |---|---|---|
-|`-device PATTERN`|`*xczu47dr*`|选测速板。自动尝试第 2 节的候选 LTX，找不到则使用器件已关联的探针。脚本不编程 BIT。|
+|`-device PATTERN`|`*xczu47dr*`|选测速板。三板台架使用下例的固定匹配串。脚本优先关联 `myrftest_udp_vio_v1.ltx`。|
+|`-local_mac, -local_ip, -peer_ip, -local_port, -peer_port, -board_id`|各空|分别写板端 MAC/IP、AMD IP、板端端口、AMD 端口及板号。提供网络参数时，脚本先暂停采集，等网络空闲后经 VIO APPLY，待链路、配置和 ARP 就绪再恢复采集。|
 |`-samples N`|240000|仅接收 `0/200000/240000`。前两者写 0，对应默认 200000 点（1 ms）。后者写 240000 点（1.2 ms），均按 200 MHz。|
 |`-run_enable 0/1`|1|写处理使能。|
 |`-soft_trig`|关|无值开关，按 0→1→0 发一次软件触发。仅在独立测试时使用，联调由公共沿触发。|
 |`-status_only`|关|无值开关，只读状态，跳过点数、使能和软件触发的写入。|
 
 ```powershell
-vivado -mode batch -source repo/script/count_board_arm.tcl -tclargs -device $countDev -samples 240000 -run_enable 1
+vivado -mode batch -source repo/script/count_board_arm.tcl -tclargs -device "*/47DRCOUNT001A/xczu47dr*" -local_mac 02:00:00:00:00:03 -local_ip 192.168.10.3 -peer_ip 192.168.10.100 -local_port 5000 -peer_port 12002 -board_id 3 -samples 240000 -run_enable 1
 ```
 
-脚本先刷新 `vio_trigger_inst`、`vio_band_and_proc_inst` 的输出，写长度，再写使能，然后才可选发触发。输出逐行 `key=value`。`udp_link_up=1, udp_configured=1, udp_cfg_fault=0` 表示链路/配置正常。记录操作前后 `rv_submitted_frames`、`core_tx_packets`。检查 `rv_dropped_full, rv_dropped_link, rv_dropped_latency, rv_dropped_oversize`（满、断链、等待时延字超时、超长）、`core_input_errors, core_aborted, tx_cdc_drops, rx_cdc_drops` 的增量。`tx_cdc_peak_used` 是峰值占用，`arp_requests` 是 ARP 请求计数。脚本只打印当前值。
+网络配置完成后，脚本刷新 `vio_trigger_inst`、`vio_band_and_proc_inst` 的输出，写长度、使能，再按需发软件触发。用 `-status_only` 核对 `u_udp_vio` 的 MAC、IP、端口、板号与第 2 节一致，并检查 `ARP_peer_ready=1`。`udp_link_up=1, udp_configured=1, udp_cfg_fault=0` 表示链路/配置正常。记录操作前后 `rv_submitted_frames`、`core_tx_packets`。检查 `rv_dropped_full, rv_dropped_link, rv_dropped_latency, rv_dropped_oversize`（满、断链、等待时延字超时、超长）、`core_input_errors, core_aborted, tx_cdc_drops, rx_cdc_drops` 的增量。`tx_cdc_peak_used` 是峰值占用，`arp_requests` 是 ARP 请求计数。
 
 **`hrrp_board_arm.tcl`**
 
@@ -293,7 +305,7 @@ vivado -mode batch -source repo/script/count_board_arm.tcl -tclargs -device $cou
 |`-local_mac MAC`|空|设置板端 48 位非零单播 MAC，写入 `u_udp_vio/probe_out1`。`02:00:00:00:00:02`、`02-00-00-00-00-02` 和 `0x020000000002` 等价。|
 |`-local_ip A, -peer_ip A`|各空|点分 IPv4，依次为板 IP、PC IP，对应 `u_udp_vio/probe_out2/3`。|
 |`-local_port N, -peer_port N`|各空|板端口、PC 端口，各 1…65535，输出口 4/5。|
-|`-board_id N`|空|0…65535，输出口 6。以上网络字段只写显式提供的项。板的上电地址见第 2 节。|
+|`-board_id N`|空|0…65535，输出口 6。以上网络字段只写显式提供的项。台架配置值见第 2 节。|
 |`-clear_sticky 0/1`|1|采集前打清黏滞标志脉冲。取证前先读状态。此操作不清待用参数 FIFO。|
 |`-status_only`|关|无值，只打印快照。|
 
@@ -327,7 +339,7 @@ vivado -mode batch -source repo/script/hrrp_board_arm.tcl -tclargs -device $imag
 
 ```powershell
 Set-Location D:\FPGAproj\47DR_ISAR_HRRP_UDP
-$imageDev = Read-Host '成像板的唯一 JTAG 匹配串'
+$imageDev = Read-Host '按 Hardware Manager 实际枚举输入成像板的唯一匹配串（预留 SN 47DRHRRP0002）'
 $sess = 'D:\MatlabRepo\RV_ISAR_Path\results\session_D01'
 vivado -mode batch -source repo/script/hrrp_ila_export.tcl -tclargs "$sess\ila\perf.csv" -device $imageDev -timeout_sec 120
 if ($LASTEXITCODE -eq 0) { python repo/script/hrrp_stage_timing.py "$sess\ila\perf.csv" --out "$sess\ila\timing.csv" }
@@ -342,20 +354,22 @@ python repo/script/hrrp_stage_timing.py reports/stream_validation/ila_test_captu
 
 ### 3.4 上位机 relay、实时 viewer 与 MATLAB 单帧读取
 
-**`rv_hrrp_host_relay.py`** 在 AMD 光口的 UDP 12000 收 count，每个新 RV 帧先记原始观测，再为下一触发计算参数。同一光口的 UDP 12001 留给成像 viewer。两个 Python 实时入口均支持 `-h/--help`。
+**`rv_hrrp_host_relay.py`** 在 AMD 光口的 UDP 12002 收 count，每个新 RV 帧先记原始观测，再用预测的下一帧参数更新本振和成像板。relay 的本振客户端独占同一光口的 UDP 12000，viewer 在 12001 收 HRRP。用 `prepare_chassis18.m` 准备机箱后，先释放 MATLAB 客户端占用的 12000，再启动 relay。
 
-|relay 参数|默认|含义|
+|relay 参数|脚本默认值或台架指定值|含义|
 |---|---|---|
-|`--rv-bind, --rv-port`|`0.0.0.0`、12000|本地收包地址与端口（端口可为 0…65535）。|
-|`--rv-peer, --rv-board`|`192.168.10.1`、1|允许的发送方 IPv4/可解析主机名和应用板号。该程序没有源端口过滤选项。|
-|`--hrrp-host, --hrrp-port, --hrrp-board`|`192.168.10.1`、5000、1|成像板目的地址、UDP 目的端口、参数包板号。本台架显式设为 `192.168.10.2`、5000、2。|
+|`--rv-bind, --rv-port`|默认 `0.0.0.0`、12000|本地 RV 接收端点。台架显式设为 `192.168.10.100:12002`。|
+|`--rv-peer, --rv-board`|默认 `192.168.10.1`、1|允许的 count 源 IP 和应用板号。台架显式设为 `192.168.10.3`、3。|
+|`--hrrp-host, --hrrp-port, --hrrp-board`|默认 `192.168.10.1`、5000、1|成像参数目的端点与板号。台架显式设为 `192.168.10.2:5000`、2。|
 |`--dt-sec S`|无|非负固定外推秒数，含从 RV 测量到下一 ISAR 首样点的全部间隔。每个观察均预测，包括最后一条。|
 |`--epoch-schedule PATH`|无|与 `--dt-sec` **必选其一且互斥**。见 3.1，按线缆号查表，支持跳号/uint32 回卷。末历元或计划外无后继。|
 |`--order input/range`|`input`|保留输入顺序，或按未裁剪的预测距离升序，再截取前 N 个。两种顺序都会影响本帧本振与描述符槽。|
 |`--max-targets N`|16|1…16。最多接收 32 条 count 观测，转发前裁到 N。|
-|`--lo-host HOST`|省略|显式提供才向该机箱发送 MLF1 PUSH。省略时仍生成本振 CSV、仍可发送成像板参数。|
-|`--lo-port, --lo-board`|5000、1|本振机箱目的端口与板号。两目的端口均为 1…65535，三类板号均为 0…65535。|
-|`--lo-version, --lo-first-sequence`|1、1|机箱当前已提交配置版本（uint32）与首个未用的非零变更序号。第 k 个有效 RV 观察的候选序号为首序号+k−1，不自动查询、重试或回卷。|
+|`--lo-host, --lo-port, --lo-board`|台架 `192.168.10.1`、5000、1|MLF1 请求的目的 IP、端口、板号。|
+|`--lo-bind, --lo-local-port`|台架 `192.168.10.100`、12000|本振客户端绑定此端点收发，板端向该端口回送 48 B 应答。|
+|`--lo-mode, --lo-sync-status`|台架 `burst`、开启同步|发送 `PUSH_BURST`。用 `STATUS` 读取活动配置版本和上次已完成的变更序号，据此选择下一未用序号。|
+|`--lo-version, --lo-first-sequence`|默认 1、1|手动指定已提交的配置版本与首个未用的非零变更序号。三板示例使用 `--lo-sync-status`。|
+|`--lo-ack-timeout-ms, --lo-retries`|默认 0 ms、3 次重发|台架把应答超时设为 200 ms。超时重发相同请求，沿用同一变更序号，板端可重放最近的变更应答。|
 |`--lo-offset-us U`|0.0 µs|叠加到各槽起点的公共偏移。按机箱触发原点、已配置的帧/PRI 窗和实测链路延迟填写。|
 |`--lo-bias-mode isar/none`|`isar`|`isar` 使用偏置时间项，`none` 只用距离往返时间及公共偏移。|
 |`--bias-khz LIST`|`20000,45000`|非空、逗号分隔的有限数值，按输出槽循环，单位 kHz。需与 Tcl 16 槽和 MATLAB 的 Hz 设置对应。|
@@ -363,34 +377,36 @@ python repo/script/hrrp_stage_timing.py reports/stream_validation/ila_test_captu
 |`--max-frames N`|0|计数唯一且向前的有效 RV 帧，0 为不限，可 Ctrl+C 结束。|
 |`--output DIR`|必需|可与已生成的 schedule 共存。四个 relay 日志中任一已存在就拒绝启动。不可用重启 relay 追加下一批。|
 
-**AMD 单光口启动示例**。先用 3.1 写好 `session_B01/epoch_schedule.json`。在 AMD 的两个 PowerShell 窗口分别启动 viewer 和 relay，看到 `READY HRRP` 与 `READY RV` 后才发射。独立控制 PC 负责十本振配置，按生效帧核对机箱版本与槽序。
+**AMD 单光口启动示例。** 先用 3.1 写好 `session_B01/epoch_schedule.json`。在 AMD 的两个 PowerShell 窗口分别启动 viewer 和 relay。relay 启动时通过 `STATUS` 确认本振板 `armed=1, rf_ready=1, rf_fault=0` 并同步版本和序列号。看到 `READY HRRP` 与 `READY RV` 后再发射。
 
 ```powershell
 Set-Location D:\FPGAproj\47DR_ISAR_HRRP_UDP
 $sess = 'D:\MatlabRepo\RV_ISAR_Path\results\session_B01'
-python repo/script/hrrp_realtime_isar_viewer.py --bind 192.168.10.100 --peer 192.168.10.2 --port 12001 --source-port 5000 --board 2 --output "$sess" --max-frames 1 --save-png
+python repo/script/hrrp_realtime_isar_viewer.py --bind 192.168.10.100 --port 12001 --peer 192.168.10.2 --board 2 --source-port 5000 --output "$sess" --max-frames 1 --save-png
 ```
 
 ```powershell
 Set-Location D:\FPGAproj\47DR_ISAR_HRRP_UDP
 $sess = 'D:\MatlabRepo\RV_ISAR_Path\results\session_B01'
-python repo/script/rv_hrrp_host_relay.py --rv-bind 192.168.10.100 --rv-port 12000 --rv-peer 192.168.10.1 --rv-board 1 --hrrp-host 192.168.10.2 --hrrp-port 5000 --hrrp-board 2 --epoch-schedule "$sess\epoch_schedule.json" --output "$sess" --max-frames 2
+python repo/script/rv_hrrp_host_relay.py --rv-bind 192.168.10.100 --rv-port 12002 --rv-peer 192.168.10.3 --rv-board 3 --hrrp-host 192.168.10.2 --hrrp-port 5000 --hrrp-board 2 --lo-host 192.168.10.1 --lo-port 5000 --lo-board 1 --lo-bind 192.168.10.100 --lo-local-port 12000 --lo-mode burst --lo-sync-status --lo-ack-timeout-ms 200 --epoch-schedule "$sess\epoch_schedule.json" --output "$sess" --max-frames 2
 ```
 
 若只测试固定间隔的 RV 接收和文件写入，可在新会话将命令的 `--epoch-schedule "$sess\epoch_schedule.json"` 换为 `--dt-sec 0.0344 --dry-run`。此数值假定场景中相邻 RV 段起点相隔 33.2 ms、ISAR 延迟 1.2 ms 且 RV 参考偏移为 0。固定间隔模式对末条 RV 也写预测行；上台的压缩双帧示例使用计划文件。
 
-此接法下，relay 写 `lo_delays_us.csv`，manifest 中 `lo_sent=false` 是预期值。独立控制 PC 按生效帧向机箱下发或预装本振设置。连续两帧的帧沿仅相隔约 33.2 ms，事后导入用于重放。实时闭环验收以独立控制 PC 和成像板在对应帧沿前均已就绪的记录为准。
+三板联调时，relay 写 `lo_delays_us.csv`，先提交成像参数，再发送本振请求。本机提交成功分别记为 `hrrp_sent=true` 和 `lo_sent=true`，本振板接受请求还须有 `lo_result=0`。连续两帧的帧沿仅相隔约 33.2 ms，短于 200 ms 的应答超时。即使重试成功，仍按板端实际就绪时刻判定该帧是否赶上截止期。
 
 **帧与本振契约。** RV 外头为 16 B 网络序 `!BBHIIHH`（版本 1、flags 3、板号、线缆帧号、sequence、载荷字节数、reserved 0）。载荷小端，每目标两个有符号 int32 距速原码，末尾两个 uint32 为目标数与板端处理周期。解码每个原码除以 32。相对上一已收帧，按模 2³²计算的正向增量应小于 2³¹。旧帧、重复帧跳过。缺失的 RV 不补发。对于有后继的 RV，按 `R+v·dt` 外推，正距离率表示远离，输出 Q5 距离按最近值半数进位裁至 0…4320000，速度原码裁至 −217600…217600。成像参数包同外头，目标帧号 `(RV帧号+1) mod 2^32`，沿用 RV sequence。载荷每目标小端 `uint32 R, int32 V`，末字为小端 uint64 目标数。板端按 FIFO 到达顺序使用，重复发送可能多占一组。
 
-按转发后的量化距离计算 `start_us = lo_offset_us + (2R/c − bias_Hz/K) × 10^6`。`none` 时 `bias_Hz=0`。relay 固定扫频 12→18 GHz、脉宽 100 µs、`c=3e8`，没有更改这三项的 CLI。可选 PUSH 为 opcode 9、版本及 16 个大端 uint32 延迟字，量化步进 2.5 ns（每 µs 400 tick）。负值或舍入后 ≥ `0xffffffff` 的时延禁用。未用或禁用槽的线上值为 `0xffffffff`。机箱开窗与选定零点还需单独核验。
+**十本振线上格式（PDAC 审计）。** relay 用下一帧起始量化距离计算各槽时延 `start_us = lo_offset_us + (2R/c − bias_Hz/K) × 10^6`，`none` 时取 `bias_Hz=0`。扫频为 12→18 GHz，脉宽 100 µs，`c=3e8`。以各 PRI 起点为零，用 `round(start_us × 400)` 将时延量化为 2.5 ns 的整数倍。本振按 `--order` 指定的顺序取前十个预测目标，不足十个时为其余槽安排合法的停放时延，并在清单中记录槽号。把同一行按槽序静态复制 32 次，得到 32×10 延迟字。主机只做跨帧预测，本帧逐 PRI 的频域窗口外推由 HRRP_UDP 在板上完成。
+
+MLF1 `PUSH_BURST` 的应用载荷为 **323 个大端 uint32，共 1292 B**。前三字依次为 Opcode 12、配置版本、CRC-32/ISO-HDLC。CRC 覆盖其后 320 个大端延迟字的字节，按每行十槽、共 32 行排列。UDP 数据报另有 16 B 应用外头。应答共 48 B（16 B 外头 + 32 B 应答字），按请求序号、操作码和结果码核对。成功应答确认板端接受请求，实际开始播放的序号可从 `BURST_STATUS` 核对。协议依据为 `PDAC:DDS_MultiLFM_UDP/FPGA/docs/MULTILFM_UDP.md`。
 
 |relay 文件|逐条写入的内容与使用方法|
 |---|---|
 |`rv_frames.csv`|有表头，每帧每个原始目标写一行。列顺序为 `rx_unix_ns,frame_id,sequence,proc_latency_cycles,proc_latency_us,target_index,range_m,vel_mps,r_q5,v_q5`。`target_index` 从 0 起。`proc_latency_us=cycles/200`。`rx_unix_ns` 为主机接收时刻，保留整数精度。|
 |`rv_frames.jsonl`|每个有效 RV 一行 JSON，含 `board_id,frame_id,sequence,target_count,proc_latency_cycles,proc_latency_us,rx_unix_ns,targets`。每个目标含 `range_m,vel_mps,r_q5,v_q5`。|
-|`frame_manifest.jsonl`|每个有效 RV 一行，基础键 `rx_unix_ns,rv_frame_id,rv_sequence,hrrp_frame_id,sequence,dt_sec,hrrp_sent,lo_sent,status`。有后继时另有 `targets_q5`（槽序 [R,V] 原码）、`lo_delays_us`（有符号原始计算值）、`hrrp_board`。按需有 `lo_disabled_unencodable`（零基槽）、`lo_sequence,lo_version,error`。`no_next_epoch` 时 `dt_sec=null` 且不写本振行。另有 `dry_run/sent/send_error`。先尝试本振、再成像参数。发送异常写清单并退出，须检查两侧布尔位。`sent` 只证明本机提交 UDP。|
-|`lo_delays_us.csv`|**无表头，每条可预测的 RV 一行，恰好 16 列**，按输出槽写绝对起点 µs（未量化的十进制值）。空字段表示闲置/不可编码。该行服务下一触发。当 `status=no_next_epoch` 时没有对应行，不能用物理文件行号当帧号。|
+|`frame_manifest.jsonl`|每个有效 RV 一行，基础键 `rx_unix_ns,rv_frame_id,rv_sequence,hrrp_frame_id,sequence,dt_sec,hrrp_sent,lo_sent,status`。有后继时另有 `targets_q5`（槽序 [R,V] 原码）、`lo_delays_us`（有符号原始计算值）、`hrrp_board`。burst 模式记录 `lo_sequence,lo_version,lo_ticks_10,lo_parked_slots`，启用应答时核对 `lo_attempts,lo_result,lo_reply_version`。本振失败记 `status=lo_error`，此时成像参数可能已发送。`no_next_epoch` 时 `dt_sec=null` 且不写本振行。另有 `dry_run/sent/send_error`。|
+|`lo_delays_us.csv`|**无表头，每条可预测的 RV 一行，恰好 16 列**，按输出槽写绝对起点 µs（未量化的十进制值）。空字段表示闲置或按旧单行格式不可编码。实际发送的十槽量化行见清单的 `lo_ticks_10`。当 `status=no_next_epoch` 时没有对应行，不能用物理文件行号当帧号。|
 
 **`hrrp_realtime_isar_viewer.py`** 依赖本仓同目录的 `hrrp_udp_receive.py`、NumPy。GUI 或 PNG 另需 Matplotlib。接收进程请求 16 MiB socket 缓冲，在 `READY HRRP` 行打印实际值。先独占创建完整 BIN，关闭后追加索引，再把文件定位信息交给单独显示进程。显示进程积压时只保留最新帧。
 
@@ -408,7 +424,7 @@ python repo/script/rv_hrrp_host_relay.py --rv-bind 192.168.10.100 --rv-port 1200
 
 ```powershell
 Set-Location D:\FPGAproj\47DR_ISAR_HRRP_UDP
-python repo/script/hrrp_realtime_isar_viewer.py --bind 192.168.10.100 --port 12001 --peer 192.168.10.2 --source-port 5000 --board 2 --output D:\MatlabRepo\RV_ISAR_Path\results\session_B01 --no-gui --save-png --max-frames 1
+python repo/script/hrrp_realtime_isar_viewer.py --bind 192.168.10.100 --port 12001 --peer 192.168.10.2 --board 2 --source-port 5000 --output D:\MatlabRepo\RV_ISAR_Path\results\session_B01 --no-gui --save-png --max-frames 1
 ```
 
 `hrrp_frames.jsonl` 每个完整 CPI 一行，含 `cpi,frame,rx_unix_ns,targets,r_q5,v_q5,bin_file`。`cpi` 来自内头，`frame` 是成像板 UDP 外头号，`rx_unix_ns` 是重组完成后取的主机时间。两种板端计数与 relay 预期生效帧号须对照触发记录。`bin_file` 格式为 `cpi_{cpi:08x}_frame_{frame:08x}_{rx_unix_ns}.bin`。退出统计 `saved, discarded, duplicates, display_replaced`。显示替换只影响图与显示指标。网络丢帧会影响 BIN。实时图在已对齐 HRRP 上做方差选参考的单位相位补偿，慢时间 8 倍补零和 FFT（32→256），图示 −60…0 dB，纵轴为 cycles/pulse。终端输出 `peak_power, snr_db, entropy`（峰功率、相对其余像素平均功率的峰值 SNR、自然对数熵）。PNG 数可少于 BIN 数。
@@ -511,15 +527,15 @@ test_md_zt_measured_session()
 
 ### A　先验单支路，再连闭环
 
-1. 按第 2 节确认 BIT/LTX/XSA/ELF、时钟锁定、AMD 光口的巨帧 MTU 与两块板各自的 ARP 映射。在**公共触发未开放**时，用 3.3 的两条 `-status_only` 命令分别读出两块板状态并记初值。软触发测试请单独进行，随后重新确认下一次 count 的线缆号。
+1. 按第 2 节核对两块采集板的 BIT/LTX/XSA/ELF 与时钟锁定情况。若 VIO 板上电地址与十本振固定地址重合，先单独配置该板再并网。在 AMD 的 `以太网 5` 核对 MTU 9000 及三板各自的 IP/MAC 映射。在**公共触发未开放**时，用 3.3 的两条 `-status_only` 命令分别读取 count、HRRP_UDP 的 VIO，用 MLF1 `STATUS` 读取本振板状态并记初值。软触发测试请单独进行，随后重新确认下一次 count 的线缆号。
 2. 在本振机箱预置已知十槽起点、频带、100 µs 脉宽与 1 ms PRI。将机箱合路射频送 UXR，将用来定义起点的同步参考送外触发。预检单个 PRI 时以该 PRI 的开始为测量零点。完整联调若以公共帧沿触发，须在机箱/仪器时基上明确并核实 RV→ISAR 偏移。3.2 的评测器按每个 PRI 分组，不能把整段 1.2 ms 前导误当第一 PRI。
 3. 用 3.2 在线示例抓 1.2 ms，并复核报告的 `sampleRateHz, timeOriginSec, numPulses`。逐 PRI 期望十个启用目标时检查 `matchedCount=10, missingCount=0, extraCount=0` 和 `verdict="PASS"`。若要验 32 个 PRI，再设 `captureDurationSec=32.5e-3`，确认 UXR 记录深度和主机内存（40 GSa/s 时 13 亿点，仅 single 电压约 5.2 GB）。用保存的 `capture.mat` 经 `file` 模式复核。
 4. **通过条件**为能把已知槽映射到十个实测峰，公共偏置与绝对时延符合当次标定，且两板状态符合第 3.3 节。`absToleranceSec=Inf` 时，`PASS` 只覆盖已启用的门限。若已知目标并非默认十个距离，把实际 `targetRangeM, frequencyBiasHz` 传给评测器。
 
 ### B　两次连续触发，一次有效成像
 
-1. 运行 3.1 双帧的 `scheduleOnly=true` 示例。以计划 `[0,1.9]` s、`rvRefOffsetSec=0`、零间隙为例，预期 `dt_sec=1.9012`，实际帧沿间隔 33.2 ms。核实 `batchTable` 为一批两帧、样本总数 4,249,600,000。若要做十目标验收，在生成计划前给场景设定十个目标。两点默认场景适合先跑通链路。
-2. 给本振机箱准备好活动配置和正确的首帧门控。先启动 3.4 的 viewer 和 relay，确认 `READY`。用 3.3 配置 `count -samples 240000 -run_enable 1`。成像板 `-host_params 1 -delay_us 1200 -mode continuous`。回读两端，确认本次开始前没有待用的旧参数组，且机箱在首触发不会错误消费为第二次触发准备的行。`clear_sticky` 不会清空 FIFO。两块板的软触发都不用于制造这对公共沿。
+1. 运行 3.1 双帧的 `scheduleOnly=true` 示例。以计划 `[0,1.9]` s、`rvRefOffsetSec=0`、零间隙为例，预期 `dt_sec=1.9012`，实际帧沿间隔 33.2 ms。核实 `batchTable` 为一批两帧、样本总数 4,249,600,000。默认两目标场景可用于链路检查，结合 `lo_parked_slots` 区分目标与停放槽。十目标验收时，生成计划前按 3.1 普通模式示例设置场景。
+2. 在 AMD 准备本振配置，按第 2 节选单次模式与首帧表或首沿门控。确认 CH3 为 `isar_frame_sync`，CH4 为 `frame_sync`。释放准备程序的 12000 端口，启动 3.4 的 viewer 和 relay，确认 `READY`。执行 3.3 的 count 和成像板配置命令，回读 count 的 240000 点设置和成像板的 `host_mode=1, queue=0, delay_us=1200`。`clear_sticky` 只清黏滞标志，成像参数 FIFO 需单独核对。
 3. 回到**生成该计划的 MATLAB 窗口**，用原工作区启动单次发射。
 
 ```matlab
@@ -527,13 +543,13 @@ scheduleOnly = false;
 run(fullfile(rvRoot,'code','hil_run_multiframe_batch_tx.m'));
 ```
 
-4. 第一次 count 回传原始 RV，relay 预测第二个 ISAR 历元，向成像板提交参数并记录十本振时延。独立控制 PC 负责配置 2 在 CH3 的第二个帧沿前就绪。第二次公共触发对应 RV2 和第一幅有效图。如前端停留在 1.0 ms 或本振未随配置 2 生效，应先定位触发/时钟问题。检查实际采集开始相对公共沿延后 1.2 ms，然后采足 32 个 PRI。viewer 应保存一份完整 BIN 并给出实时图或 PNG。
+4. 第一次 count 回传 RV1 后，AMD relay 预测第二帧 ISAR 起点，向成像板提交参数，再向本振板发送同帧 `PUSH_BURST` 并核对应答。第二个 CH4 帧沿触发 RV2 及成像采集延迟。1.2 ms 后，CH3 上升沿触发本振单次播放，成像板应同步开始采 32 个 PRI。核对本振实际播放序号、采集起点与首幅有效图，viewer 应保存一份完整 BIN 并给出实时图或 PNG。
 5. **核对两帧的产物。** `rv_frames.jsonl` 应有两条。manifest 第 1 条的 `targets_q5` 对应唯一 BIN 的描述符，末条 `no_next_epoch`。`lo_delays_us.csv` 一行。`hrrp_frames.jsonl` 一条。比较槽序、量化距速、机箱实际使用的版本/时延，确认 `discarded`、板端异常计数无新增。运行 3.5 阶段 B 读回示例。`numFrames` 至多 1，短会话不能给出有效的 H0–H3 判决。若缺包，有限帧数的 viewer 会等候，保留日志后 Ctrl+C 结束。
 
 ### C　按物理时间积累 2 s 或 5 s，逐航迹拟合
 
 1. 新会话重新核实 `firstFrameId`，采用 3.1 普通模式示例。需要**从首幅至末幅相隔 2 s、且至少 11 幅有效图**时，设 `allFrameEpochsSec=0:0.2:2.2`（12 次触发，理想无丢失时为 11 幅，成像物理跨度 2 s）。5 s 取 `0:0.2:5.2`（27 次触发，26 幅）。若只规划 `0:0.2:2.0`，则 11 次触发、最多 10 幅有效图。真实每航迹的有限峰数仍以 `numFrames` 为准。
-2. 将 3.4 两个终端的 `$sess` 同步改为 `session_C01`，把 `--max-frames` 分别改成 relay 的触发数、viewer 的预期成像数，或均取 0、最后人工结束。各终端只启动一次。确认 `--epoch-schedule` 指向本轮 `epoch_schedule.json`，在独立控制 PC 上核对本振配置的生效帧和变更序号。保持板端帧计数、参数队列、接收进程跨批连续。完成一批并核对两端已准备好后，再按回车让 `batchIndex="all", autoContinue=false` 继续。分批上传产生的墙钟间隔不进入外推或拟合。
+2. 将 3.4 两个终端的 `$sess` 同步改为 `session_C01`，把 `--max-frames` 分别改成 relay 的触发数、viewer 的预期成像数，或均取 0、最后人工结束。各终端只启动一次。确认 `--epoch-schedule` 指向本轮 `epoch_schedule.json`，按 AMD relay 的配置版本及变更序号核对本振实际播放帧。使用与阶段 B 相同的单次模式与 CH3/CH4 配对。保持板端帧计数、参数队列、接收进程跨批连续。完成一批并核对两端已准备好后，再按回车让 `batchIndex="all", autoContinue=false` 继续。分批上传产生的墙钟间隔不进入外推或拟合。
 3. 在 C 的 MATLAB 窗口把 `scheduleOnly=false` 后再次执行发射脚本。每批检查 count 帧号、两端锁存、BIN 数、丢弃和错误计数。发现漏触发、配置迟到、FIFO 错位或板端计数器重启时，标记受影响帧并重新建立触发对应关系。不要把下一条迟到参数当作后继帧的正确配置。
 4. **无缺帧、CPI 不回卷且已确认两端时序**时，可用以下命令按清单和实际 BIN 描述符再做逐帧校验，形成 `hrrpFrameIds`。若未满足前提或断言失败，用触发与两端状态恢复真实映射，剔除无效采集或另开干净会话。不要为凑齐行数填造历元。
 
@@ -544,7 +560,7 @@ addpath('D:\FPGAproj\47DR_ISAR_HRRP_UDP\repo\script');
 sessionDir = fullfile(rvRoot,'results','session_C01');
 lines = strip(readlines(fullfile(sessionDir,'frame_manifest.jsonl')));
 rows = cellfun(@jsondecode,cellstr(lines(lines~="")),'UniformOutput',false);
-used = rows(cellfun(@(r) strcmp(r.status,'sent') && r.hrrp_sent,rows));
+used = rows(cellfun(@(r) strcmp(r.status,'sent') && r.hrrp_sent && r.lo_sent && r.lo_result==0,rows));
 bins = dir(fullfile(sessionDir,'cpi_*.bin'));
 plan = jsondecode(fileread(fullfile(sessionDir,'epoch_schedule.json')));
 assert(numel(bins)==numel(used) && numel(used)==numel(plan.epochs)-1);
@@ -575,7 +591,7 @@ disp(measuredSessionResult.summaryTable)
 
 |`Master_Plan` 截止条件|实测判据与证据|
 |---|---|
-|**配置截止**|第 N 次公共触发前，机箱与成像板都要已准备好配置 N，并满足各自的锁存建立时间。比较同一时基上的两个就绪时刻与触发沿，核对版本、槽序、生效帧和实际首样点。`proc_latency_us` 仅反映测速板计时。历史约 20 ms 的测速结果就绪也不能代替双端就绪。迟到/错版即标该成像帧无效。|
+|**配置截止**|按主计划，以第 N 个 CH4 公共帧沿为配置截止，两端均需备好配置 N。用同一时基记录两个就绪时刻，并按各自的实际锁存沿复核建立时间、版本、槽序和首样点。单次模式的 CH3 沿在 ISAR 起点，模式 A 的 CH3 沿在帧起点。`proc_latency_us` 仅反映测速板计时。迟到或错版即标该成像帧无效。|
 |**处理截止**|`处理完成(N) ≤ DDR写完(N+1)`。处理完成取 N 的**末个有效 HRRP 输出握手**。在同一连续抓取中用 N 的末 IQ 时间戳（`perf_timestamps` 槽 5，确认对应末个有效握手）与下一真实帧的 DDR ready 时间戳（槽 3）比较，各自的 `perf_timestamp_valid` 位必须有效。裕量为下一帧 DDR ready 减本帧末 IQ，按 200 MHz 换算，有符号裕量 ≥0 才满足。固定 1/1.2 ms 测速段、无空闲时预算分别 33/33.2 ms，DDR 就绪至调度开始的等待也占预算。有间隙则用实际相邻写完事件。|
 
 逐帧报告最小裕量、丢弃、缺帧和持续积压。对两端就绪缺少观测、只抓到一个 CPI、下一帧写完时间无效或跨硬件复位的记录，结论记为“证据不足”。应另外核对 DDR 槽最后一次原始读、释放、下次写入的顺序，以及 MAC 完成和主机完整收包的交付情况。在 FPGA 仓库可用下列命令查看主计划原文。
@@ -624,9 +640,10 @@ RV/results/
 
 |现象|先查什么|处理与复核|
 |---|---|---|
-|count 有包，成像板无包或监听端口被占用|两块板上电地址重合，或 viewer 的端口、板号仍用默认值|检查 `.1`、`.2` 的 ARP 分别指向 `02:00:00:00:00:01`、`02:00:00:00:00:02`。两进程绑定 `192.168.10.100`，relay 收 12000 / board 1，viewer 收 12001 / board 2。核对 `ARP_peer_ready, host_mode, queue, reject_sticky`。|
+|count 有包，成像板无包或本振收不到应答|VIO 网络参数、源 IP/板号过滤或 AMD 本地端口占用|在 AMD 用 `Get-NetNeighbor -InterfaceAlias '以太网 5'` 对照第 2 节三板 IP/MAC。绑定地址均为 `192.168.10.100`。relay 在 12002 收 count（板 3）、用 12000 收发本振 MLF1（板 1），viewer 在 12001 收 HRRP（板 2）。检查 MATLAB 本振客户端是否仍占用 12000，核对成像板的 `ARP_peer_ready, host_mode, queue, reject_sticky`。|
 |零星包但没有完整 BIN|MTU、光路由端口与服务器光口巨帧、源端口过滤、缺片、接收缓冲|确认全程 MTU ≥9000，核对 `rcvbuf`、`discarded/duplicates`、板端丢弃，比较完整 BIN 长度与头声明。`display_replaced` 增长时先看 `saved` 是否完整。|
-|首幅像错目标，或总是错一帧|首触发消耗了预装本振行、存在过期 FIFO 组、软件预检推进了 count 帧号|核对 `first_frame_id`、空队列与本振首触发策略。按 manifest 区分“产生测量的帧”和“实际生效的帧”。无效帧单列，恢复同步后用新会话。|
+|首幅像错目标，或总是错一帧|首个 B12 被锁存后提前启动配置 2、存在过期 FIFO 组、软件预检推进了 count 帧号|核对 `first_frame_id`、成像板队列与本振首帧表/门控。对照 `BURST_STATUS` 的实际播放序号、manifest 生效帧与 BIN 描述符。无效帧单列，恢复同步后用新会话。|
+|本振早出 1.2 ms，或换批时仍反复输出|CH3 Marker 与机箱单次/循环模式配错|以 CH4 为零点同时观测 CH3 和本振。稀疏/双帧按第 2 节选单次模式，CH3 应在 ISAR 起点上升。模式 A 复核 480000 字静默期及 32 行设置，结束时发 `STOP`。|
 |`no_next_epoch` 提早出现|线缆帧号不在计划，或中途重启计数|核对计划首号和模 2³²差。末帧该状态正常。部分批次采集仍按整场编号，勿将批次号填作首帧号。|
 |10 个先验只配上两个峰、通道相对偏置错|HIL 两个点的默认场景、槽序或 Hz/kHz/µs 混用|按实际机箱启用槽和 `targets_q5` 给 `targetRangeM, frequencyBiasHz`。对照 relay 循环短表、Tcl 展开的 16 项、UXR 时间零点。|
 |UXR 报 `hil:LoNyquist`、`MISSING` 或大量 `EXTRA`|采样率 ≤36 GSa/s、错读去斜低频记录、触发参考、PRI 窗或文件单位不正确|取 12–18 GHz 实 RF，查 preamble 的实测 `sampleRateHz`、记录首点与完整脉宽。缺绝对同步先看 `commonOffsetSec`。量化误差、幅度或匹配门限按既定实验要求核验。|
@@ -640,11 +657,13 @@ RV/results/
 
 ### 离线已测与实机待测
 
-|项目|已核实的离线证据|仍需在本台架取得的证据|
+|项目|已核实的证据及来源|仍需在本台架取得的证据|
 |---|---|---|
 |本振评测|已有运行记录显示 `tests/test_hil_lo_delay_eval.m` 中的以下 6 项通过，分别为 `nominal_full_size, single_delay_fault, missing_target, extra_chirp, three_pulse_jitter, mock_capture`。覆盖 40 GSa/s 合成十根射频、时延超差/缺峰/额外峰、抖动及模拟读数。加载器文件格式和导出字段已核对源码。|实际采集的 UXR preamble、采样时基、实际十路幅时一致性、整帧公共偏置和重复性。|
 |AWG 与 MD|既有 MATLAB 记录核对了双帧 4.2496 GSa、十目标三帧 6.3744 GSa 规划，并以 `read_hrrp` 读通仓库测试台 BIN。已有 `test_md_zt_measured_session` 运行记录打印 PASS。其断言覆盖双帧计划、4/8 GSa 分批与回卷、11 帧换槽、负速度、Q5、独立浮点峰位、H1 及短会话降级。|真实 M8195A 段容量、单次播放、公共沿及换批。板端描述符与线缆事件映射、已施加位移、实测航迹和识别质量。|
-|中控与 viewer|已有 `offline_param_check/test_experiment_host_pipeline.py` 运行记录 10/10 通过，含 localhost UDP 转发及无 GUI 收包。其中 `WireTests`、`ImageTests` 共 7/7 通过。|单光口上两路 UDP 同收、线速 MTU/丢包、接收缓冲、DDS 实际锁存/无 ACK、最坏时延及实时图窗表现。|
-|FPGA 与 ILA|`reports/audit_dly_d2/PASS.json` 为离线布线终审，`tb/reports/trigger_delay_gate/sim_v1/PASS.json` 为延迟仿真（1.2 ms 对应 240000 拍）。本次以 `reports/stream_validation/ila_test_capture.csv` 解码 CPI 7、8，验证解码入口与字段。|两板 PS/LMK/RFDC 启动、真实 VIO 回读、ILA 抓满，以及 10 目标下 `Master_Plan` 两条截止条件的逐帧证据。|
+|测速测距 count|**新版本实机已通过。** `myrftest_udp_vio_v1` 配套 FSBL、初始化 ELF 与 XSCT 启动脚本已上电验证。第 2 节 JTAG 和 COM 映射已实测固定。LMK 双 PLL 锁相、RFdc MTS 成功，count 与 AMD 经光路由双向 ARP 已通。|在三板同时在线时，核对 CH4 触发、12002 上的 RV 帧号与收发计数。|
+|十本振 DDS_MultiLFM_UDP|`PDAC` 协议与客户端源码确认单次/循环行为，CH3 电平已与实板脚本核对。已用 relay 离线组包核对 1292 B 载荷、32 行静态复制与 CRC，并解析了合成的 48 B 成功应答。|在本台架用 AMD relay 核对 STATUS、48 B 应答与实际播放序号，测量 CH3 到首个 PRI 的时延及整帧输出。|
+|匹配滤波 HRRP_UDP 与 ILA|已有 `reports/audit_dly_d2/PASS.json` 离线布线终审及 `tb/reports/trigger_delay_gate/sim_v1/PASS.json` 延迟仿真（1.2 ms 对应 240000 拍）。`reports/stream_validation/ila_test_capture.csv` 的 CPI 7、8 已用于验证解码入口与字段。|**待实板上电。** 核实预留 JTAG/串口，验证 PS、LMK、RFdc、DDR、VIO 配置及 ARP，再抓取实机 ILA 和完整 HRRP。|
+|AMD 中控、viewer 与三板联调|既有 `offline_param_check/test_experiment_host_pipeline.py` 离线记录 10/10 通过，含 localhost UDP 转发与无 GUI 收包，其中 `WireTests`、`ImageTests` 共 7/7 通过。|**三板闭环待联调。** 核对单光口三路端口并发、巨帧丢包、缓冲与实时显示。逐帧比对本振应答及实际播放、成像板参数锁存和回传 BIN，测量十目标下 `Master_Plan` 两条截止条件的最小裕量。|
 
-本手册所列现场命令供上台执行。仪器地址、千兆链路、UXR 带宽和 AWG 选件采用台架已确认的记录，以上离线结果引用既有测试记录。双端配置就绪、实物闭环和连续 33/33.2 ms 截止期均保留为实机验收项。
+仪器地址、千兆链路、UXR 带宽、AWG 选件及 count 上电结果均采用台架已确认的记录。双端配置就绪、三板闭环和连续 33/33.2 ms 截止期仍待实机验收。
