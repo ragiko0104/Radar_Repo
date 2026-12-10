@@ -4,7 +4,8 @@ function test_md_zt_measured_session()
 % 功能说明：
 %   11 个物理历元用 ca_chain 四点锥体合成浮点总场，另放一条负速度校准轨。
 %   交替交换两个目标的板内槽号，按小端协议写盘。独立浮点图谱作为峰位参考。
-%   同时检查双帧短会话及 AWG 计划文件的 Python 字段。全程使用临时目录。
+%   同时检查双帧短会话、两个接收器的归档格式及 AWG 计划的 Python 字段。
+%   全程使用临时目录。
 % 输入参数：
 %   无。无需 FPGA、仪器或已有采集文件。
 % 输出参数：
@@ -38,6 +39,9 @@ expected = cell(numel(t),1);
 shifts = cell(numel(t),1);
 referenceHz = zeros(size(t));
 slot = zeros(size(t));
+udpFrames = [hex2dec('abcdef01');hex2dec('abcdef02')];
+stamps = ["1700000000000000001";"1700000000000000002"];
+binFiles = compose("cpi_%08x_frame_%08x_%s.bin",ids(1:2),udpFrames,stamps);
 for k = 1:numel(t)
     % 描述符来自前一 RV 的 CV 外推。第一帧的锁存值模拟实验前的初始化。
     previous = count_record(t(k)-0.2,aTrue);
@@ -67,7 +71,7 @@ for k = 1:numel(t)
     % 文件名字典序与 CPI 顺序相反。
     file = sprintf('cpi_%03d.bin',numel(t)-k);
     write_bin(fullfile(tmp,file),ids(k),q,iq);
-    if k<=2, copyfile(fullfile(tmp,file),fullfile(pairDir,file)); end
+    if k<=2, copyfile(fullfile(tmp,file),fullfile(pairDir,binFiles(k))); end
 end
 write_logs(tmp,t,ids,aTrue,delay,bias);
 opts = struct('targetIds',0,'associationGateM',100,'rcmcShifts',{shifts});
@@ -82,6 +86,8 @@ assert(abs(tr.aHat-aTrue)<1e-8 && abs(T.velSlopeAccelMps2-aTrue)<1e-9);
 assert(T.rangeFitRmsM<1e-8 && all(tr.fitRecord.isCount) && ...
     max(abs(tr.fitRecord.epochSec-t))<1e-12);
 assert(max(abs(tr.tFrames-(t+delay)))<1e-12 && isequal(tr.targetId,slot-1));
+assert(all(ismissing(full.sessionInfo.captureIndex.rxUnixNs)) && ...
+    isempty(full.sessionInfo.rcmcSearchRadiusBins));
 for k = 1:numel(t)
     f = full.sessionInfo.hrrpFrames(k);
     assert(f.cpi==ids(k) && isequal(f.iq,expected{k}.iq));
@@ -99,8 +105,13 @@ assert(schedule.isar_delay_s==delay && schedule.rv_duration_sec==delay && ...
 assert(schedule.batch_mode=="pair_first_and_n" && schedule.batches.samples_awg<=8e9);
 assert(schedule.epochs(2)-schedule.epochs(1)+schedule.isar_delay_s-schedule.rv_ref_offset_s>0);
 write_logs(pairDir,t(1:2),ids(1:2),aTrue,delay,bias);
-pairOpts = struct('rcmcShifts',{shifts(1:2)},'includeVarianceImage',true);
+write_viewer_log(pairDir,expected(1:2),binFiles,udpFrames,stamps);
+pairOpts = struct('rcmcShifts',{shifts(1:2)},'includeVarianceImage',true,'rcmcSearchRadiusBins',32);
 short = md_zt_eval_measured_session(pairDir,pairOpts);
+idx = short.sessionInfo.captureIndex;
+assert(isequal(idx.binFile,binFiles) && isequal(idx.cpi,ids(1:2)) && ...
+    isequal(idx.udpFrame,udpFrames) && isequal(idx.rxUnixNs,stamps) && all(idx.viewerLogged));
+assert(short.sessionInfo.rcmcSearchRadiusBins==32);
 assert(all(short.summaryTable.numFrames==2 & short.summaryTable.status=="INSUFFICIENT_FRAMES"));
 primary = short.perTarget(1);
 assert(isempty(primary.identification) && primary.accelerationSource=="velocity_slope" && ...
@@ -112,9 +123,18 @@ assert(all(cellfun(@(im) max(im(:))==1,primary.isarImages)) && numel(primary.var
 bareDir = fullfile(tmp,'bins'); mkdir(bareDir);
 copyfile(fullfile(pairDir,'cpi_*.bin'),bareDir);
 pairOpts.frameEpochsSec = t(1:2)+delay;
+pairOpts.rcmcSearchRadiusBins = 0;
 bare = md_zt_eval_measured_session(bareDir,pairOpts);
+idx = bare.sessionInfo.captureIndex;
+assert(~any(idx.viewerLogged) && isequal(idx.udpFrame,udpFrames) && isequal(idx.rxUnixNs,stamps));
 assert(~any(bare.perTarget(1).fitRecord.isCount) && ...
     max(abs(bare.perTarget(1).tracksHz-primary.tracksHz))<1e-6);
+% 首个 CPI 的日志时间戳与文件名仅差 1 ns，回放仍以完整 BIN 为准。
+write_viewer_log(bareDir,expected(1:2),binFiles,udpFrames,[stamps(2);stamps(2)]);
+conflict = md_zt_eval_measured_session(bareDir,pairOpts);
+idx = conflict.sessionInfo.captureIndex;
+assert(isequal(idx.viewerLogged,[false;true]) && isequal(idx.rxUnixNs,stamps) && ...
+    isequaln(conflict.summaryTable,bare.summaryTable));
 memory.hrrpFrames = [expected{2},expected{1}];
 for k = 1:2
     measured = count_record(t(k),aTrue);
@@ -123,9 +143,28 @@ for k = 1:2
 end
 inMemory = md_zt_eval_measured_session(memory,pairOpts);
 assert(all(inMemory.perTarget(1).fitRecord.isCount) && ...
-    isequaln(inMemory.summaryTable,short.summaryTable));
+    isequaln(inMemory.summaryTable,short.summaryTable) && ...
+    inMemory.sessionInfo.rcmcSearchRadiusBins==0 && ...
+    isequal(inMemory.perTarget(1).isarImages,primary.isarImages));
 check_batch_limits(tmp,rv_isar_path_root,t);
-fprintf('PASS test_md_zt_measured_session\n');
+fprintf(['PASS test_md_zt_measured_session: legacy 11-frame a=%.12g, absErr=%.3g m/s^2, ', ...
+    'velocitySlope=%.12g m/s^2, rangeRMS=%.3g m, peakMaxErr=%.3g Hz, mode=%s; ', ...
+    'pair a=%.12g m/s^2, status=%s; receiver timestamps %s, %s ns\n'], ...
+    tr.aHat,abs(tr.aHat-aTrue),T.velSlopeAccelMps2,T.rangeFitRmsM, ...
+    max(abs(tr.tracksHz-referenceHz)),T.selectedMode,primary.aHat,primary.status,stamps(1),stamps(2));
+end
+
+function write_viewer_log(folder,frames,names,udpFrames,stamps)
+[fid,msg] = fopen(fullfile(folder,'hrrp_frames.jsonl'),'w','n','UTF-8');
+assert(fid>=0,'%s',msg);
+guard = onCleanup(@() fclose(fid));
+for k = numel(frames):-1:1
+    f = frames{k};
+    fprintf(fid,['{"cpi":%d,"frame":%d,"rx_unix_ns":%s,"targets":%d,', ...
+        '"r_q5":%s,"v_q5":%s,"bin_file":"%s"}\n'], ...
+        f.cpi,udpFrames(k),stamps(k),numel(f.targetId),jsonencode(32*f.rangeM), ...
+        jsonencode(32*f.velocityMps),names(k));
+end
 end
 
 function order = slot_order(k)

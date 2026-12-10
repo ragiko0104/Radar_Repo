@@ -16,11 +16,15 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     若 CPI 与 relay 独立计数，可按同一顺序给 hrrpFrameIds（uint32 线缆帧号）。
 %     rcmcShifts 为已应用的位移 (bin)，默认零，支持 32×1、32×K、32×K×槽，
 %     或按帧给 cell，每项 32×N，K 轴按 CPI 升序。gateHalfWidthBins 取 ca_chain 默认。
+%     rcmcSearchRadiusBins 为可选的板端 VIO 搜索半径 (bin)，仅记录到 sessionInfo；
+%     默认 [] 表示未提供实板读数。
 %     slowTimeZeroPaddingFactor 默认 8。idCfg 可覆盖识别参数。
 %     enablePlot、includeVarianceImage 默认 false。无计划时，isarDelaySec 默认取
 %     RV 时长，rvRefOffsetSec 默认 0；仅 CSV 时可用显式历元恢复压缩播放的物理时间。
 % 输出参数：
 %   result - 标量结构，含 summaryTable、perTarget、sessionInfo、figureHandles。
+%     目录输入的 sessionInfo.captureIndex 按 CPI 列出 BIN、UDP 外层帧号、
+%     主机接收时间（十进制纳秒字符串，保留全部有效位）和 viewer 日志匹配标志。
 %     perTarget 中 tracksHz、isarImages 与 tFrames 逐帧对应。rangeFitRmsM 仅在
 %     距离二次拟合可辨时有值；两点用速度斜率，单点按匀速成像并标注来源。
 
@@ -55,6 +59,11 @@ idCfg.dwellSec = w.Na*w.Ta;
 nf = w.Na*p.slowTimeZeroPaddingFactor;
 fd = ((0:nf-1).'-floor(nf/2))/(nf*w.Ta);
 [frames, rv, info] = load_session(sessionDirOrData,options,board);
+info.rcmcSearchRadiusBins = opt(options,'rcmcSearchRadiusBins',[]);
+if ~isempty(info.rcmcSearchRadiusBins)
+    validateattributes(info.rcmcSearchRadiusBins,{'numeric'}, ...
+        {'scalar','real','finite','integer','nonnegative'},mfilename,'options.rcmcSearchRadiusBins');
+end
 [slots, ids] = associate_frames(frames,gateM);
 measurements = associate_rv(frames,slots,rv,gateM);
 wanted = opt(options,'targetIds',ids);
@@ -124,6 +133,7 @@ if ~isempty(explicit)
     validateattributes(explicit,{'numeric'},{'vector','numel',numel(cpi),'real','finite'});
 end
 if ~isstruct(source)
+    info.captureIndex = read_capture_index(source,files(order),frames);
     [epochs,rv,timing] = disk_timing(source,cpi,explicit,o,board);
     info.epochSource = timing.source;
     info.timing = timing;
@@ -136,6 +146,58 @@ end
 validateattributes(epochs,{'numeric'},{'real','finite','vector','numel',numel(cpi)});
 assert(numel(unique(epochs))==numel(cpi),'MD_ZT:Epoch','各 CPI 的慢时间必须互异。');
 for k = 1:numel(frames), frames(k).epochSec = double(epochs(k)); end
+end
+
+function index = read_capture_index(folder,files,frames)
+% 两个 Python 接收器共用 BIN 命名格式。外层 UDP 帧号与 CPI 分别保留。
+binFile = string({files.name}).';
+cpi = [frames.cpi].';
+udpFrame = nan(size(cpi));
+rxUnixNs = strings(size(cpi));
+rxUnixNs(:) = missing;
+viewerLogged = false(size(cpi));
+for k = 1:numel(files)
+    fields = regexpi(files(k).name, ...
+        '^cpi_([0-9a-f]{8})_frame_([0-9a-f]{8})_(\d+)\.bin$','tokens','once');
+    if isempty(fields), continue; end
+    if hex2dec(fields{1})~=cpi(k)
+        warning('MD_ZT:CaptureIndex','文件名与 BIN 头的 CPI 不一致，已忽略文件名元数据：%s',binFile(k));
+        continue
+    end
+    udpFrame(k) = hex2dec(fields{2});
+    rxUnixNs(k) = string(fields{3});
+end
+logFile = fullfile(folder,'hrrp_frames.jsonl');
+if isfile(logFile)
+    rows = strip(readlines(logFile,'Encoding','UTF-8'));
+    rows(rows=="") = [];
+    byName = containers.Map(cellstr(binFile),1:numel(files));
+    for j = 1:numel(rows)
+        line = char(rows(j));
+        try
+            entry = jsondecode(line);
+            if ~isKey(byName,entry.bin_file), continue; end
+            k = byName(entry.bin_file);
+            % jsondecode 将 JSON 数值转为 double，需从原文读取整数纳秒。
+            stamp = regexp(line,'"rx_unix_ns"\s*:\s*(\d+)\s*[,}]','tokens','once');
+            assert(~isempty(stamp) && isequal(entry.cpi,cpi(k)) && ...
+                isequal(entry.targets,numel(frames(k).targetId)) && ...
+                isequal(entry.r_q5(:),32*frames(k).rangeM) && ...
+                isequal(entry.v_q5(:),32*frames(k).velocityMps),'时间戳或 BIN 描述符不匹配。');
+            validateattributes(entry.frame,{'numeric'},{'scalar','integer','>=',0,'<',2^32});
+            assert(isnan(udpFrame(k)) || (udpFrame(k)==entry.frame && rxUnixNs(k)==string(stamp{1})), ...
+                'UDP 帧号或纳秒时间戳冲突。');
+        catch err
+            % viewer 先写 BIN 后追加日志；中断写入的附属记录不妨碍完整 BIN 回放。
+            warning('MD_ZT:CaptureIndex','已忽略 %s 第 %d 行：%s',logFile,j,err.message);
+            continue
+        end
+        udpFrame(k) = entry.frame;
+        rxUnixNs(k) = string(stamp{1});
+        viewerLogged(k) = true;
+    end
+end
+index = table(binFile,cpi,udpFrame,rxUnixNs,viewerLogged);
 end
 
 function f = read_bin(file)
