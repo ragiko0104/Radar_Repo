@@ -1,5 +1,5 @@
 function [phaseCompensatedHrrf, phaseCorrection, phaseInfo] = isarpath_phase_compensate( ...
-    alignedHrrp, p, cfgOrReference, prior, pulseTimeSec, rangeMigrationBins)
+    alignedHrrp, p, cfgOrReference, prior, pulseTimeSec, rangeMigrationBins, cropCenterBins)
 %ISARPATH_PHASE_COMPENSATE 对包络对齐后的 HRRP 执行脉冲间相位聚焦（特显点/先验模型补偿）。
 %
 % 功能说明：
@@ -21,6 +21,7 @@ function [phaseCompensatedHrrf, phaseCorrection, phaseInfo] = isarpath_phase_com
 %   prior              - (可选，6 参数形式必填) 1×1 struct，单目标先验结构体
 %   pulseTimeSec       - (可选，6 参数形式必填) Na×1 double，绝对慢时间轴 (s)
 %   rangeMigrationBins - (可选，6 参数形式必填) Na×1 double，RCMC 距离移位量 (bin)
+%   cropCenterBins     - (可选) Na×1 double，G5 实际截窗中心；省略时按 G5 规则重建。
 %
 % 输出参数：
 %   phaseCompensatedHrrf - Na×Nr（与 alignedHrrp 同形）complex double，相位补偿后 HRRP
@@ -51,8 +52,9 @@ elseif ismember(phaseMode, ["MODEL_CV", "MODEL_CA"])
     if nargin >= 3 && isstruct(cfgOrReference) && isfield(cfgOrReference, 'phaseCorrection')
         priorRef = cfgOrReference;
     elseif nargin >= 6 && ~isempty(cfgOrReference) && ~isempty(prior) && ~isempty(pulseTimeSec)
+        if nargin < 7, cropCenterBins = []; end
         priorRef = isarpath_prior_phase( ...
-            cfgOrReference, prior, pulseTimeSec, p, rangeMigrationBins, phaseMode);
+            cfgOrReference, prior, pulseTimeSec, p, rangeMigrationBins, phaseMode, cropCenterBins);
     else
         error('RV_ISAR_Path:MissingPriorPhaseInputs', ...
             'MODEL_CV / MODEL_CA 模式必须提供 priorReference 结构体，或完整提供 cfg/prior/pulseTime/shifts。');

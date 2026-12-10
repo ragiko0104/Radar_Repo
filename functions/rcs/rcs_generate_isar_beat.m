@@ -15,7 +15,7 @@ function [beatSignal, beatMeta] = rcs_generate_isar_beat(target, isarScene, targ
 % 输出参数：
 %   beatSignal - Na×NScope complex double，示波器采样率下的逐目标拍频。
 %   beatMeta - 1×1 struct，逐发视角 (°)、斜距 (m)、径向速度 (m/s)、
-%     射频采样率 (Hz) 与生效的脉内运动模式。
+%     射频采样率 (Hz)、脉内运动模式和含附加时延的逐发本振起点 (s)。
 
 cfg = isarScene.cfg;
 rcs = target.metadata.rcs;
@@ -39,16 +39,25 @@ model = rcs.intraPulseModel;
 if strcmpi(cfg.echoMode, 'stopAndGo'), model = "FROZEN"; end
 rfOptions = struct('IntraPulseModel',model, 'ReturnSparsePulses',true, ...
     'CheckPriBounds',false, 'TimeScaleOptions',rcs.timeScaleOptions);
-% 与普通目标共用同一量化本振起点，分别量化先验时刻和附加时延。
 fsRef = isarScene.fsHighHz;
-loSec = (round(isarScene.referenceStartTimeSec*fsRef) + ...
-    round(isarScene.tauRefSec*fsRef)) ./ fsRef;
-assert(all(loSec >= 0 & round(loSec*fsRef)+round(cfg.Tr*fsRef) <= isarScene.NHigh), ...
-    'radar:lfm_local_reference_beat:referenceOutsideRecord', '完整本振窗超出脉冲记录。');
-if opts.RemoveTimeOverlapCrosstalk, loSec = loSec(targetIdx); end
+moving = isfield(isarScene,'sharedParameters') && isfield(isarScene.sharedParameters,'loTrackingMode') && ...
+    isarScene.sharedParameters.loTrackingMode ~= "FIXED_FIRST_PULSE";
+if moving
+    loSec = [isarScene.priors.loStartSecPerPulse] + isarScene.tauRefSec;
+    assert(isequal(size(loSec),[cfg.Na,isarScene.nTargets]) && ...
+        all(loSec >= 0 & loSec + cfg.Tr <= cfg.T,'all'), ...
+        'radar:lfm_local_reference_beat:referenceOutsideRecord','逐发本振窗超出脉冲记录。');
+else
+    fixed = (round(isarScene.referenceStartTimeSec*fsRef) + round(isarScene.tauRefSec*fsRef)) ./ fsRef;
+    assert(all(fixed >= 0 & round(fixed*fsRef)+round(cfg.Tr*fsRef) <= isarScene.NHigh), ...
+        'radar:lfm_local_reference_beat:referenceOutsideRecord', '完整本振窗超出脉冲记录。');
+    loSec = repmat(fixed(:).',cfg.Na,1);
+end
+if opts.RemoveTimeOverlapCrosstalk, loSec = loSec(:,targetIdx); end
 beatSignal = complex(zeros(cfg.Na, isarScene.NScope));
 beatMeta = struct('phiDegPerPulse',zeros(cfg.Na,1), 'rangeMPerPulse',zeros(cfg.Na,1), ...
     'velocityMpsPerPulse',zeros(cfg.Na,1), 'rfSampleRateHz',fsRf, 'intraPulseModel',model);
+beatMeta.loStartSecPerPulse = loSec;
 for p = 1:cfg.Na
     [gain, motion] = rcs_eval_aspect_gain(target, isarScene.radarState, isarScene.pulseTimeSec(p));
     motion.cMps = cfg.propagationSpeed;
@@ -56,12 +65,12 @@ for p = 1:cfg.Na
     beatMeta.rangeMPerPulse(p) = motion.rangeM;
     beatMeta.velocityMpsPerPulse(p) = motion.velocityMps;
     row = pulse_beat(rcs.dataset.frequencyHz, gain, motion, rfOptions, isarScene, ...
-        loSec, fsRf, d, opts);
+        loSec(p,:), fsRf, d, opts, moving);
     beatSignal(p,:) = (targetAmpRow(p) / isarScene.nTargets) .* row;
 end
 end
 
-function row = pulse_beat(freq, gain, motion, rfOptions, scene, loSec, fs, d, opts)
+function row = pulse_beat(freq, gain, motion, rfOptions, scene, loSec, fs, d, opts, moving)
 cfg = scene.cfg;
 request = struct('fsHz',fs, 'pulseWidthSec',cfg.Tr, 'f0Hz',cfg.fL, 'f1Hz',cfg.fH);
 txSample = scene.tauTxSec*fs;
@@ -107,10 +116,13 @@ for j = 1:numel(loSec)
         local = signal.sig_ideal_filter_sim_opt(local, fs, opts.LowpassCenterHz, ...
             opts.LowpassBandwidthHz, opts.FilterSuppressionDb);
     end
+    if moving && opts.RemoveMirrorFrequency
+        local = signal.keep_positive_frequency(local);
+    end
     low = resample(local,1,d);
     bins = max(0,base/d):min(scene.NScope-1,base/d+numel(low)-1);
     row(bins+1) = row(bins+1) + low(bins-base/d+1);
 end
-if opts.RemoveMirrorFrequency, row = signal.keep_positive_frequency(row); end
+if ~moving && opts.RemoveMirrorFrequency, row = signal.keep_positive_frequency(row); end
 if opts.RemoveDc, row = row - mean(row); end
 end

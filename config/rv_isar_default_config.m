@@ -4,6 +4,10 @@ function simCfg = rv_isar_default_config(overrides)
 %   simCfg = rv_isar_default_config(overrides) 将调用方传入的部分覆盖字段递归
 %   合并到默认配置之上，便于在 fullpath 外部灵活定制仿真。
 %
+% 功能说明：提供共用场景、波形、本振与成像配置的默认值。
+% 输入参数：overrides - 可选标量结构，默认使用完整模板。
+% 输出参数：simCfg - 标量结构，可直接传入 rv_isar_build_scene 或 rv_isar_run。
+%
 %   外部选择运行链路方式：
 %     simCfg.switches.runMode = "rv";    % 仅运行测距测速链路（RV_path）
 %     simCfg.switches.runMode = "isar";  % 仅运行成像链路（ISAR_path）
@@ -127,6 +131,9 @@ simCfg.isar = struct( ...
         'hrrfBins',                      1024, ...
         'timeMarginSamples',             128, ...
         'timeWindowMode',                "FIXED_FIRST_PULSE", ... % "FIXED_FIRST_PULSE" | "MOVING_PULSE"
+        'loTrackingMode',                "FIXED_FIRST_PULSE", ... % MOVING_CONTINUOUS / MOVING_QUANTIZED_400MHZ
+        'loQuantizationHz',              400e6, ...               % 移动本振绝对起点的量化时钟 (Hz)
+        'cropWindowMode',                "MOVING_VELOCITY", ...   % FIXED_FIRST_PULSE 固定 G5 频域窗
         'cropCenterOffsetBinsEffective', 110, ...
         'rangeMigrationMode',            "FFT2048_SINGLE", ...    % "FFT2048_SINGLE" | "XCORR" | "MODEL_XCORR" | "NONE"
         'rangeAlignmentMode',            "INTEGER", ...           % "INTEGER" | "FRACTIONAL"

@@ -47,6 +47,9 @@ function isarScene = isarpath_build_scene(scene, priorMotion, options)
 %     .timeBiasSec               N×1 double，各目标本振相对目标回波的提前量 freqBiasHz/kr (s)
 %     .referenceStartTimeSec     N×1 double，各目标局部本振起始时刻 (s)
 %     .priors                    N×1 struct，逐目标先验结构体
+%       loStartSec 为名义首发起点 (s)，loStartSecNominalPerPulse 和
+%       loStartSecPerPulse 分别为 Na×1 量化前后起点 (s)，均不含 tauRefSec。
+%       loTicksPerPulse 仅在量化模式保存绝对起点的整数 tick。
 %     .targetsISAR               N×1 struct，叠加微动姿态后的散射体目标数组
 %     .microMotion               1×1 struct，微动姿态参数与诊断信息
 %     .crossRangeGeometry        N×1 struct，各目标方位定标几何（effectiveRateRadps 等）
@@ -77,6 +80,8 @@ Na_ISAR = double(cfgISAR.Na);
 
 tauTxSec         = double(get_opt(options, 'tauTxSec', 0));
 tauRefSec        = double(get_opt(options, 'tauRefSec', tauTxSec));
+validateattributes(tauRefSec,{'double'},{'real','finite','scalar'});
+validateattributes(tauTxSec,{'double'},{'real','finite','scalar'});
 rangeAxisMode    = upper(string(get_opt(options, 'rangeAxisMode', "CENTERED_OFFSET_M")));
 crossAxisMode    = upper(string(get_opt(options, 'crossAxisMode', "DOPPLER_M")));
 dechirpChainMode = string(get_opt(options, 'dechirpChainMode', "ANALYTIC_IF"));
@@ -138,10 +143,37 @@ if any(referenceStartTimeSec < 0) || any(referenceStartTimeSec + Tr_ISAR > T_ISA
 end
 
 phaseMode = upper(string(sharedParameters.phaseCompensationMode));
+loMode = get_opt(sharedParameters, 'loTrackingMode', "FIXED_FIRST_PULSE");
 priors = repmat(struct( ...
     'epochSec', 0, 'rangeM', 0, 'velocityMps', 0, ...
-    'accelerationMps2', 0, 'loStartSec', 0, 'beatOffsetHz', 0), nTarget, 1);
+    'accelerationMps2', 0, 'loStartSec', 0, 'loStartSecNominalPerPulse', [], ...
+    'loStartSecPerPulse', [], 'loTicksPerPulse', [], 'tauRefSec', tauRefSec, ...
+    'tauTxSec', tauTxSec, 'beatOffsetHz', 0), nTarget, 1);
 for targetIndex = 1:nTarget
+    nominal = repmat(referenceStartTimeSec(targetIndex), Na_ISAR, 1);
+    ticks = [];
+    if loMode == "FIXED_FIRST_PULSE"
+        startSample = round(nominal * fsHigh);
+        actual = startSample / fsHigh;
+        effectiveSample = startSample + round(tauRefSec * fsHigh);
+        if any(effectiveSample < 0 | effectiveSample + round(Tr_ISAR*fsHigh) > NHigh)
+            error('RadarProject:ISARReferenceOutsideRecord','目标 %d 的固定本振超出记录。',targetIndex);
+        end
+    else
+        nominal = nominal + 2 * priorVelocityMps(targetIndex) * slowTimeRelativeSec / cfgISAR.propagationSpeed;
+        actual = nominal;
+        if loMode == "MOVING_QUANTIZED_400MHZ"
+            ticks = round(nominal * sharedParameters.loQuantizationHz);
+            actual = ticks / sharedParameters.loQuantizationHz;
+        end
+        effective = actual + tauRefSec;
+        if any(nominal < 0 | nominal + Tr_ISAR > T_ISAR | ...
+                actual < 0 | actual + Tr_ISAR > T_ISAR | ...
+                effective < 0 | effective + Tr_ISAR > T_ISAR)
+            error('RadarProject:ISARReferenceOutsideRecord', ...
+                '目标 %d 的逐脉冲本振窗口超出单脉冲记录。', targetIndex);
+        end
+    end
     accPrior = 0;
     if isfield(cfgISAR, 'priorAccelerationMps2') && ~isempty(cfgISAR.priorAccelerationMps2)
         suppliedAcc = cfgISAR.priorAccelerationMps2;
@@ -160,6 +192,11 @@ for targetIndex = 1:nTarget
         'velocityMps',      priorVelocityMps(targetIndex), ...
         'accelerationMps2', accPrior, ...
         'loStartSec',       referenceStartTimeSec(targetIndex), ...
+        'loStartSecNominalPerPulse', nominal, ...
+        'loStartSecPerPulse', actual, ...
+        'loTicksPerPulse',  ticks, ...
+        'tauRefSec',        tauRefSec, ...
+        'tauTxSec',         tauTxSec, ...
         'beatOffsetHz',     freqBiasHz(targetIndex));
 end
 

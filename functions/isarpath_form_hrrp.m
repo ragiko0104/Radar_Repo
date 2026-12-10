@@ -1,4 +1,4 @@
-function [hrrp, cropCentres, hrrpBeforeDispersion] = isarpath_form_hrrp( ...
+function [hrrp, cropCentres, hrrpBeforeDispersion, hrrpInfo] = isarpath_form_hrrp( ...
     segmentComp, cfgISAR, prior, pulseTimeSec, p, segmentRaw)
 %ISARPATH_FORM_HRRP 将时域截窗拍频经距离维 FFT 与先验随动截取形成 HRRP-慢时间矩阵。
 %
@@ -12,7 +12,7 @@ function [hrrp, cropCentres, hrrpBeforeDispersion] = isarpath_form_hrrp( ...
 %      hrrpBeforeDispersion，用于量化色散补偿前后的 HRRP 3dB 展宽与 PSLR 改善。
 %
 % 输入参数：
-%   segmentComp  - Na×Nwin complex double，色散补偿后的时域截窗矩阵
+%   segmentComp  - Na×Nwin complex double，色散补偿后的时域截窗矩阵；[] 仅查询截窗坐标。
 %   cfgISAR      - 1×1 struct，ISAR 波形配置（使用 kr、propagationSpeed）
 %   prior        - 1×1 struct，单目标先验结构体（epochSec、velocityMps、beatOffsetHz）
 %   pulseTimeSec - Na×1 double，ISAR 绝对慢时间轴 (s)
@@ -27,19 +27,19 @@ function [hrrp, cropCentres, hrrpBeforeDispersion] = isarpath_form_hrrp( ...
 %                          （Nr = p.hrrfBins）
 %   cropCentres          - Na×1 double，各脉冲在距离 FFT 谱中的 1-based 截取中心 bin 索引
 %   hrrpBeforeDispersion - Na×Nr complex double 或 []，色散补偿前的同窗口 HRRP 矩阵
+%   hrrpInfo             - 标量结构，cropCenterBins 为 Na×1 的 G5 实际截窗中心。
 
 nPulses = size(segmentComp, 1);
 needBefore = (nargout >= 3) && (nargin >= 6) && ~isempty(segmentRaw);
 
-if needBefore
-    beforeFft = fft(segmentRaw, p.rangeFftPoints, 2) / p.timeWindowSamples;
-end
-
-F = fft(segmentComp, p.rangeFftPoints, 2) / p.timeWindowSamples;
 % beatOffsetHz > 0 表示本振在目标左侧（提前）；< 0 表示本振在目标右侧（滞后）。
 % 经过 ANALYTIC_IF 实混频与正频解析支路保留后，拍频均折叠至正频轴 |fSigned|。
+dt = pulseTimeSec(:) - prior.epochSec;
+if isfield(p,'cropWindowMode') && p.cropWindowMode == "FIXED_FIRST_PULSE"
+    dt(:) = 0;
+end
 fSigned = prior.beatOffsetHz + ...
-    2 * cfgISAR.kr * prior.velocityMps * (pulseTimeSec(:) - prior.epochSec) / ...
+    2 * cfgISAR.kr * prior.velocityMps * dt / ...
     cfgISAR.propagationSpeed;
 beatSign = sign(prior.beatOffsetHz);
 if beatSign == 0
@@ -47,6 +47,19 @@ if beatSign == 0
 end
 cropCentres = round(abs(fSigned) / p.frequencyBinSpacingHz) + 1 + ...
     beatSign * p.cropCenterOffsetBinsEffective;
+if nargout >= 4
+    hrrpInfo = struct('cropCenterBins',cropCentres);
+end
+if isempty(segmentComp)
+    hrrp = [];
+    hrrpBeforeDispersion = [];
+    return
+end
+assert(numel(dt) == nPulses,'慢时间轴长度必须与截窗矩阵行数一致。');
+if needBefore
+    beforeFft = fft(segmentRaw, p.rangeFftPoints, 2) / p.timeWindowSamples;
+end
+F = fft(segmentComp, p.rangeFftPoints, 2) / p.timeWindowSamples;
 
 hrrp = complex(zeros(nPulses, p.hrrfBins, 'like', segmentComp));
 if needBefore
