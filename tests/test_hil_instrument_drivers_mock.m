@@ -358,20 +358,44 @@ tc.verifyEqual(log(end-2:end),[":SINGle";"*OPC?";":STOP"]);
 tc.verifyError(@()conn.writeLine(':SINGle'),'hil:DsoClosed');
 end
 
+function test_scope_scpi_zero_replies(tc)
+cfg = tc.TestData.cfg;
+wave = scope_wave(1e9);
+conn = hil_dso_connect(cfg,wave);
+original = conn.query;
+for reply = ["0",string(sprintf(' 0\n')),"+0","-0","0,""No error""","+0,""No error"""]
+    conn.query = @(cmd) override_reply(original,cmd,":SYST:ERR?",reply);
+    c = hil_dso_capture(conn,cfg);
+    tc.verifySize(c.voltageV,size(wave.voltageV));
+end
+end
+
+function test_scope_scpi_error_replies(tc)
+cfg = tc.TestData.cfg;
+conn = hil_dso_connect(cfg);
+original = conn.query;
+for reply = ["-222","1","01","10","1,""Err""","-113","-113,""Undefined header""","","invalid"]
+    conn.query = @(cmd) override_reply(original,cmd,":SYST:ERR?",reply);
+    tc.verifyError(@()hil_dso_capture(conn,cfg),'hil:DsoScpi');
+end
+end
+
 function test_scope_manual_points_firmware(tc)
 cfg = tc.TestData.cfg;
 conn = hil_dso_connect(cfg);
 original = conn.query;
 rejectedCommand = ':ACQuire:POINts:ANALog:AUTO OFF';
 conn.query = @older_firmware;
-c = hil_dso_capture(conn,cfg);
-idx = find(c.scpiLog==rejectedCommand,1);
-tc.verifyEqual(c.scpiLog(idx+1:idx+2),[":SYST:ERR?";":ACQuire:POINts:AUTO OFF"]);
+for undefinedHeader = ["-113","-113,""Undefined header"""]
+    c = hil_dso_capture(conn,cfg);
+    idx = find(c.scpiLog==rejectedCommand,1);
+    tc.verifyEqual(c.scpiLog(idx+1:idx+2),[":SYST:ERR?";":ACQuire:POINts:AUTO OFF"]);
+end
     function reply = older_firmware(cmd)
         prev = conn.getLog();
         reply = original(cmd);
         if strcmp(cmd,':SYST:ERR?') && prev(end)==rejectedCommand
-            reply = "-113,""Undefined header""";
+            reply = undefinedHeader;
         end
     end
 end

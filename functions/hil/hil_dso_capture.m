@@ -127,7 +127,7 @@ end
 check_error(conn);
 conn.writeLine(':ACQuire:POINts:ANALog:AUTO OFF');
 reply = string(conn.query(':SYST:ERR?'));
-if ~isempty(regexp(reply,'^\s*-113\s*,','once'))
+if ~isempty(regexp(reply,'^\s*-113(?:\s*,|\s*$)','once'))
     % 部分 UXR 固件仅为 POINts:AUTO 提供无 ANALog 节点的拼写。
     conn.writeLine(':ACQuire:POINts:AUTO OFF');
 else
@@ -184,7 +184,7 @@ validate_reply(conn.query(':SYST:ERR?'));
 end
 
 function validate_reply(reply)
-if isempty(regexp(strip(string(reply)),'^[+-]?0\s*,','once'))
+if isempty(regexp(strip(string(reply)),'^[+-]?0(?:\s*,|\s*$)','once'))
     error('hil:DsoScpi','UXR SCPI 错误：%s',reply);
 end
 end

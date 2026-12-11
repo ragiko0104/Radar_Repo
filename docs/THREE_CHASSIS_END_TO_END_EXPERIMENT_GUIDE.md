@@ -197,10 +197,11 @@ Write-Output "SESSION=$env:SESSION"
 在远端 PowerShell 中运行，确认全部物理连线已恢复到位：
 
 ```powershell
-# 1) 检查 10GbE 网卡状态、IP (192.168.10.100) 与 MTU (9000)
+# 1) 检查 10GbE 网卡状态、IP (192.168.10.100 须为 Preferred 且 10 Gbps) 与 MTU (9000)
 Get-NetAdapter | Select-Object Name, InterfaceDescription, Status, LinkSpeed | Format-Table -AutoSize
-Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '192.168.*' } | Select-Object InterfaceAlias, IPAddress, PrefixLength | Format-Table -AutoSize
+Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '192.168.*' } | Select-Object InterfaceAlias, IPAddress, PrefixLength, AddressState | Format-Table -AutoSize
 Get-NetIPInterface -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -like '*以太网*' } | Select-Object InterfaceAlias, NlMtu | Format-Table -AutoSize
+# 注：若以太网 5 (QNA-UC10G1SF) 为 Disconnected 或 192.168.10.100 为 Tentative，须先检查 10GbE 光模块/交换机连通后再继续第 3–4 节！
 
 # 2) 检查千兆仪器网连通性（UXR 192.168.1.100, AWG 192.168.1.102）
 Test-Connection -ComputerName 192.168.1.100, 192.168.1.102 -Count 1 -Quiet
@@ -470,6 +471,10 @@ M8195A Option 002 单段内存 `2 GSa`（`64 GSa/s` 下 `33.554 ms`，恰好容�
 & $MATLAB -batch "run('M:\FPGAProj\lms\upload_zxt4_f0.m')"
 ```
 
+> **上传耗时与防断连提示**：
+> - 脚本启动后会先在内存执行一遍 64 GSa/s 全长 `exactScan` 峰值扫描（静默计算 **1–3 分钟**、屏幕无输出属正常现象），随后开始打印 `F0 upload chunk 1/130 ... 130/130`，看到 **`AWG_ZXT4_F0_PASS`** 即完成；
+> - 如需防止误关 SSH 打断上传，可用 `Start-Process` 后台运行，或用 `& $PY "M:\FPGAProj\lms\query_awg.py"` 随时确认 AWG 状态（成功标志：`:INST:DACM? = MARK`、`:TRAC1:CAT? = 1,2124800000`、`:VOLT1/3/4? = 0.5/0.8/1.0`、`:OUTP1/3/4? = 1/1/1`、`:INIT:CONT? = 1`）。
+
 或使用 `RV_ISAR_Path` 自定义历元上传（自动写入 `CH3/CH4 = frame_sync`，电平 `amplitudeVpp=[0.5 0.8 1.0]`、`offsetV=[0 0.4 0.5]`）：
 
 ```powershell
@@ -569,50 +574,23 @@ $LO_MODE = if ($HRRP_MODE -eq "A") { "step2x10" } else { "burst" }
 
 **验收判据**：输出 `frames=3 invalid=0` 且无 `STATUS` / `ACK` 报错。
 
----
-
-## 第 7 节：示波器采集两种回波数据并评估
-
-在 AWG 输出且闭环锁定状态下，通过 UXR 示波器（`192.168.1.100:5025`）采集 **CH1（`.2` 匹配滤波拍频，500 MSa/s @ 1 ms PRI0 及 200 MSa/s @ 32 ms 全帧）** 与 **CH3（`.3` RV 监视，500 MSa/s @ 1.2 ms）**，外触发源固定为 **CH2（接 `AWG CH3-` 反相端，`NEG` 下降沿、`0.4 V`）**：
-
-```powershell
-& $MATLAB -batch @"
-rvRoot = getenv('RV_ROOT');
-sessionDir = getenv('SESSION');
-run(fullfile(rvRoot, 'startup_project.m'));
-
-% 7.1 采集匹配滤波拍频 / RV 监视波形
-hilCfg = hil_default_config();
-hilCfg.dso.address = 'TCPIP0::192.168.1.100::inst0::INSTR';
-enableSaveCapture  = true;
-captureSavePath    = fullfile(sessionDir, 'dso_capture_beat.mat');
-run(fullfile(rvRoot, 'code', 'hil_run_dso_rx.m'));
-
-% 7.2 评估 RV 测距测速与 ISAR 拍频频谱（rxChain 可选 'both' / 'rv_only' / 'isar_only'）
-captureMatPath = captureSavePath;
-rxChain        = 'both';
-doAssess       = true;
-doPlot         = false;
-enableSave     = true;
-run(fullfile(rvRoot, 'code', 'hil_run_process_assess.m'));
-"@
-```
-
-> **快速无头 SCPI 参考**：如需像 12-08 联调一样在闭环采 HRRP 的同时自动抓取 `scope_ch1_pri0_500M.mat`、`scope_ch1_32ms_200M.mat` 与 `scope_ch3_rv_500M.mat`，可直接参考服务器上的 `M:\FPGAProj\lms\run_exp1_rcs10_capture.py`（其中完整封装了 `ScopeSCPI` 类与 `CH1/CH2/CH3` 采集配置）。
-
-**合格判据**：
-- `CH1` 32 个 ISAR 脉冲完整无缺失（`32/32` 均有清晰主峰，SNR ≥ 25 dB）；
-- 模式 A 下，32 个脉冲的偶/奇目标拍频锁定在 **20 MHz / 45 MHz**（整数 400 MHz tick 步进引起的残余线性漂移须落在 `.2` VIO `-rcmc_radius` 覆盖范围内）。
+> **若干跑一直停在 `READY RV ('192.168.10.100', 12002)` 无输出**：先在另一终端用 `count_board_arm.tcl -device "*/47DRCOUNT001A/xczu47dr*" -samples 240000 -run_enable 1 -soft_trig` 发一次软触发；若随后连续恢复 30 Hz 收包则说明 `.3` 已进入外部触发稳态，否则排查 `AWG CH4` 功分器连线及 `以太网 5` 防火墙配置。
 
 ---
 
-## 第 8 节：启动网口通信、参数下发与 HRRP-UDP 矩阵采集
+## 第 7 节：启动网口通信、参数下发与 HRRP-UDP 矩阵采集
 
-通过 SSH 操作时，建议在本地打开 **两个 SSH → PowerShell 窗口**（均先执行第 1.2 节的环境初始化，并确保 `$env:SESSION` 指向**同一个目录**），或者在同一个窗口用 `Start-Process` 将接收器放后台。
+> **顺序说明**：第 6 节为 `--dry-run` 干跑模式，不会向 `.1` 或 `.2` 下发参数。**必须先执行本节正式闭环中继**，`.1` 机箱收到目标时延表开始输出 LFM 本振后，示波器 CH1 才会出现 20 / 45 MHz 去斜拍频信号，随后再执行第 8 节示波器采集。
+
+通过 SSH 操作时，在本地打开 **两个 SSH → PowerShell 窗口**，先确认两个窗口的 `$env:SESSION` 指向**同一个固定目录**（避免两个窗口各自按时间戳生成不同目录）。
 
 ### 窗口 1：启动 HRRP 10GbE 无头接收与落盘（端口 `12001`）
 
 ```powershell
+# 统一两窗目录名（按需改为本轮实验目录）
+$env:SESSION = "$env:RV_ROOT\results\session_live_fixg5"
+New-Item -ItemType Directory -Path $env:SESSION -Force | Out-Null
+
 # SSH 下使用 --no-gui（可选加 --save-png 同步导出成像预览图，或 --max-frames N 采满自动退出）
 & $PY "$env:FPGA_ROOT\repo\script\hrrp_realtime_isar_viewer.py" `
     --bind 192.168.10.100 --port 12001 --peer 192.168.10.2 --board 2 `
@@ -624,28 +602,38 @@ run(fullfile(rvRoot, 'code', 'hil_run_process_assess.m'));
 
 ### 窗口 2：启动 RV → HRRP + LO 参数外推转发中继（收 `12002` / 控 `.1` `12000`）
 
-```powershell
-$LO_MODE = if ($HRRP_MODE -eq "A") { "step2x10" } else { "burst" }
+> **关键参数防踩坑**：
+> 1. **新开窗口显式写明 `--lo-mode step2x10`（模式 A）或 `--lo-mode burst`（模式 B）**，不要依赖旧窗口未继承的 `$HRRP_MODE` 变量；
+> 2. **单帧连续播放（如 `upload_zxt4_f0.m` / `upload_rcs10_awg.m`）必须用 `--dt-sec 0`**（不要用 `0.0332`，否则按 3468 m/s 外推 115 m 会导致拍频整体偏离 20/45 MHz 约 46 MHz！多帧外推才用 `--epoch-schedule` 或实际 `--dt-sec`）；
+> 3. 两个脚本正常运行时屏幕会**静默停在 `READY ...`**（不会逐帧刷屏），可通过检查 `$env:SESSION\cpi_*.bin` 文件数量确认实时落盘。
 
+```powershell
+$env:SESSION = "$env:RV_ROOT\results\session_live_fixg5"
+
+# 模式 A（新版移动本振 PUSH_MOTION 15 + 固定 G5）：--lo-mode step2x10
+# 模式 B（旧版固定本振 PUSH_BURST 12 + 移窗 G5）：改为 --lo-mode burst
 & $PY "$env:FPGA_ROOT\repo\script\rv_hrrp_host_relay.py" `
     --rv-bind 192.168.10.100 --rv-port 12002 --rv-peer 192.168.10.3 --rv-board 3 `
     --hrrp-host 192.168.10.2 --hrrp-port 5000 --hrrp-board 2 `
     --lo-host 192.168.10.1 --lo-port 5000 --lo-board 1 `
-    --lo-mode $LO_MODE --lo-pri-sec 0.001 `
+    --lo-mode step2x10 --lo-pri-sec 0.001 `
     --lo-bind 192.168.10.100 --lo-local-port 12000 `
     --range-offset-m -90 --lo-offset-us -0.095 `
     --lo-sync-status --lo-relock-first --lo-ack-timeout-ms 200 `
-    --dt-sec 0.0332 `
+    --dt-sec 0 `
     --output "$env:SESSION"
 ```
 
-- **多帧批处理外推**：将 `--dt-sec 0.0332` 替换为 `--epoch-schedule "$env:SESSION\epoch_schedule.json"`。
-- **单帧采集防过量**：可追加 `--max-frames 20`（采集 20 帧后自动退出），随后在窗口 1 按 `Ctrl+C` 停止接收。
+- **多帧批处理外推**：将 `--dt-sec 0` 替换为 `--epoch-schedule "$env:SESSION\epoch_schedule.json"`。
 - **B12 锁相说明**：`--lo-relock-first` 在收到第 1 帧有效 RV 后自动执行 **`STOP(2) → CLEAR(3) → PUSH_MOTION(15) [或 PUSH_BURST(12)] → ARM(4)`**（每步验 ACK），确保 1.2 ms 静默窗严格对齐帧头，彻底避免末尾脉冲缺失；后续帧仅发 `PUSH_MOTION(15)` / `PUSH_BURST(12)`。
+- **采够帧数后**：可在窗口 1 先按 `Ctrl+C` 停止 HRRP 接收，**保持窗口 2 中继继续运行**，随后在窗口 1 直接执行下面的 ILA 时延抓取与第 8 节示波器采集。
 
 ### （可选）抓取板内 ILA 阶段时延验证预算
 
 ```powershell
+# 显式指定配套 LTX（避免新窗口中 $LTX_HRRP 为空报 Missing value for -ltx）
+$LTX_HRRP = "$env:FPGA_ROOT\exports\fixg5_d2\myrftest_dual_trig_delay_fixed_g5.ltx"
+
 & $VIVADO -mode batch -nolog -nojournal `
     -source "$env:FPGA_ROOT\repo\script\hrrp_ila_export.tcl" `
     -tclargs "$env:SESSION\ila_perf.csv" -device "*/47DRHRRP0002A/xczu47dr*" -immediate -ltx $LTX_HRRP
@@ -653,11 +641,64 @@ $LO_MODE = if ($HRRP_MODE -eq "A") { "step2x10" } else { "burst" }
 & $PY "$env:FPGA_ROOT\repo\script\hrrp_stage_timing.py" "$env:SESSION\ila_perf.csv" --out "$env:SESSION\ila_timing.csv"
 ```
 
+实测参考（`fixg5_d2` + 10 目标）：`trigger to DDR ready ≈ 32.01 ms`、`processing start to MAC complete ≈ 28.03 ms`（低于 `33.2 ms` 周期预算，余量约 `5.17 ms`）。
+
+---
+
+## 第 8 节：示波器采集两种回波数据并评估
+
+在第 7 节中继**闭环下发运行中**，通过 UXR 示波器（`192.168.1.100:5025`）采集 **CH1（`.2` 匹配滤波拍频，200 MSa/s @ 33.2 ms 全帧）** 与 **CH3（`.3` RV 监视，200 MSa/s @ 1.2 ms）**，外触发源固定为 **CH2（接 `AWG CH3-` 反相端，`NEG` 下降沿、`0.4 V`）**：
+
+```powershell
+& $MATLAB -batch @"
+rvRoot     = getenv('RV_ROOT');
+sessionDir = getenv('SESSION');
+run(fullfile(rvRoot, 'startup_project.m'));
+
+% 8.1 采集 CH1（.2 匹配滤波拍频，33.2 ms 全帧，CH2 下降沿 0.4 V 外触发）
+hilCfg = hil_default_config();
+hilCfg.simCfg = rv_isar_default_config();
+hilCfg.simCfg.isar.bodyRotationMode = 'coneSpin';
+hilCfg.tx.waveformType              = 'composite_rf';
+hilCfg.dso.ipAddress                = '192.168.1.100';
+hilCfg.dso.channel                  = 1;
+hilCfg.dso.sampleRateHz             = 200e6;
+hilCfg.dso.captureDurationSec       = 33.2e-3;
+hilCfg.dso.triggerSource            = 'CHAN2';
+hilCfg.dso.triggerSlope             = 'NEG';
+hilCfg.dso.triggerLevelV            = 0.4;
+enableSaveCapture = true;
+captureSavePath   = fullfile(sessionDir, 'dso_ch1_beat_33p2ms.mat');
+run(fullfile(rvRoot, 'code', 'hil_run_dso_rx.m'));
+
+% 8.2 采集 CH3（.3 RV 窄带监视，1.2 ms）
+hilCfg.dso.channel            = 3;
+hilCfg.dso.captureDurationSec = 1.2e-3;
+captureSavePath = fullfile(sessionDir, 'dso_ch3_rv_1p2ms.mat');
+run(fullfile(rvRoot, 'code', 'hil_run_dso_rx.m'));
+
+% 8.3 评估 CH1 拍频频谱（isar_only）
+captureMatPath = fullfile(sessionDir, 'dso_ch1_beat_33p2ms.mat');
+rxChain        = 'isar_only';
+doAssess       = true;
+doPlot         = false;
+enableSave     = true;
+run(fullfile(rvRoot, 'code', 'hil_run_process_assess.m'));
+fprintf('UXR_CAPTURE_AND_ASSESS_DONE\n');
+"@
+```
+
+> **快速无头 SCPI 参考**：如需像 12-08 联调一样在闭环采 HRRP 的同时自动抓取 `scope_ch1_pri0_500M.mat`、`scope_ch1_32ms_200M.mat` 与 `scope_ch3_rv_500M.mat`，可直接参考服务器上的 `M:\FPGAProj\lms\run_exp1_rcs10_capture.py`（其中完整封装了 `ScopeSCPI` 类与 `CH1/CH2/CH3` 采集配置）。
+
+**合格判据**：
+- `CH1` 32 个 ISAR 脉冲完整无缺失（`32/32` 均有清晰主峰，SNR ≥ 25 dB）；
+- 模式 A 下，32 个脉冲的偶/奇目标拍频锁定在 **20 MHz / 45 MHz**（整数 400 MHz tick 步进引起的残余线性漂移须落在 `.2` VIO `-rcmc_radius` 覆盖范围内）。
+
 ---
 
 ## 第 9 节：单帧 ISAR 成像与 MATLAB 理想参考评估
 
-读取落盘的单帧 HRRP-慢时间矩阵（`32 × 1024 × N`），支持 **特显点法（`VARIANCE_UNIT`，适合四散射点二维分辨率评估）** 与 **真值加速度模型补偿（`MODEL_CA`，适合 RCS 锥尖 0 多普勒偏移评估）**，并与 `RV_ISAR_Path` 理想仿真做二维归一化互相关（门禁 ≥ 0.95）：
+读取落盘的单帧 HRRP-慢时间矩阵（`32 × 1024 × N`），支持 **特显点法（`VARIANCE_UNIT`，适合四散射点二维分辨率评估）** 与 **真值加速度模型补偿（`MODEL_CA`，适合 RCS 锥尖 0 多普勒偏移评估）**，使用纯基础 MATLAB `fft2 / ifft2`（不依赖 Image Processing Toolbox）计算全部 10 个目标的去平移 2D NCC：
 
 ```powershell
 & $MATLAB -batch @"
@@ -671,34 +712,45 @@ addpath(fullfile(fpgaRoot, 'repo', 'script'));
 bins = dir(fullfile(sessDir, 'cpi_*.bin'));
 assert(~isempty(bins), 'No cpi_*.bin found in SESSION');
 [iq, meta] = read_hrrp(fullfile(sessDir, bins(end).name));  % 32 x 1024 x N
-H_fpga = double(iq(:, :, 1));
 
-% 9.2 生成同参数 MATLAB 理想参考（模式 A: 移动本振 + 固定 G5）
+% 9.2 生成同参数 MATLAB 理想参考（对齐 upload_zxt4_f0.m 的 coneSpin 参数）
 simCfg = rv_isar_default_config();
-simCfg.targets.targetIndices                 = 1:numel(meta.targetId);
-simCfg.isar.Na                               = 32;
-simCfg.isar.postprocess.loTrackingMode       = 'MOVING_QUANTIZED_400MHZ'; % 模式 B 改 'STATIC_FIRST_PULSE'
-simCfg.isar.postprocess.cropWindowMode       = 'FIXED_FIRST_PULSE';       % 模式 B 改 'MOVING_VEL_CENTER'
-simCfg.isar.postprocess.timeWindowMode       = 'MOVING_PULSE';
-simCfg.isar.postprocess.rcmcSearchRadiusBins = 250;                       % 与板端 VIO 一致
-simCfg.isar.postprocess.phaseCompensationMode = 'VARIANCE_UNIT';          % RCS 锥尖偏移评估改 'MODEL_CA'
+simCfg.switches.runMode                       = 'isar';
+simCfg.isar.bodyRotationMode                  = 'coneSpin';
+simCfg.isar.Na                                = 32;
+simCfg.isar.postprocess.loTrackingMode        = 'MOVING_QUANTIZED_400MHZ'; % 模式 B 改 'FIXED_FIRST_PULSE'
+simCfg.isar.postprocess.cropWindowMode        = 'FIXED_FIRST_PULSE';       % 模式 B 改 'MOVING_VELOCITY'
+simCfg.isar.postprocess.timeWindowMode        = 'MOVING_PULSE';
+simCfg.isar.postprocess.rcmcSearchRadiusBins  = 250;                       % 与板端 VIO 一致
+simCfg.isar.postprocess.phaseCompensationMode = 'VARIANCE_UNIT';           % RCS 锥尖偏移评估改 'MODEL_CA'
 refRes = rv_isar_run(simCfg);
-
-% 9.3 同后处理成像并计算去平移 2D NCC
 p = refRes.isar.scene.sharedParameters;
-H_comp   = isarpath_phase_compensate(H_fpga, p);
-img_fpga = abs(isarpath_azimuth_fft(H_comp, p));
-img_ref  = abs(refRes.isar.post.image{1});
-c2 = normxcorr2(img_ref, img_fpga);
-fprintf('Target 0 FPGA vs MATLAB max 2D NCC = %.4f (file=%s)\n', max(c2(:)), bins(end).name);
+
+% 9.3 同后处理成像并计算全部目标的去平移 2D NCC（零工具箱依赖）
+nT = min(size(iq, 3), numel(refRes.isar.post.image));
+fprintf('Evaluating %s (%d targets):\n', bins(end).name, nT);
+for k = 1:nT
+    H_fpga   = double(iq(:, :, k));
+    H_comp   = isarpath_phase_compensate(H_fpga, p);
+    img_fpga = abs(isarpath_azimuth_fft(H_comp, p));
+    img_ref  = abs(refRes.isar.post.image{k});
+    A = img_ref  - mean(img_ref(:));
+    B = img_fpga - mean(img_fpga(:));
+    xc = real(ifft2(fft2(A) .* conj(fft2(B)))) / (norm(A(:)) * norm(B(:)));
+    [ncc, idx] = max(xc(:));
+    [rShift, cShift] = ind2sub(size(xc), idx);
+    fprintf('  Target %2d: 2D NCC = %.4f (shift=[%d, %d])\n', k-1, ncc, rShift-1, cShift-1);
+end
 "@
 ```
+
+> **偏心校准提示**：若输出中距离向 `cShift` 整体偏离 0 超过 `150 bin`（每 `164 bin ≈ 1 MHz ≈ 0.0167 µs`），按对应量微调第 7 节中继的 `--lo-offset-us` 即可把所有目标拉回 1024-bin 截窗中心，进一步提高远距目标相关度。
 
 ---
 
 ## 第 10 节：多帧采集 → 距速拟合加速度 → 锥尖轨迹提取 → 微动识别
 
-当第 5.3 节与第 8 节在 `$env:SESSION` 目录下采齐 **≥ 9 帧** `cpi_*.bin` 以及配套的 `rv_frames.csv`、`frame_manifest.jsonl`、`hrrp_frames.jsonl`、`epoch_schedule.json` 后，直接调用 `MD_ZT` 多帧实测评估闭环（支持无头 SSH 保存图和汇总结果）：
+当第 5.3 节与第 7 节在 `$env:SESSION` 目录下采齐 **≥ 9 帧** `cpi_*.bin` 以及配套的 `rv_frames.csv`、`frame_manifest.jsonl`、`hrrp_frames.jsonl`、`epoch_schedule.json` 后，直接调用 `MD_ZT` 多帧实测评估闭环（支持无头 SSH 保存图和汇总结果）：
 
 ```powershell
 & $MATLAB -batch @"
@@ -755,6 +807,9 @@ fprintf('MD_ZT_SESSION_EVAL_DONE\n');
 | **示波器或 HRRP 末尾脉冲缺失（如 `p=22..31` 缺失）** | `.1` 提前 `ARM` 导致 1.2 ms 静默窗落入 32 ms 采集中段；确保开启 `--lo-relock-first`，在首帧 RV 到达时执行 `STOP → CLEAR → PUSH → ARM` 锁相。 |
 | **`.2` 帧间隔变为 `66.4 ms`（隔帧丢弃）** | 核对 `.2` 烧录的是 `fixg5_d2` 或 `dly_d3`（旧 `dly_d2` 存在 `delay_us=1200` 提前拦截问题）。 |
 | **`step2x10` 高速目标（如 `3468 m/s`）后半段脉冲未完全对齐** | 400 MHz 整数 tick 步进在 31 脉冲内累积漂移约 `189 bin`，用第 3.2 节将 `.2` 板 VIO `-rcmc_radius` 设为 `250`（最高 `1024`）即可完全吸收。 |
-| **示波器无触发或采错通道** | 核对 UXR 物理通道：`CH1` = `.2` 拍频监视、`CH2` = `AWG CH3-` 反相帧同步触发（`NEG` 下降沿、`0.4 V`）、`CH3` = `.3` RV 监视。 |
+| **`.1` `prepare_chassis18` 报 `Unable to bind to LOCALHOST and LOCALPORT`** | 先查 `Get-NetAdapter -Name "以太网 5"` 与 `Get-NetIPAddress -IPAddress 192.168.10.100`：若 `QNA-UC10G1SF` 为 `Disconnected` 且 IP 为 `Tentative`，检查 10GbE 光模块/交换机连通后再重试；若已 `Up/Preferred`，再查 `netstat -ano -p UDP` 是否残留进程占用了 `12000`。 |
+| **第 7 节左窗收不到 `cpi_*.bin`、右窗看似停在 `READY RV`** | 两个脚本正常运行时均静默落盘不刷屏。检查 `.2` VIO 状态：若在 `以太网 5` 未通前跑过第 3.2 节，`hrrp_board_arm.tcl` 可能在等 ARP 超时退出导致 `host_mode=0 / delay_us=0 / mode=stop` 且 `queue=4`，重跑第 3.2 节即可恢复。 |
+| **示波器无触发、采错通道或报 `UXR SCPI 错误：0`** | 核对 UXR 物理通道：`CH1` = `.2` 拍频监视、`CH2` = `AWG CH3-` 反相帧同步触发（`NEG` 下降沿、`0.4 V`）、`CH3` = `.3` RV 监视；使用 `hilCfg.dso.ipAddress = '192.168.1.100'`（非 `.address`），并确保服务器 `RV_ISAR_Path` 已同步至支持纯数字 `:SYST:ERR?` 的 `hil_dso_capture.m`。 |
+| **第 9 节报未定义函数 `normxcorr2`** | 服务器 MATLAB 未装 Image Processing Toolbox，按第 9 节改用纯基础 MATLAB `fft2 / ifft2` 2D NCC 即可。 |
 | **`.3` 收不到有效目标或信噪比偏低** | 检查 `.3` DDMZM 偏压控制（`COM13` 运行 `ddmzm_bias_ctl.py start`）及 `.2` 手动偏压开关位置（切勿对 `COM23` 下发脚本命令）。 |
 | **`md_zt_eval_measured_session` 返回 `INSUFFICIENT_FRAMES`** | 微动模式识别要求单目标至少 `9` 个有效历元帧，请检查 `allFrameEpochsSec` 数量与 `cpi_*.bin` 完整性。 |
