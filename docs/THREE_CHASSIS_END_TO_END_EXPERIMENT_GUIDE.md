@@ -33,10 +33,10 @@ flowchart LR
     srv["AMD 实验服务器\nWLAN: 183.173.108.62 (SSH)\n10GbE 光口: 192.168.10.100/24"]
 
     awg -->|"CH1 复合射频回波 (0.5 Vpp/0 V)"| rffe
-    awg -->|"CH3 帧同步触发 (0.8 Vpp/+0.4 V) -> B12"| lo
+    awg -->|"CH3+ 正相帧同步 (0.8 Vpp/+0.4 V) -> B12"| lo
+    awg -.->|"CH3- 反相帧同步 (下降沿 0.4 V) -> UXR CH2 外触发"| uxr
     awg -->|"CH4 帧同步触发 (1.0 Vpp/+0.5 V) -> 1分2功分"| cnt
     awg -->|"CH4 功分另一路"| hrrp
-    awg -.->|"CH4/触发抽头 -> UXR CH2 外触发"| uxr
 
     lo -->|"12-18 GHz 10路宽带 LFM 本振"| rffe
     rffe -->|"带通 + DDMZM 下变频中频"| cnt
@@ -61,8 +61,9 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | **复合射频回波** | `AWG CH1` | 射频前端机箱（1 分 2 射频功分器） | 一路进 `.2` 匹配滤波机箱去斜混频/DDMZM；另一路经带通滤波器进 `.3` 测速测距机箱下变频/DDMZM | `AWG CH1` 输出 `0.5 Vpp / 0 V`；单帧 `33.2 ms = 1.2 ms RV + 32 ms ISAR` |
 | **宽带 LFM 本振** | `.1` 信号产生机箱合路 RF 输出 | 射频前端去斜混频器 LO 口 | `.2` 去斜混频本振输入 | 12–18 GHz、100 µs 上扫（DAC0: 14.8–18 GHz，DAC1: 12–14.8 GHz）；单独标定时接衰减器入 UXR CH1 |
-| **本振帧同步触发** | `AWG CH3` | 直连（不经功分） | `.1` 信号产生机箱 **`B12`（`trigger0`）** | **LVCMOS18 红线**：严格设为 **`0.8 Vpp / +0.4 V`**（低 `0 V` / 高 `0.8 V`），严禁超压 |
-| **双接收机箱帧触发** | `AWG CH4` | 1 分 2 功分器（并抽头送 UXR） | 分别接 `.3`（`count`）与 `.2`（`HRRP`）外部触发口，抽头接 **UXR `CH2`** | **LVCMOS18 红线**：严格设为 **`1.0 Vpp / +0.5 V`**（低 `0 V` / 高 `1.0 V`）；UXR 触发配 `:TRIG:EDGE:SOUR CHAN2`，`NEG` 沿 `0.4 V` |
+| **本振帧同步触发** | `AWG CH3+`（正相端） | 直连（不经功分） | `.1` 信号产生机箱 **`B12`（`trigger0`）** | **LVCMOS18 红线**：严格设为 **`0.8 Vpp / +0.4 V`**（低 `0 V` / 高 `0.8 V` 上升沿），严禁超压 |
+| **示波器外触发** | `AWG CH3-`（反相端） | 直连 | **UXR `CH2`**（`DC50`） | `CH3` 差分反相输出（`0.8 V → 0 V` 下降沿），UXR 触发配 `:TRIG:EDGE:SOUR CHAN2`、`:TRIG:EDGE:SLOP NEG`、`:TRIG:LEV CHAN2,0.4` |
+| **双接收机箱帧触发** | `AWG CH4` | 1 分 2 功分器 | 分别接 `.3`（`count`）与 `.2`（`HRRP`）外部触发口 | **LVCMOS18 红线**：严格设为 **`1.0 Vpp / +0.5 V`**（低 `0 V` / 高 `1.0 V` 上升沿），按实际负载核对功分后电平 |
 | **示波器拍频监视** | `.2` 前级去斜拍频耦合器抽头 | -20 dB（10× 电压比）耦合器 | **UXR `CH1`**（`DC50`） | 观测 32 个 ISAR 脉冲的 20 / 45 MHz 去斜拍频波形与 SNR |
 | **示波器 RV 监视** | `.3` 前级 RV 中频抽头 | 耦合/衰减器 | **UXR `CH3`**（`DC50`） | 观测 `0..1.2 ms` 的 6 段 RV 测速测距回波 |
 | **示波器本振包络（仅单测 `.1`）** | `.1` DAC0 包络输出 | 直连 | **UXR `CH4`** | 仅用 `measure_chassis18` / `observe_chassis18` 标定或核查本振时延才需接入 |
@@ -90,6 +91,36 @@ flowchart LR
 | **`.1` 信号产生机箱** | `02:00:00:00:00:01` | `192.168.10.1:5000` | `12000`（LO 控制/ACK） | `1` | 固件硬编码，免 JTAG | （预留 COM31–35） | **SD 卡 `BOOT.BIN` 冷启动** |
 | **`.2` 匹配滤波机箱** | `02:00:00:00:00:02` | `192.168.10.2:5000` | `12001`（HRRP 接收） | `2` | SN `47DRHRRP0002`<br>Vivado: `*/47DRHRRP0002A/xczu47dr*`<br>XSCT: `*47DRHRRP0002A*` | **`COM21`**：PS UART0 (115200)<br>`COM23`：DDMZM 偏压（手动） | SSH → XSCT 烧 BIT+FSBL+ELF + Vivado 配 VIO |
 | **`.3` 测速测距机箱（`count`）** | `02:00:00:00:00:03` | `192.168.10.3:5000` | `12002`（RV 接收） | `3` | SN `47DRCOUNT001`<br>Vivado: `*/47DRCOUNT001A/xczu47dr*`<br>XSCT: `*47DRCOUNT001A*` | **`COM11`**：PS UART0 (115200)<br>**`COM13`**：DDMZM 偏压 (9600, W1/S1) | SSH → XSCT 烧 BIT+FSBL+ELF + Vivado 配 VIO |
+
+### 0.4 服务器固定串口（COM）完整映射表
+
+AMD 服务器上各机箱内置 USB Hub 与串口号已通过硬件序列号/端口绑定固化，归档于服务器 `M:\FPGAProj\lms\count_rvudp_vio\count_chassis_ports.json` 与 `M:\FPGAProj\lms\hrrp_chassis_meta\hrrp_chassis_ports.json`：
+
+#### `.3` 测速测距机箱（`count`）—— `COM11～COM15`
+- **内置 USB Hub**：`USB\VID_1A40&PID_0101\6&183efd69&0&2`
+- **JTAG 序列号**：`47DRCOUNT001`（原 FTDI EEPROM 备份：`M:\FPGAProj\lms\count_rvudp_vio\ftdi_count_orig_256B.bin`）
+
+| COM 号 | 对应设备 / 用途 | 芯片与通道 | 硬件序列号 / 实例标识 | 波特率与备注 |
+| --- | --- | --- | --- | --- |
+| **`COM11`** | **FPGA PS UART0** | FT4232H Ch-B | `47DRCOUNT001` (`FTDIBUS\VID_0403+PID_6011+47DRCOUNT001B\0000`) | `115200` 8N1（看 FSBL / LMK / RFdc MTS 启动日志） |
+| **`COM12`** | FPGA 备用串口 | FT4232H Ch-C | `47DRCOUNT001` (`FTDIBUS\VID_0403+PID_6011+47DRCOUNT001C\0000`) | `115200` |
+| **`COM13`** | **DDMZM 偏置点控制板** | CH340 | `USB\VID_1A86&PID_7523\7&23119973&0&4` | `9600`（实测确认：`W1` 启动、`S1` 停止） |
+| **`COM14`** | 机箱内 CH342 A 通道 | CH342 Ch-A | `5AB3014470` (`USB\VID_1A86&PID_55D2&MI_00\8&2D164047&0&0000`) | — |
+| **`COM15`** | 机箱内 CH342 B 通道 | CH342 Ch-B | `5AB3014470` (`USB\VID_1A86&PID_55D2&MI_02\8&2D164047&0&0002`) | — |
+
+#### `.2` 匹配滤波机箱（`HRRP_UDP`）—— `COM21～COM25`（实占 `COM21～COM24`）
+- **内置 USB Hub**：`USB\VID_214B&PID_7250\6&183efd69&0&1`
+- **JTAG 序列号**：`47DRHRRP0002`（原 FTDI EEPROM 备份：`M:\FPGAProj\lms\hrrp_chassis_meta\ftdi_hrrp_orig_256B.bin`）
+
+| COM 号 | 对应设备 / 用途 | 芯片与通道 | 硬件序列号 / 实例标识 | 波特率与备注 |
+| --- | --- | --- | --- | --- |
+| **`COM21`** | **FPGA PS UART0** | FT4232H Ch-B | `47DRHRRP0002` (`FTDIBUS\VID_0403+PID_6011+47DRHRRP0002B\0000`) | `115200` 8N1（看 `PL_UDP_INIT_READY` 与 LMK/RFDC 日志） |
+| **`COM22`** | FPGA 备用串口 | FT4232H Ch-C | `47DRHRRP0002` (`FTDIBUS\VID_0403+PID_6011+47DRHRRP0002C\0000`) | `115200` |
+| **`COM23`** | **DDMZM 偏置点控制板（手动）** | CH340 | `USB\VID_1A86&PID_7523\7&3A87E8F4&0&3` | 物理开关拨在手动调偏模式，**切勿脚本自动驱动** |
+| **`COM24`** | 机箱内 PL2303GT 串口 | Prolific PL2303GT | `CQBTG146B12` (`USB\VID_067B&PID_23A3\CQBTG146B12`) | — |
+
+#### `.1` 信号产生机箱（`DDS_MultiLFM_UDP`）—— 预留 `COM31～COM35`
+- 该机箱由 SD 卡 `BOOT.BIN` 冷启动，正常联调无需在服务器常驻 USB 串口；如需临时接串口调试，使用预留号段 `COM31～COM35`。
 
 ---
 
@@ -542,7 +573,7 @@ $LO_MODE = if ($HRRP_MODE -eq "A") { "step2x10" } else { "burst" }
 
 ## 第 7 节：示波器采集两种回波数据并评估
 
-在 AWG 输出且闭环锁定状态下，通过 UXR 示波器（`192.168.1.100:5025`）采集 **CH1（`.2` 匹配滤波拍频，500 MSa/s @ 1 ms PRI0 及 200 MSa/s @ 32 ms 全帧）** 与 **CH3（`.3` RV 监视，500 MSa/s @ 1.2 ms）**，外触发源固定为 **CH2（`NEG`, `0.4 V`）**：
+在 AWG 输出且闭环锁定状态下，通过 UXR 示波器（`192.168.1.100:5025`）采集 **CH1（`.2` 匹配滤波拍频，500 MSa/s @ 1 ms PRI0 及 200 MSa/s @ 32 ms 全帧）** 与 **CH3（`.3` RV 监视，500 MSa/s @ 1.2 ms）**，外触发源固定为 **CH2（接 `AWG CH3-` 反相端，`NEG` 下降沿、`0.4 V`）**：
 
 ```powershell
 & $MATLAB -batch @"
@@ -724,6 +755,6 @@ fprintf('MD_ZT_SESSION_EVAL_DONE\n');
 | **示波器或 HRRP 末尾脉冲缺失（如 `p=22..31` 缺失）** | `.1` 提前 `ARM` 导致 1.2 ms 静默窗落入 32 ms 采集中段；确保开启 `--lo-relock-first`，在首帧 RV 到达时执行 `STOP → CLEAR → PUSH → ARM` 锁相。 |
 | **`.2` 帧间隔变为 `66.4 ms`（隔帧丢弃）** | 核对 `.2` 烧录的是 `fixg5_d2` 或 `dly_d3`（旧 `dly_d2` 存在 `delay_us=1200` 提前拦截问题）。 |
 | **`step2x10` 高速目标（如 `3468 m/s`）后半段脉冲未完全对齐** | 400 MHz 整数 tick 步进在 31 脉冲内累积漂移约 `189 bin`，用第 3.2 节将 `.2` 板 VIO `-rcmc_radius` 设为 `250`（最高 `1024`）即可完全吸收。 |
-| **示波器无触发或采错通道** | 核对 UXR 物理通道：`CH1` = `.2` 拍频监视、`CH2` = 帧同步触发（`NEG`, `0.4 V`）、`CH3` = `.3` RV 监视。 |
+| **示波器无触发或采错通道** | 核对 UXR 物理通道：`CH1` = `.2` 拍频监视、`CH2` = `AWG CH3-` 反相帧同步触发（`NEG` 下降沿、`0.4 V`）、`CH3` = `.3` RV 监视。 |
 | **`.3` 收不到有效目标或信噪比偏低** | 检查 `.3` DDMZM 偏压控制（`COM13` 运行 `ddmzm_bias_ctl.py start`）及 `.2` 手动偏压开关位置（切勿对 `COM23` 下发脚本命令）。 |
 | **`md_zt_eval_measured_session` 返回 `INSUFFICIENT_FRAMES`** | 微动模式识别要求单目标至少 `9` 个有效历元帧，请检查 `allFrameEpochsSec` 数量与 `cpi_*.bin` 完整性。 |
