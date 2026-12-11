@@ -1,303 +1,606 @@
-# 三机箱联合实验完整操作指南（适配新版移动本振 / 固定 G5 与旧版兼容模式）
+# 三机箱联合实验完整操作指南（硬件恢复 + SSH 远程烧录 + 双模式全链路复现）
 
-本文档面向 **AMD 实验服务器（`192.168.10.100`）+ Keysight M8195A AWG + Keysight UXR 示波器 + 三个 XCZU47DR 机箱（信号产生 `.1` / 匹配滤波 `.2` / 测速测距 `.3`）** 的全链路联调复现。文档同时兼容两套工作模式：
+本文档面向 **本地控制机 → SSH → AMD 实验服务器（`183.173.108.62` / 业务光口 `192.168.10.100`）+ Keysight M8195A AWG + Keysight UXR 示波器 + 射频前端机箱 + 三个 XCZU47DR 数字机箱（信号产生 `.1` / 匹配滤波 `.2` / 测速测距 `.3`）** 的从零接线恢复到实验全链路复现。
+
+文档同时覆盖两套实测兼容模式：
 
 - **模式 A（推荐新版：移动本振 + 固定 HRRP 频域截窗）**
   - `.1` 信号产生机箱：`DDS_MultiLFM_UDP`（`UDP_Jumbo_motion_2x10` 分支，SD 卡 `BOOT.BIN` 冷启动，**无需服务器烧录**，支持 Opcode `15` `PUSH_MOTION` `2×10` 步进本振）
   - `.2` 匹配滤波机箱：`47DR_ISAR_HRRP_UDP` **`exports/fixg5_d2`**（固定 G5 首脉冲中心 `3387 / 7483` + `trigger_delay_gate` 连续无跳帧修复 + VIO 可配 RCMC 搜索半径 `0..1024`）
   - 上位机中继：`rv_hrrp_host_relay.py --lo-mode step2x10`
 - **模式 B（旧版兼容：固定本振 + 随速度移动 HRRP 频域截窗）**
-  - `.1` 信号产生机箱：同张 SD 卡 `SET_BURST` 切 `motion=0`（接受 Opcode `12` `PUSH_BURST` `32×10` 重复行）
+  - `.1` 信号产生机箱：同张 SD 卡经 `SET_BURST` 切为 `motion=0`（接受 Opcode `12` `PUSH_BURST` `32×10` 重复行）
   - `.2` 匹配滤波机箱：`47DR_ISAR_HRRP_UDP` **`exports/dly_d3`**（G5 随速度移窗 + `trigger_delay_gate` 修复）
   - 上位机中继：`rv_hrrp_host_relay.py --lo-mode burst`
 
 ---
 
-## 0. 路径约定、网络地址与物理连线
+## 第 0 节：系统物理接线与台架恢复指南
 
-### 0.1 目录约定（在 AMD 服务器 PowerShell 中先设置环境变量）
+> **复现前第一步**：在打开任何软件前，按本节逐线核对 **射频/中频、触发、时钟/偏压、10GbE 光纤网、千兆仪器网、USB-JTAG/串口** 六类物理连接。
 
-```powershell
-$env:RV_ROOT   = "M:\MatlabProj\lms\FPGA_HRRP_UDP_opticalInjection\RV_ISAR_Path"
-$env:MD_ROOT   = "M:\MatlabProj\lms\FPGA_HRRP_UDP_opticalInjection\MD_ZT"
-$env:FPGA_ROOT = "M:\FPGAProj\lms\47DR_ISAR_HRRP_UDP"
-$env:DDS_ROOT  = "M:\FPGAProj\lms\DDS_MultiLFM_UDP"          # UDP_Jumbo_motion_2x10 检出目录（供 MATLAB 配表）
-$env:SESSION   = "$env:RV_ROOT\results\session_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
-New-Item -ItemType Directory -Path $env:SESSION -Force | Out-Null
+### 0.1 全系统物理连接拓扑图
+
+```mermaid
+flowchart LR
+    awg["Keysight M8195A AWG\n192.168.1.102"]
+    rffe["射频前端机箱\n功分 / 带通 / 下变频 / 去斜混频 / 耦合器"]
+    lo[".1 信号产生机箱\nDDS_MultiLFM_UDP\n192.168.10.1 (SD自启动)"]
+    cnt[".3 测速测距机箱\ncount_rvudp_vio\n192.168.10.3 (JTAG+USB)"]
+    hrrp[".2 匹配滤波机箱\n47DR_ISAR_HRRP_UDP\n192.168.10.2 (JTAG+USB)"]
+    uxr["Keysight UXR 示波器\n192.168.1.100:5025"]
+    sw["三层 10GbE 光路由交换机\nMTU >= 9000"]
+    srv["AMD 实验服务器\nWLAN: 183.173.108.62 (SSH)\n10GbE 光口: 192.168.10.100/24"]
+
+    awg -->|"CH1 复合射频回波 (0.5 Vpp/0 V)"| rffe
+    awg -->|"CH3 帧同步触发 (0.8 Vpp/+0.4 V) -> B12"| lo
+    awg -->|"CH4 帧同步触发 (1.0 Vpp/+0.5 V) -> 1分2功分"| cnt
+    awg -->|"CH4 功分另一路"| hrrp
+    awg -.->|"CH4/触发抽头 -> UXR CH2 外触发"| uxr
+
+    lo -->|"12-18 GHz 10路宽带 LFM 本振"| rffe
+    rffe -->|"带通 + DDMZM 下变频中频"| cnt
+    rffe -->|"去斜拍频中频"| hrrp
+    rffe -.->|"拍频 -20 dB 耦合抽头 -> UXR CH1"| uxr
+    rffe -.->|"RV 中频抽头 -> UXR CH3"| uxr
+
+    lo <-->|"QSFP->SFP 10GbE"| sw
+    cnt <-->|"QSFP->SFP 10GbE"| sw
+    hrrp <-->|"QSFP->SFP 10GbE"| sw
+    sw <-->|"单根 SFP->SFP (以太网5, MTU 9000)"| srv
+
+    srv -->|"USB Hub (SN 47DRCOUNT001, COM11-15)"| cnt
+    srv -->|"USB Hub (SN 47DRHRRP0002, COM21-25)"| hrrp
+    srv <-->|"千兆仪器 LAN (192.168.1.x)"| awg
+    srv <-->|"千兆仪器 LAN (192.168.1.x)"| uxr
 ```
 
-### 0.2 三机箱 + 仪器地址与端口表
+### 0.2 射频、中频、触发、示波器与偏压逐线核对表
 
-| 设备 | IP / 接口 | 端口 / 板号 | 作用 |
-| --- | --- | --- | --- |
-| AMD 服务器（10GbE 网卡） | `192.168.10.100/24` | `12000` (LO ACK)、`12001` (HRRP 接收)、`12002` (RV 接收) | 统一调度、外推转发、接收存档与成像 |
-| `.1` 信号产生机箱（DDS） | `192.168.10.1` | UDP `5000`，board `1` | 产生 12–18 GHz 多目标 LFM 本振（SD 卡自启动） |
-| `.2` 匹配滤波机箱（HRRP） | `192.168.10.2` | UDP `5000`，board `2` | 接收混频拍频 ADC、执行 G1–G6 并 10GbE 回传 HRRP |
-| `.3` 测速测距机箱（Count） | `192.168.10.3` | 源发往 `.100:12002`，board `3` | 对 1.2 ms RV 回波测距测速并 UDP 上报 |
-| Keysight M8195A AWG | VISA / TCPIP | CH1 射频回波、CH3 帧同步触发、CH4 辅助触发 | 64 GSa/s 复合射频回波（1.2 ms RV + 32 ms ISAR = 33.2 ms） |
-| Keysight UXR 示波器 | `192.168.1.100:5025` | CH1 匹配滤波拍频监视、CH2 RV 监视、CH3 触发监视 | 采集拍频与监视波形，离线校验信噪比与频偏 |
+| 链路类别 | 起点端口 | 经过无源/前端器件 | 终点端口 | 关键参数 / 安全注意事项 |
+| --- | --- | --- | --- | --- |
+| **复合射频回波** | `AWG CH1` | 射频前端机箱（1 分 2 射频功分器） | 一路进 `.2` 匹配滤波机箱去斜混频/DDMZM；另一路经带通滤波器进 `.3` 测速测距机箱下变频/DDMZM | `AWG CH1` 输出 `0.5 Vpp / 0 V`；单帧 `33.2 ms = 1.2 ms RV + 32 ms ISAR` |
+| **宽带 LFM 本振** | `.1` 信号产生机箱合路 RF 输出 | 射频前端去斜混频器 LO 口 | `.2` 去斜混频本振输入 | 12–18 GHz、100 µs 上扫（DAC0: 14.8–18 GHz，DAC1: 12–14.8 GHz）；单独标定时接衰减器入 UXR CH1 |
+| **本振帧同步触发** | `AWG CH3` | 直连（不经功分） | `.1` 信号产生机箱 **`B12`（`trigger0`）** | **LVCMOS18 红线**：严格设为 **`0.8 Vpp / +0.4 V`**（低 `0 V` / 高 `0.8 V`），严禁超压 |
+| **双接收机箱帧触发** | `AWG CH4` | 1 分 2 功分器（并抽头送 UXR） | 分别接 `.3`（`count`）与 `.2`（`HRRP`）外部触发口，抽头接 **UXR `CH2`** | **LVCMOS18 红线**：严格设为 **`1.0 Vpp / +0.5 V`**（低 `0 V` / 高 `1.0 V`）；UXR 触发配 `:TRIG:EDGE:SOUR CHAN2`，`NEG` 沿 `0.4 V` |
+| **示波器拍频监视** | `.2` 前级去斜拍频耦合器抽头 | -20 dB（10× 电压比）耦合器 | **UXR `CH1`**（`DC50`） | 观测 32 个 ISAR 脉冲的 20 / 45 MHz 去斜拍频波形与 SNR |
+| **示波器 RV 监视** | `.3` 前级 RV 中频抽头 | 耦合/衰减器 | **UXR `CH3`**（`DC50`） | 观测 `0..1.2 ms` 的 6 段 RV 测速测距回波 |
+| **示波器本振包络（仅单测 `.1`）** | `.1` DAC0 包络输出 | 直连 | **UXR `CH4`** | 仅用 `measure_chassis18` / `observe_chassis18` 标定或核查本振时延才需接入 |
+| **10 MHz 参考时钟** | 实验室 10 MHz 参考源 | 功分器 | AWG、UXR、射频前端、三台 47DR 机箱 | 确保共参考以保证长相干时间与绝对触发对齐 |
+| **`.3` DDMZM 光学偏压** | AMD 服务器 USB（内置 Hub） | CH340 串口 **`COM13`**（9600 bps） | `.3` 测速测距机箱 DDMZM 偏压控制板 | 可用 `ddmzm_bias_ctl.py` 发 `W1` 启动自动偏压锁定、`S1` 停止 |
+| **`.2` DDMZM 光学偏压** | AMD 服务器 USB（内置 Hub） | CH340 串口 **`COM23`** | `.2` 匹配滤波机箱 DDMZM 偏压控制板 | **物理拨码为手动调偏模式，严禁脚本自动驱动**，上电后手工确认偏置点 |
 
-> **安全电平红线**：AWG 触发输出严格控制在 `CH3 = 0.8 Vpp / +0.4 V`、`CH4 = 1.0 Vpp / +0.5 V`（满足 47DR `LVCMOS18` 触发口安全范围）。
+#### `AWG CH3` 触发类型与 `.1` `SET_BURST` 模式配对表（防止脉冲末尾缺失）
+
+| 实验场景与 `AWG CH3` Marker | `.1` 信号产生机箱模式设置 | B12 上升沿后的行为 |
+| --- | --- | --- |
+| **模式 A（推荐连续联调）**：`CH3 = frame_sync`（`t = 0` 上升） | `board.setMotionCycle(1.2, 32)` → 6 字 `SET_BURST [11, V, 1, 480000, 32, 1]` | 先静默 `1.200 ms`（对应 RV 段），再输出 `32 × 1 ms` 步进本振；配合 `--lo-relock-first` 严格对齐帧头 |
+| **模式 B（旧版连续联调）**：`CH3 = frame_sync`（`t = 0` 上升） | `board.setBurstCycle(1.2, 32)` → 5 字 `SET_BURST [11, V, 1, 480000, 32]` | 先静默 `1.200 ms`，再输出 `32 × 1 ms` 固定本振；配合 `--lo-mode burst --lo-relock-first` |
+| **单次稀疏触发**：`CH3 = isar_frame_sync`（`t = 1.2 ms` 上升） | `board.setBurstMode(true)` → 3 字 `SET_BURST [11, V, 1]`（`quiet_words = 0`） | 收到 B12 立即输出 `32 × 1 ms`，随后停机等待下一次触发和表 |
+
+### 0.3 网络、JTAG 序列号与固定串口（COM）总表
+
+- **10GbE 业务光纤网**：三台 47DR 机箱均由 **QSFP28 → SFP+** 接入同一台三层 10GbE 光路由交换机（所有端口开启 **Jumbo Frame `MTU ≥ 9000`**，因 HRRP 单包 IPv4 长达 `8044 B`），交换机再由单根 **SFP+ → SFP+** 接入 AMD 服务器 10GbE 光口（通常为 **`以太网 5`**，静态 IP **`192.168.10.100/24`**，`MTU = 9000`）。
+- **千兆仪器网**：AMD 千兆网口接入仪器交换机（`192.168.1.x`），连接 M8195A AWG（`192.168.1.102`）与 UXR 示波器（`192.168.1.100:5025`）。
+- **USB-JTAG 与串口**：`.2` 与 `.3` 机箱各自的 USB 线直连 AMD 服务器，FT4232H EEPROM 已固化唯一序列号，不会混淆两块 XCZU47DR：
+
+| 设备 | MAC | 板端 IP:Port | AMD 绑定端口 | `board_id` | JTAG 序列号 / 匹配串 | 固定串口段（关键 COM） | 启动方式 |
+| --- | --- | --- | --- | ---: | --- | --- | --- |
+| **AMD 服务器** | 网卡实际 MAC | `192.168.10.100/24` | `12000` / `12001` / `12002` | — | — | — | SSH `183.173.108.62` |
+| **`.1` 信号产生机箱** | `02:00:00:00:00:01` | `192.168.10.1:5000` | `12000`（LO 控制/ACK） | `1` | 固件硬编码，免 JTAG | （预留 COM31–35） | **SD 卡 `BOOT.BIN` 冷启动** |
+| **`.2` 匹配滤波机箱** | `02:00:00:00:00:02` | `192.168.10.2:5000` | `12001`（HRRP 接收） | `2` | SN `47DRHRRP0002`<br>Vivado: `*/47DRHRRP0002A/xczu47dr*`<br>XSCT: `*47DRHRRP0002A*` | **`COM21`**：PS UART0 (115200)<br>`COM23`：DDMZM 偏压（手动） | SSH → XSCT 烧 BIT+FSBL+ELF + Vivado 配 VIO |
+| **`.3` 测速测距机箱（`count`）** | `02:00:00:00:00:03` | `192.168.10.3:5000` | `12002`（RV 接收） | `3` | SN `47DRCOUNT001`<br>Vivado: `*/47DRCOUNT001A/xczu47dr*`<br>XSCT: `*47DRCOUNT001A*` | **`COM11`**：PS UART0 (115200)<br>**`COM13`**：DDMZM 偏压 (9600, W1/S1) | SSH → XSCT 烧 BIT+FSBL+ELF + Vivado 配 VIO |
 
 ---
 
-## 步骤 1：向 AWG 烧写回波数据与触发信号（支持四散射点与 FEKO RCS）
+## 第 1 节：通过 SSH 连接 AMD 服务器并控制 PowerShell
 
-M8195A Option 002 单段内存为 `2 GSa`（`64 GSa/s` 下最长 `33.554 ms`，单段刚好容纳 1 帧完整 `33.200 ms = 1.2 ms RV + 32 ms ISAR`）。
+### 1.1 本机 SSH 配置与两大网络排坑
 
-### 1.1 四散射点锥体目标（单帧 / 多帧分批）
+本地 `~/.ssh/config` 已配置免密别名 `amd495`：
 
-在 MATLAB 中执行：
+```sshconfig
+Host amd495
+    HostName 183.173.108.62
+    User Exp
+    Port 22
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+    HostKeyAlias amd495
+    StrictHostKeyChecking yes
+```
 
-```matlab
+若 `ssh amd495` 无法连接，按已实测的两条必查项排查：
+
+1. **本机虚拟网卡 / 代理（Mihomo / Clash TUN）**：若 `ssh -v amd495` 先显示 `Connection established` 随即报 `kex_exchange_identification: Connection closed by remote host`，说明流量被本机 TUN 接管。请在 TUN 绕过列表排除服务器网段（如 `183.173.108.0/22` 或 `183.173.0.0/16`），并用 `Find-NetRoute -RemoteIPAddress 183.173.108.62` 确认直走物理网卡。
+2. **服务器 WLAN 防火墙配置文件**：若绕过 TUN 后报 `Connection timed out`，检查服务器（管理员 PowerShell）中 `Get-NetConnectionProfile` 是否把 `WLAN` 设为了 `Public`（`OpenSSH-Server-In-TCP` 仅放行 `Private`）。若是，在服务器执行一次：
+   ```powershell
+   Set-NetConnectionProfile -InterfaceAlias "WLAN" -NetworkCategory Private
+   ```
+
+### 1.2 SSH 登录并初始化远端 PowerShell 环境
+
+> **重要说明**：AMD 服务器 OpenSSH 默认登录后是 `cmd.exe`，安装的是 **Windows PowerShell 5.1（`powershell.exe`，未安装 PowerShell 7 `pwsh`）**，且 Vivado / Vitis / Anaconda 默认不在 SSH 的 `PATH` 中。
+
+**方式 A（推荐：交互式远程终端）**：
+
+```powershell
+# 1) 在本地终端登录 AMD 服务器
+ssh amd495
+
+# 2) 进入 Windows PowerShell 5.1
+powershell -NoProfile
+```
+
+进入远端 PowerShell 后，**先粘贴执行以下环境初始化段**（每个新开的 SSH 窗口都需要执行一次）：
+
+```powershell
+# === 工具绝对路径（AMD 服务器实测路径）===
+$VIVADO = "M:\Xilinx\Vivado\2020.2\bin\vivado.bat"
+$XSCT   = "M:\Xilinx\Vitis\2020.2\bin\xsct.bat"
+$MATLAB = "M:\Software\Matlab2026b\bin\matlab.exe"
+$PY     = "M:\Software\Anaconda3\python.exe"
+$env:XILINX_VITIS  = "M:\Xilinx\Vitis\2020.2"
+$env:XILINX_VIVADO = "M:\Xilinx\Vivado\2020.2"
+
+# === 仓库与工作目录 ===
+$env:RV_ROOT    = "M:\MatlabProj\lms\FPGA_HRRP_UDP_opticalInjection\RV_ISAR_Path"
+$env:MD_ROOT    = "M:\MatlabProj\lms\FPGA_HRRP_UDP_opticalInjection\MD_ZT"
+$env:FPGA_ROOT  = "M:\FPGAProj\lms\47DR_ISAR_HRRP_UDP"
+$env:COUNT_ROOT = "M:\FPGAProj\lms\count_rvudp_vio"
+$env:DDS_ROOT   = "M:\FPGAProj\lms\DDS_MultiLFM_UDP_motion_2x10"
+$env:SESSION    = "$env:RV_ROOT\results\session_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
+New-Item -ItemType Directory -Path $env:SESSION -Force | Out-Null
+Write-Output "SESSION=$env:SESSION"
+```
+
+**方式 B（自动化单条远程执行，避免 `cmd.exe` 引号转义导致挂死）**：
+- 若想从本地把一段较长的 PowerShell 脚本发到服务器执行，先写本地 `.ps1` 后 `scp` 上传再运行，或用 `-EncodedCommand`：
+  ```powershell
+  scp .\my_step.ps1 amd495:C:/Users/Exp/AppData/Local/Temp/my_step.ps1
+  ssh amd495 "powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\Exp\AppData\Local\Temp\my_step.ps1"
+  ```
+
+### 1.3 上电后先检网卡、仪器、JTAG 与串口
+
+在远端 PowerShell 中运行，确认全部物理连线已恢复到位：
+
+```powershell
+# 1) 检查 10GbE 网卡状态、IP (192.168.10.100) 与 MTU (9000)
+Get-NetAdapter | Select-Object Name, InterfaceDescription, Status, LinkSpeed | Format-Table -AutoSize
+Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '192.168.*' } | Select-Object InterfaceAlias, IPAddress, PrefixLength | Format-Table -AutoSize
+Get-NetIPInterface -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -like '*以太网*' } | Select-Object InterfaceAlias, NlMtu | Format-Table -AutoSize
+
+# 2) 检查千兆仪器网连通性（UXR 192.168.1.100, AWG 192.168.1.102）
+Test-Connection -ComputerName 192.168.1.100, 192.168.1.102 -Count 1 -Quiet
+
+# 3) 检查两块 XCZU47DR 的 JTAG 线缆序列号（应同时出现 47DRCOUNT001A 与 47DRHRRP0002A）
+& $XSCT -eval "connect; jtag targets; exit"
+
+# 4) 检查固定串口 COM11/13 (count) 与 COM21/23 (HRRP)
+Get-CimInstance Win32_SerialPort | Select-Object DeviceID, Name, PNPDeviceID | Sort-Object DeviceID | Format-Table -AutoSize
+```
+
+---
+
+## 第 2 节：通过 SSH + PowerShell 烧录与冷启动三台 FPGA 机箱
+
+> **核心原则**：ZynqMP XCZU47DR 必须先由 **XSCT 一次性完成 `rst -system` → `fpga BIT` → `loadhw XSA` → `dow FSBL`（跑到 `XFsbl_Exit`）→ `dow PS_INIT_ELF` → `con`**，完成 LMK04828 锁相与 RFDC/DDR 初始化之后，再在**第 3 节**用 Vivado Hardware Manager 配 VIO（且第 3 节**不再重烧 BIT**，避免冲掉刚跑完的 PS/RFDC 初始化状态）。
+
+### 2.1 `.1` 信号产生机箱（SD 卡 `BOOT.BIN` 冷启动）
+
+1. 确认机箱已插入 `UDP_Jumbo_motion_2x10`（`digital_dac` + `FULL_INIT` PS）`BOOT.BIN` SD 卡并拨到 SD 启动模式。
+2. 上电等待 **5–10 s**，等待 PS 自动完成 LMK04828、RFDC、DAC MTS 与 Nyquist 区配置（第 4 节将通过 UDP `STATUS(1)` 读回 `digitalDac=1, rfReady=1, rfFault=0` 验证）。
+3. **切勿**通过 JTAG 对 `.1` 执行 `program_hw_devices` 或 `rst -system`。
+
+### 2.2 `.3` 测速测距机箱（`count`）通过 SSH → PowerShell 完整烧录与冷启动
+
+已验证实机交付件全部位于服务器 `M:\FPGAProj\lms\count_rvudp_vio\`：
+- Bitstream / LTX / XSA：`myrftest_udp_vio_v1.bit`、`myrftest_udp_vio_v1.ltx`、`myrftest_udp_vio_v1.xsa`
+- FSBL / PS 初始化 ELF：`count_rvudp_vio_fsbl.elf`、`count_rvudp_vio_init.elf`
+- 多板安全烧录脚本：`launch_count_ps_init.tcl`（强制按 `-cable "*47DRCOUNT001A*"` 唯一绑定线缆与 PL/PS TAP，并在烧录前检查 `reg.jprogram`，不会误烧另一块板）
+
+在远端 PowerShell 中直接粘贴运行（自动后台抓取 **`COM11` 115200** 串口日志并完成烧录）：
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$uartLog = "$env:SESSION\count_coldboot_com11.log"
+Remove-Item $uartLog -Force -ErrorAction SilentlyContinue
+
+# 1) 后台打开 COM11 (115200 8N1) 录制 PS 冷启动串口日志
+$uartJob = Start-Job -ScriptBlock {
+    param($logPath)
+    $sp = New-Object System.IO.Ports.SerialPort 'COM11', 115200, 'None', 8, 'One'
+    $sp.ReadTimeout = 500; $sp.Open()
+    $sw = [System.IO.StreamWriter]::new($logPath, $false, [System.Text.Encoding]::UTF8)
+    $sw.AutoFlush = $true
+    $deadline = (Get-Date).AddSeconds(65)
+    try {
+        while ((Get-Date) -lt $deadline) {
+            try { $c = $sp.ReadExisting(); if ($c.Length -gt 0) { $sw.Write($c) } } catch {}
+            Start-Sleep -Milliseconds 100
+        }
+    } finally { $sw.Close(); $sp.Close() }
+} -ArgumentList $uartLog
+Start-Sleep -Seconds 1
+
+# 2) 通过 XSCT 烧录 BIT + XSA + FSBL + count_rvudp_vio_init.elf
+& $XSCT "$env:COUNT_ROOT\launch_count_ps_init.tcl" `
+    -cable "*47DRCOUNT001A*" `
+    -bit   "$env:COUNT_ROOT\myrftest_udp_vio_v1.bit" `
+    -xsa   "$env:COUNT_ROOT\myrftest_udp_vio_v1.xsa" `
+    -fsbl  "$env:COUNT_ROOT\count_rvudp_vio_fsbl.elf" `
+    -elf   "$env:COUNT_ROOT\count_rvudp_vio_init.elf"
+$xsctRc = $LASTEXITCODE
+Write-Output "COUNT_XSCT_RC=$xsctRc"
+
+# 3) 等待 15 s 让 LMK 锁相 + RFDC MTS 打印完毕，随后停止抓串口并显示日志
+Start-Sleep -Seconds 15
+Stop-Job $uartJob -ErrorAction SilentlyContinue
+Remove-Job $uartJob -Force -ErrorAction SilentlyContinue
+Write-Output "=== COM11 UART LOG ==="
+if (Test-Path $uartLog) { Get-Content $uartLog -Raw }
+if ($xsctRc -ne 0) { throw "count XSCT boot failed with $xsctRc" }
+```
+
+**验收判据**：
+- 终端输出 **`COUNT_PS_INIT_LAUNCH_PASS`** 且 `COUNT_XSCT_RC=0`；
+- `COM11` 日志包含 LMK 双 PLL 锁相及 **`Successfully ran MTS Example`**。
+
+**（按需）开启 `.3` 机箱 DDMZM 偏置点自动锁定（`COM13`，9600 bps）**：
+
+```powershell
+& $PY "$env:COUNT_ROOT\ddmzm_bias_ctl.py" start --port COM13 --baud 9600
+# 实验结束后如需停止偏压控制：
+# & $PY "$env:COUNT_ROOT\ddmzm_bias_ctl.py" stop  --port COM13 --baud 9600
+```
+
+### 2.3 `.2` 匹配滤波机箱（`HRRP_UDP`）通过 SSH → PowerShell 完整烧录与冷启动
+
+`.2` 机箱同样复用 `launch_count_ps_init.tcl` 按 `-cable "*47DRHRRP0002A*"` 精准冷启动，后台抓取 **`COM21`（115200）** 串口日志。先按所需模式选择镜像变量（配套 `fsbl_a53.elf` 与 `ISAR_PL_UDP_init.elf` 均已上传至服务器）：
+
+```powershell
+$ErrorActionPreference = 'Stop'
+
+# === 选择模式 A（推荐新版：fixg5_d2）或模式 B（旧版兼容：dly_d3）===
+$HRRP_MODE = "A"   # 改为 "B" 切换旧版动态 G5 (dly_d3)
+
+if ($HRRP_MODE -eq "A") {
+    $BIT_HRRP  = "$env:FPGA_ROOT\exports\fixg5_d2\myrftest_dual_trig_delay_fixed_g5.bit"
+    $LTX_HRRP  = "$env:FPGA_ROOT\exports\fixg5_d2\myrftest_dual_trig_delay_fixed_g5.ltx"
+    $XSA_HRRP  = "$env:FPGA_ROOT\exports\fixg5_d2\47DR_ISAR_HRRP_UDP.xsa"
+    $FSBL_HRRP = "$env:FPGA_ROOT\exports\fixg5_d2_init\fsbl_a53.elf"
+    $ELF_HRRP  = "$env:FPGA_ROOT\exports\fixg5_d2_init\ISAR_PL_UDP_init.elf"
+} else {
+    $BIT_HRRP  = "$env:FPGA_ROOT\exports\dly_d3\myrftest_dual_trig_delay.bit"
+    $LTX_HRRP  = "$env:FPGA_ROOT\exports\dly_d3\myrftest_dual_trig_delay.ltx"
+    $XSA_HRRP  = "$env:FPGA_ROOT\exports\dly_d3\47DR_ISAR_HRRP_UDP.xsa"
+    $FSBL_HRRP = "$env:FPGA_ROOT\exports\dly_d3_init\fsbl_a53.elf"
+    $ELF_HRRP  = "$env:FPGA_ROOT\exports\dly_d3_init\ISAR_PL_UDP_init.elf"
+}
+
+$uartLog = "$env:SESSION\hrrp_coldboot_com21.log"
+Remove-Item $uartLog -Force -ErrorAction SilentlyContinue
+
+# 1) 后台打开 COM21 (115200 8N1) 录制 PS 冷启动串口日志
+$uartJob = Start-Job -ScriptBlock {
+    param($logPath)
+    $sp = New-Object System.IO.Ports.SerialPort 'COM21', 115200, 'None', 8, 'One'
+    $sp.ReadTimeout = 500; $sp.Open()
+    $sw = [System.IO.StreamWriter]::new($logPath, $false, [System.Text.Encoding]::UTF8)
+    $sw.AutoFlush = $true
+    $deadline = (Get-Date).AddSeconds(65)
+    try {
+        while ((Get-Date) -lt $deadline) {
+            try { $c = $sp.ReadExisting(); if ($c.Length -gt 0) { $sw.Write($c) } } catch {}
+            Start-Sleep -Milliseconds 100
+        }
+    } finally { $sw.Close(); $sp.Close() }
+} -ArgumentList $uartLog
+Start-Sleep -Seconds 1
+
+# 2) 通过 XSCT 烧录 BIT + XSA + FSBL + ISAR_PL_UDP_init.elf
+& $XSCT "$env:COUNT_ROOT\launch_count_ps_init.tcl" `
+    -cable "*47DRHRRP0002A*" `
+    -bit   $BIT_HRRP `
+    -xsa   $XSA_HRRP `
+    -fsbl  $FSBL_HRRP `
+    -elf   $ELF_HRRP
+$xsctRc = $LASTEXITCODE
+Write-Output "HRRP_XSCT_RC=$xsctRc"
+
+# 3) 等待 15 s 让 LMK(7s) + RFDC ADC1/ADC0 初始化打印完成
+Start-Sleep -Seconds 15
+Stop-Job $uartJob -ErrorAction SilentlyContinue
+Remove-Job $uartJob -Force -ErrorAction SilentlyContinue
+Write-Output "=== COM21 UART LOG ==="
+if (Test-Path $uartLog) { Get-Content $uartLog -Raw }
+if ($xsctRc -ne 0) { throw "HRRP XSCT boot failed with $xsctRc" }
+```
+
+**验收判据**：
+- 终端输出 **`COUNT_PS_INIT_LAUNCH_PASS`** 且 `HRRP_XSCT_RC=0`；
+- `COM21` 日志出现 **`PL_UDP_INIT_READY: LMK and RFDC ADC1+ADC0 initialized, no PS TCP`**，且 `ADC1/ADC0 TileState=0x0F`。
+
+---
+
+## 第 3 节：通过 SSH + PowerShell 配置 `.3` 与 `.2` 的 VIO 网络与参数
+
+### 3.1 配置 `.3` 测速测距机箱（`count_board_arm.tcl`）
+
+在远端 PowerShell 中运行（把 `.3` 配置为 `MAC 02:00:00:00:00:03`、`192.168.10.3:5000 -> 192.168.10.100:12002`、`board_id=3`、`240000` 采样点 = 1.2 ms RV 段）：
+
+```powershell
+& $VIVADO -mode batch -nolog -nojournal `
+    -source "$env:FPGA_ROOT\repo\script\count_board_arm.tcl" `
+    -tclargs -device "*/47DRCOUNT001A/xczu47dr*" `
+             -local_mac 02:00:00:00:00:03 `
+             -local_ip 192.168.10.3 `
+             -peer_ip 192.168.10.100 `
+             -local_port 5000 `
+             -peer_port 12002 `
+             -board_id 3 `
+             -samples 240000 `
+             -run_enable 1
+
+# 核对 AMD 服务器 ARP 表（应看到 192.168.10.3 -> 02-00-00-00-00-03）
+Get-NetNeighbor -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '192.168.10.*' } | Select-Object InterfaceAlias, IPAddress, LinkLayerAddress, State | Format-Table -AutoSize
+```
+
+**验收判据**：输出中 `udp_link_up=1`、`udp_configured=1`、`udp_cfg_fault=0`、`ARP_peer_ready=1`，且 `u_udp_vio` 回显 `local_ip=192.168.10.3 peer_port=12002 board_id=3`。
+
+### 3.2 配置 `.2` 匹配滤波机箱（`hrrp_board_arm.tcl`）
+
+> **关键注意**：步骤 2.3 已由 XSCT 烧好 BIT 与 PS ELF，此处**不可再传 `-program`**（否则会重烧 PL 破坏 RFDC/LMK 锁定）。同时，因 `hrrp_board_arm.tcl` 在未传 `-program` 时默认加载旧 `dly_d2.ltx`（不含新版 `probe_out11` `isar_rcmc_search_radius`），对新版 **`fixg5_d2`** 须按下方脚本先在同一次 Vivado 会话中绑定 `$LTX_HRRP` 再调用 `::experiment_hw::hrrp`：
+
+```powershell
+# 设置 RCMC 搜索半径：模式 A (fixg5_d2) 建议 250（范围 0..1024，默认 80）；模式 B (dly_d3) 留空不传
+$RCMC_RADIUS_ARG = if ($HRRP_MODE -eq "A") { "-rcmc_radius 250" } else { "" }
+
+$ltxTclPath = $LTX_HRRP.Replace('\', '/')
+$armScriptPath = "$env:FPGA_ROOT\repo\script\hrrp_board_arm.tcl".Replace('\', '/')
+$wrapTcl = @"
+set experiment_hw_helpers_only 1
+source {$armScriptPath}
+unset experiment_hw_helpers_only
+# 仅绑定对应版本 LTX（不重烧 BIT）
+set _d [::experiment_hw::device "*/47DRHRRP0002A/xczu47dr*" {$ltxTclPath} ""]
+refresh_hw_device `$_d
+::experiment_hw::hrrp [list -device "*/47DRHRRP0002A/xczu47dr*" -local_mac 02:00:00:00:00:02 -local_ip 192.168.10.2 -peer_ip 192.168.10.100 -local_port 5000 -peer_port 12001 -board_id 2 -delay_us 1200 -host_params 1 -mode continuous -clear_sticky 1 $RCMC_RADIUS_ARG]
+"@
+$wrapFile = "$env:SESSION\arm_hrrp_wrap.tcl"
+[IO.File]::WriteAllText($wrapFile, $wrapTcl, [Text.UTF8Encoding]::new($false))
+
+& $VIVADO -mode batch -nolog -nojournal -source $wrapFile
+
+# 核对 ARP 表（应同时看到 .2 与 .3）
+Get-NetNeighbor -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '192.168.10.*' } | Select-Object InterfaceAlias, IPAddress, LinkLayerAddress, State | Format-Table -AutoSize
+```
+
+**验收判据**：
+- `DDR=3`、`host_mode=1`、`delay_us=1200`、`enabled=1`、`u_udp_vio` 中 `local_ip=192.168.10.2 peer_port=12001 board_id=2`；
+- 模式 A 下额外确认 **`rcmc_radius=250 effective_radius=250`**。
+
+> 如只需在线读回 `.2` 状态而不改任何配置，将上段最后一行改为 `[list -device "*/47DRHRRP0002A/xczu47dr*" -status_only]` 即可。
+
+---
+
+## 第 4 节：通过 SSH + PowerShell（无头 MATLAB）配置 `.1` 信号产生机箱
+
+> **冷启动必做**：`.1` 机箱从 SD 卡 `BOOT.BIN` 冷启动后仅完成 PS/RFDC 初始化（`rfReady=1`），PL 侧复位值为 `configured=0, armed=0, burst_mode=0, motion=0, quiet_words=0`。每次 `.1` 断电重启后，**必须**在启动中继前执行一次波形与 18 GHz 机箱实测标定表装载。
+
+实测标定文件 `chassis18_H.mat` 已核验并同步就位于服务器：
+`M:\FPGAProj\lms\DDS_MultiLFM_UDP_motion_2x10\build\compress_20261207_232359\chassis18_H.mat`（纯时序排查也可临时填 `"unity"`）。
+
+在远端 PowerShell 中直接通过无头 MATLAB 执行（**执行前请先暂停外部 AWG B12 触发**）：
+
+```powershell
+# 模式 A（推荐：移动本振 step2x10 -> setMotionCycle(1.2, 32)）
+# 若切模式 B（旧版固定本振 burst），将 setMotionCycle(1.2, 32) 改为 setBurstCycle(1.2, 32)
+$DDS_CYCLE_CMD = if ($HRRP_MODE -eq "A") { "board.setMotionCycle(1.2, 32);" } else { "board.setBurstCycle(1.2, 32);" }
+
+$mCmd = @"
+addpath('M:\FPGAProj\lms\DDS_MultiLFM_UDP_motion_2x10\MATLAB', 'M:\FPGAProj\lms\DDS_MultiLFM_UDP_motion_2x10\MATLAB\reference');
+modelFile = 'M:\FPGAProj\lms\DDS_MultiLFM_UDP_motion_2x10\build\compress_20261207_232359\chassis18_H.mat';
+board = prepare_chassis18(modelFile, '192.168.10.100', '192.168.10.1');
+board.stop();
+board.clearQueue();
+$DDS_CYCLE_CMD
+board.arm();
+st = board.status();
+bst = board.burstStatus();
+disp(st);
+disp(bst);
+assert(st.digitalDac && st.rfReady && ~st.rfFault && st.configured, 'DDS status check failed');
+assert(bst.enabled && bst.cyclic, 'DDS burst cycle check failed');
+clear board;
+fprintf('DDS_COLDBOOT_CONFIG_PASS\n');
+"@
+
+& $MATLAB -batch $mCmd
+```
+
+**验收判据**：
+- `st`：`digitalDac=1`、`rfReady=1`、`rfFault=0`、`configured=1`；
+- `bst`：`enabled=1`、`cyclic=1`、`silenceMs=1.2`、`subframes=32`，且模式 A 下 **`motion=1`**（模式 B 下 `motion=0`）；
+- 打印 `DDS_COLDBOOT_CONFIG_PASS` 且 `matlab -batch` 退出后自动释放本机 UDP `12000` 端口。
+
+---
+
+## 第 5 节：向 M8195A AWG 烧写回波数据与触发信号
+
+M8195A Option 002 单段内存 `2 GSa`（`64 GSa/s` 下 `33.554 ms`，恰好容纳 1 帧完整 `33.200 ms = 1.2 ms RV + 32 ms ISAR`）。以下三种场景均可直接在远端 PowerShell 通过 `& $MATLAB -batch` 无头执行。
+
+### 5.1 单帧 10 目标四散射点锥体（ZXT4）
+
+服务器已留存实机验证脚本 `M:\FPGAProj\lms\upload_zxt4_f0.m`（也可直接调用 `RV_ISAR_Path` 接口）：
+
+```powershell
+& $MATLAB -batch "run('M:\FPGAProj\lms\upload_zxt4_f0.m')"
+```
+
+或使用 `RV_ISAR_Path` 自定义历元上传（自动写入 `CH3/CH4 = frame_sync`，电平 `amplitudeVpp=[0.5 0.8 1.0]`、`offsetV=[0 0.4 0.5]`）：
+
+```powershell
+& $MATLAB -batch @"
+rvRoot = getenv('RV_ROOT');
+run(fullfile(rvRoot, 'startup_project.m'));
+sim = rv_isar_default_config();
+hilCfg = hil_default_config();
+hilCfg.simCfg.targets = sim.targets;
+hilCfg.simCfg.scatterer = sim.scatterer;
+hilCfg.simCfg.isar.bodyRotationMode = 'coneSpin';
+hilCfg.tx.waveformType = 'composite_rf';
+hilCfg.tx.frameEpochsSec = 0.0;
+hilCfg.awg.ipAddress = '192.168.1.102';
+hilCfg.awg.markerMode = 'ch3_ch4';
+hilCfg.awg.ch3MarkerType = 'frame_sync';
+hilCfg.awg.ch4MarkerType = 'frame_sync';
+hilCfg.awg.amplitudeVpp = [0.5 0.8 1.0];
+hilCfg.awg.offsetV = [0 0.4 0.5];
+hilCfg.awg.useMock = false;
+hilCfg.awg.timeoutSec = 240;
+scene = rv_isar_build_scene(hilCfg.simCfg);
+stream = hil_stream_composite_rf(scene, hilCfg, struct('priorMotion', []));
+conn = hil_awg_connect(hilCfg);
+guard = onCleanup(conn.close);
+conn.writeLine('*CLS'); conn.writeLine(':ABOR'); conn.writeLine(':INIT:CONT ON');
+info = hil_awg_stream_upload(conn, stream, hilCfg);
+if str2double(conn.query(':INIT:CONT?')) == 0
+    conn.writeLine(':ABOR'); conn.writeLine(':INIT:CONT ON'); conn.writeLine(':INIT:IMM');
+end
+fprintf('AWG_ZXT4_PASS samples=%d elapsed=%.1fs ERR=%s\n', info.totalSamples, info.elapsedSec, conn.query(':SYST:ERR?'));
+"@
+```
+
+### 5.2 单帧 10 目标 FEKO RCS 查表回波（含锥尖偏移初始进动相位）
+
+服务器已留存实机验证的 64 GSa/s FEKO RCS 合成上传脚本 `M:\FPGAProj\lms\upload_rcs10_awg.m`（使用公共库 `docs/rcs_data/RCS_data.xlsx` + `radar.rcs_freq_to_rf_taps`，默认 `initialAttitudeYprRad = [-3*pi/4, pi/2, 0]` 对应明显锥尖偏移，自动完成 RV 与 ISAR 幅度均衡并写入 AWG Segment 1 及 CH3/CH4 触发）：
+
+```powershell
+& $MATLAB -batch "run('M:\FPGAProj\lms\upload_rcs10_awg.m')"
+```
+
+### 5.3 多帧分批外推 / 微动识别序列（生成 `epoch_schedule.json`）
+
+如需采集 **≥ 9 帧**用于第 10 节的加速度拟合与微动模式识别（例如 11 帧、步长 `0.1 s`），逐批调用 `hil_run_multiframe_batch_tx.m`（先设 `scheduleOnly = true` 审查计划，再按 `batchIndex = 1..11` 逐批上传）：
+
+```powershell
+& $MATLAB -batch @"
 rvRoot = getenv('RV_ROOT');
 sessionDir = getenv('SESSION');
 run(fullfile(rvRoot, 'startup_project.m'));
-
-% 单帧 10 目标四散射点（ZXT4）复合射频波形上传至 AWG Segment 1
+sim = rv_isar_default_config();
 hilCfg = hil_default_config();
-hilCfg.simCfg.targets.targetIndices = 1:10;
-hilCfg.simCfg.scatterer.modelTypes  = repmat("zxt4", 1, 10);
-hilCfg.simCfg.isar.Na               = 32;
-hilCfg.tx.waveformType              = "composite_rf";   % 1.2 ms RV + 32 ms ISAR
-hilCfg.tx.sessionDir                = sessionDir;
-run(fullfile(rvRoot, 'code', 'hil_run_awg_tx.m'));
-```
-
-**多帧外推 / 微动轨迹实验**（生成 `epoch_schedule.json` 并按批依次上传各物理历元）：
-
-```matlab
-% 例如生成 11 帧（间隔 0.1 s，总时长 1.0 s，满足微动识别 >= 9 帧要求）
-hilCfg = hil_default_config();
-hilCfg.simCfg.targets.targetIndices = 1:10;
-hilCfg.simCfg.scatterer.modelTypes  = repmat("zxt4", 1, 10);
-hilCfg.simCfg.isar.Na               = 32;
-hilCfg.tx.waveformType              = "composite_rf";
-hilCfg.tx.sessionDir                = sessionDir;
-
-batchMode         = "multi_batch";
-allFrameEpochsSec = (0:10) * 0.1;     % 11 个物理历元（可根据微动周期调整步长）
-framesPerBatch    = 1;                % Option 002 (2 GSa) 每批 1 帧
-batchIndex        = 1;                % 逐批切换 1, 2, ..., 11 上传触发
-scheduleOnly      = false;            % 首次可设 true 仅生成 epoch_schedule.json 审查
+hilCfg.simCfg.targets = sim.targets;
+hilCfg.simCfg.scatterer = sim.scatterer;
+hilCfg.simCfg.isar.bodyRotationMode = 'coneSpin';
+hilCfg.tx.waveformType = 'composite_rf';
+hilCfg.tx.sessionDir = sessionDir;
+hilCfg.awg.ipAddress = '192.168.1.102';
+hilCfg.awg.markerMode = 'ch3_ch4';
+hilCfg.awg.ch3MarkerType = 'frame_sync';
+hilCfg.awg.ch4MarkerType = 'frame_sync';
+hilCfg.awg.amplitudeVpp = [0.5 0.8 1.0];
+hilCfg.awg.offsetV = [0 0.4 0.5];
+hilCfg.awg.useMock = false;
+batchMode = 'multi_batch';
+allFrameEpochsSec = (0:10) * 0.1;   % 11 个物理历元（满足 >= 9 帧识别要求）
+framesPerBatch = 1;                 % Option 002 (2 GSa) 每批 1 帧
+batchIndex = 1;                     % 采集完第 1 批后依次改 2, 3, ..., 11
+scheduleOnly = false;
+autoContinue = true;
 run(fullfile(rvRoot, 'code', 'hil_run_multiframe_batch_tx.m'));
-```
-
-### 1.2 FEKO RCS 查表目标（真实 `RCS_data.xlsx` 64 GSa/s 复合射频上传）
-
-> **注意**：当前 `hil_stream_composite_rf` 仅按四点骨架渲染，**上传真实 FEKO RCS 射频波形时**请使用下述独立合成脚本（直接调用公共库 `radar.echo_generate_rcs_lfm` 在 `64 GSa/s` 合成真 RCS 回波并经 `hil_build_marker_chunk` + `hil_awg_stream_upload` 写入 M8195A，且可任意设置初始进动相位 `initialAttitudeYprRad`）：
-
-```matlab
-rvRoot = getenv('RV_ROOT');
-run(fullfile(rvRoot, 'startup_project.m'));
-
-simCfg = rv_isar_default_config();
-simCfg.targets.targetIndices        = 1:10;
-simCfg.scatterer.modelTypes         = repmat("rcs", 1, 10);
-simCfg.scatterer.rcsSource          = "default";   % 公共库 docs/rcs_data/RCS_data.xlsx
-simCfg.scatterer.initialAttitudeYprRad = [-3*pi/4, pi/2, 0];  % 45.9°→47.7° 明显锥尖偏移
-simCfg.isar.Na                      = 32;
-simCfg.isar.postprocess.loTrackingMode       = "MOVING_QUANTIZED_400MHZ";
-simCfg.isar.postprocess.cropWindowMode       = "FIXED_FIRST_PULSE";
-simCfg.isar.postprocess.timeWindowMode       = "MOVING_PULSE";
-simCfg.isar.postprocess.rcmcSearchRadiusBins = 80;
-
-scene  = rv_isar_build_scene(simCfg);
-hilCfg = hil_default_config();
-hilCfg.simCfg = simCfg;
-[plan, ~] = hil_plan_waveforms(scene, hilCfg);
-
-% 按 64 GSa/s 逐段调用 rcs_eval_aspect_gain + radar.echo_generate_rcs_lfm 合成 RV(1.2 ms) + ISAR(32 ms)
-% 校验 RV 段与 ISAR 段峰值幅度均衡（避免饱和或落入底噪）后，使用 hil_awg_connect / hil_awg_stream_upload 写入 Segment 1，
-% 并同时启用 CH3 (frame_sync, 0.8 Vpp/+0.4 V) 与 CH4 (aux_sync, 1.0 Vpp/+0.5 V) 触发输出。
+"@
 ```
 
 ---
 
-## 步骤 2：烧写 FPGA 工程与确认 SD 卡启动
+## 第 6 节：网络与链路连通性干跑自检
 
-### 2.1 `.1` 信号产生机箱（SD 卡 `BOOT.BIN` 冷启动，无需服务器烧录）
-1. 确认机箱插有装好 `UDP_Jumbo_motion_2x10`（`digital_dac` + `FULL_INIT` PS）`BOOT.BIN` 的 SD 卡并上电。
-2. 等待约 5–10 s 让 PS 完成 LMK04828、RFDC、DAC MTS 与 Nyquist 区初始化（详见步骤 4 的 `STATUS(1)` 验收）。
-3. **不要**从 Vivado 对 `.1` 执行 `program_hw_devices`。
-
-### 2.2 `.2` 匹配滤波机箱（烧录新版 `fixg5_d2` 或旧版 `dly_d3`）
-
-在 AMD 服务器执行（先确认 JTAG 目标串号，例如 `*47DRHRRP0002A*`）：
-
-- **模式 A（新版：固定 G5 + VIO 可配 RCMC 半径）**：
-  1. 烧录 PL Bitstream（`exports/fixg5_d2/myrftest_dual_trig_delay_fixed_g5.bit` + `.ltx`）；
-  2. 通过 XSCT/Vitis 下载并运行配套 PS 启动程序 `exports/fixg5_d2_init/ISAR_PL_UDP_init.elf`（串口输出 `PL_UDP_INIT_READY: LMK and RFDC ADC1+ADC0 initialized, no PS TCP`，且 `ADC1/ADC0 TileState=0x0F`）。
+在 AWG 处于连续输出触发状态后，先验证 UDP 端口空闲、再对 `.3 → PC` 与 `PC ↔ .1` 做 3 帧干跑自检（不向 `.2` 发参数）：
 
 ```powershell
-# 1) 烧录 PL Bitstream 并绑定 LTX（可与步骤 3 合并通过 -program 参数一键执行）
-$BIT_HRRP = "$env:FPGA_ROOT\exports\fixg5_d2\myrftest_dual_trig_delay_fixed_g5.bit"
-$LTX_HRRP = "$env:FPGA_ROOT\exports\fixg5_d2\myrftest_dual_trig_delay_fixed_g5.ltx"
-$ELF_HRRP = "$env:FPGA_ROOT\exports\fixg5_d2_init\ISAR_PL_UDP_init.elf"
-
-# 2) 下载并运行配套 PS 启动 ELF（板载晶振或外参考均适用）
-xsct -eval "connect; targets -set -filter {name =~ {*A53*#0*} && jtag_cable_serial =~ {*47DRHRRP0002A*}}; rst -processor; dow {$ELF_HRRP}; con"
-```
-
-- **模式 B（旧版：随速度移窗 G5）**：仅将上述路径替换为 `exports\dly_d3\myrftest_dual_trig_delay.bit` / `.ltx` 与 `exports\dly_d3_init\ISAR_PL_UDP_init.elf`。
-
-### 2.3 `.3` 测速测距机箱（Count）
-- 按既有流程烧录测速测距机箱位流与 PS 初始化程序（目标串号如 `*47DRCOUNT001A*`），确认串口就绪。
-
----
-
-## 步骤 3：配置各板卡 VIO
-
-### 3.1 配置 `.2` 匹配滤波机箱 VIO（含触发延时与新版 RCMC 位移上限）
-
-```powershell
-# 模式 A（推荐：fixg5_d2，触发延时 1200 us，RCMC 搜索半径放宽至 250 bin 以吸收整数 tick 步进累积漂移）
-# 注：-rcmc_radius 支持 0..1024（上电默认 80；0=禁用移位；1024=全窗长）
-vivado -mode batch -source "$env:FPGA_ROOT\repo\script\hrrp_board_arm.tcl" -tclargs `
-    -device "*47DRHRRP0002A*" `
-    -program "$BIT_HRRP" "$LTX_HRRP" `
-    -delay_us 1200 `
-    -rcmc_radius 250 `
-    -host_params 1 `
-    -mode continuous `
-    -local_ip 192.168.10.2 -peer_ip 192.168.10.100 `
-    -local_port 5000 -peer_port 12001 -board_id 2 `
-    -clear_sticky 1
-```
-
-> 若仅查看当前 `.2` 状态与 `rcmc_radius` 回读（不改配置、不重烧），追加 `-status_only`：
-> ```powershell
-> vivado -mode batch -source "$env:FPGA_ROOT\repo\script\hrrp_board_arm.tcl" -tclargs -device "*47DRHRRP0002A*" -status_only
-> ```
-> 确认输出中 `ddr_ready=1`、`net_ready=1`、`rcmc_radius=250 effective_radius=250`、`delay_us=1200`。
-
-### 3.2 配置 `.3` 测速测距机箱 VIO
-
-```powershell
-vivado -mode batch -source "$env:FPGA_ROOT\repo\script\count_board_arm.tcl" -tclargs `
-    -device "*47DRCOUNT001A*" `
-    -local_ip 192.168.10.3 -peer_ip 192.168.10.100 -peer_port 12002 -board_id 3
-```
-
----
-
-## 步骤 4：配置 `.1` 信号产生机箱（SD 冷启动后必做一次）
-
-> **重要审核提示**：`.1` 机箱从 SD 卡 `BOOT.BIN` 冷启动后仅完成 PS/RFDC 初始化（`rf_ready=1`），PL 侧复位态为 `config_valid=0, armed=0, burst_mode=0, motion=0, quiet_words=0`，因此**每次冷上电必须由上位机执行一次波形/标定装载与模式设置**。
-
-在 MATLAB 中执行（**注意**：执行完后必须关闭 MATLAB 的 UDP `12000` 句柄，以便步骤 7 的 `rv_hrrp_host_relay.py` 绑定 `192.168.10.100:12000`）：
-
-```matlab
-addpath(fullfile(getenv('DDS_ROOT'), 'MATLAB'));
-
-% 1) 暂停外部 B12 触发，连接 .1 (192.168.10.1:5000 <-> 本机 192.168.10.100:12000)
-cli = multilfm.Client('BoardIp', '192.168.10.1', 'BoardPort', 5000, ...
-                      'LocalIp', '192.168.10.100', 'LocalPort', 12000, 'BoardId', 1);
-st = cli.status();
-assert(st.digitalDac && st.rfReady && ~st.rfFault, 'SD 卡冷启动 RF 未就绪，请检查串口日志');
-
-% 2) 冷启动装载：BEGIN(5) -> WAVES(6) -> DAC_DESC(14, DAC0/1) -> CAL(7) -> COMMIT(8)
-%    帧长 400000 字 (1 ms)，10 路描述符 (0..9)，100 us 脉宽 (12-18 GHz)，载入本机箱标定表
-%    （纯时序核对可先用 unity 标定，正式成像加载实测 chassis18_H.mat）
-%    具体调用详见 $env:DDS_ROOT\MATLAB\run_motion_fpga.m
-
-% 3) 设置工作模式：SET_BURST (Opcode 11) = [11, version, enable=1, quiet_words=480000, rows=32, motion]
-%    模式 A (移动本振 step2x10): motion = 1 -> [11, V, 1, 480000, 32, 1]
-%    模式 B (固定本振 burst)   : motion = 0 -> [11, V, 1, 480000, 32, 0]
-%    再用 BURST_STATUS(13) 读页 0 确认 enabled=1, cyclic=1, motion=1 (或 0)，页 1 确认 480000/32。
-
-% 4) 释放本机 12000 端口，交由 rv_hrrp_host_relay.py 接管
-clear cli;
-```
-
----
-
-## 步骤 5：网络与链路连通性自检
-
-在启动正式采集前，在 AMD 服务器 PowerShell 中逐项核查：
-
-```powershell
-# 1) 检查 10GbE 网卡 IP (192.168.10.100/24) 与链路速率 10 Gbps
-Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Select-Object Name, LinkSpeed
-Get-NetIPAddress -IPAddress 192.168.10.100 | Select-Object InterfaceAlias, IPAddress, PrefixLength
-
-# 2) 确认 12000 / 12001 / 12002 未被残留进程占用
+# 1) 确认 12000 / 12001 / 12002 未被残留进程占用
 netstat -ano -p UDP | Select-String ":12000|:12001|:12002"
 
-# 3) 用干跑模式单测 .1 STATUS 同步（核验 config_valid=1, rf_ready=1, rf_fault=0）与 .3 RV 收包
-python "$env:FPGA_ROOT\repo\script\rv_hrrp_host_relay.py" `
+# 2) 中继干跑 3 帧：同步核验 .1 STATUS (configured=1, rfReady=1, rfFault=0) 与 .3 RV 帧接收
+$LO_MODE = if ($HRRP_MODE -eq "A") { "step2x10" } else { "burst" }
+
+& $PY "$env:FPGA_ROOT\repo\script\rv_hrrp_host_relay.py" `
     --rv-bind 192.168.10.100 --rv-port 12002 --rv-peer 192.168.10.3 --rv-board 3 `
     --hrrp-host 192.168.10.2 --hrrp-port 5000 --hrrp-board 2 `
-    --lo-host 192.168.10.1 --lo-port 5000 --lo-board 1 --lo-mode step2x10 `
+    --lo-host 192.168.10.1 --lo-port 5000 --lo-board 1 --lo-mode $LO_MODE `
     --lo-bind 192.168.10.100 --lo-local-port 12000 `
     --lo-sync-status --lo-relock-first --lo-ack-timeout-ms 200 `
     --dt-sec 0 --max-frames 3 --dry-run --output "$env:SESSION\net_smoke"
 ```
 
-确认输出 `frames=3 invalid=0` 且无 `STATUS` 报错，即说明 `.3 → PC` 与 `PC ↔ .1` 双向 10GbE 链路正常。
+**验收判据**：输出 `frames=3 invalid=0` 且无 `STATUS` / `ACK` 报错。
 
 ---
 
-## 步骤 6：示波器采集两种回波数据并评估
+## 第 7 节：示波器采集两种回波数据并评估
 
-在 AWG 开启输出与触发（或闭环锁定）状态下，使用 UXR 示波器分别采集 **RV 监视信号** 与 **匹配滤波拍频信号（CH1）**，核查脉冲完整性（32/32 无缺失）与拍频中心（20 / 45 MHz）：
+在 AWG 输出且闭环锁定状态下，通过 UXR 示波器（`192.168.1.100:5025`）采集 **CH1（`.2` 匹配滤波拍频，500 MSa/s @ 1 ms PRI0 及 200 MSa/s @ 32 ms 全帧）** 与 **CH3（`.3` RV 监视，500 MSa/s @ 1.2 ms）**，外触发源固定为 **CH2（`NEG`, `0.4 V`）**：
 
-```matlab
+```powershell
+& $MATLAB -batch @"
 rvRoot = getenv('RV_ROOT');
 sessionDir = getenv('SESSION');
 run(fullfile(rvRoot, 'startup_project.m'));
 
-% 6.1 采集匹配滤波拍频 / RV 监视波形
+% 7.1 采集匹配滤波拍频 / RV 监视波形
 hilCfg = hil_default_config();
 hilCfg.dso.address = 'TCPIP0::192.168.1.100::inst0::INSTR';
 enableSaveCapture  = true;
 captureSavePath    = fullfile(sessionDir, 'dso_capture_beat.mat');
 run(fullfile(rvRoot, 'code', 'hil_run_dso_rx.m'));
 
-% 6.2 评估 RV 测距测速与 ISAR 拍频频谱（支持 rxChain = "both" / "rv_only" / "isar_only"）
+% 7.2 评估 RV 测距测速与 ISAR 拍频频谱（rxChain 可选 'both' / 'rv_only' / 'isar_only'）
 captureMatPath = captureSavePath;
-rxChain        = "both";
+rxChain        = 'both';
 doAssess       = true;
-doPlot         = true;
+doPlot         = false;
 enableSave     = true;
 run(fullfile(rvRoot, 'code', 'hil_run_process_assess.m'));
-
-% 6.3 单独核查 .1 本振逐 PRI 时延精度（如在 CH1 直接观测本振包络）
-sourceMode = "dso_live";
-run(fullfile(rvRoot, 'code', 'hil_run_lo_delay_eval.m'));
+"@
 ```
 
+> **快速无头 SCPI 参考**：如需像 12-08 联调一样在闭环采 HRRP 的同时自动抓取 `scope_ch1_pri0_500M.mat`、`scope_ch1_32ms_200M.mat` 与 `scope_ch3_rv_500M.mat`，可直接参考服务器上的 `M:\FPGAProj\lms\run_exp1_rcs10_capture.py`（其中完整封装了 `ScopeSCPI` 类与 `CH1/CH2/CH3` 采集配置）。
+
 **合格判据**：
-- 32 个 ISAR 脉冲无缺失（`32/32` 均有明显拍频主峰，SNR ≥ 25 dB）；
-- 模式 A 下，全部 32 个脉冲的偶/奇目标拍频均锁定在 **20 MHz / 45 MHz**（允许由 `.1` 整数 tick 步进带来的缓慢线性残余漂移，须在 `.2` VIO `-rcmc_radius` 覆盖范围内）。
+- `CH1` 32 个 ISAR 脉冲完整无缺失（`32/32` 均有清晰主峰，SNR ≥ 25 dB）；
+- 模式 A 下，32 个脉冲的偶/奇目标拍频锁定在 **20 MHz / 45 MHz**（整数 400 MHz tick 步进引起的残余线性漂移须落在 `.2` VIO `-rcmc_radius` 覆盖范围内）。
 
 ---
 
-## 步骤 7：启动网口通信、参数下发与 HRRP-UDP 矩阵采集
+## 第 8 节：启动网口通信、参数下发与 HRRP-UDP 矩阵采集
 
-在 AMD 服务器上打开**两个 PowerShell 窗口**：
+通过 SSH 操作时，建议在本地打开 **两个 SSH → PowerShell 窗口**（均先执行第 1.2 节的环境初始化，并确保 `$env:SESSION` 指向**同一个目录**），或者在同一个窗口用 `Start-Process` 将接收器放后台。
 
-### 窗口 1：启动 HRRP 10GbE 接收与落盘（端口 `12001`）
+### 窗口 1：启动 HRRP 10GbE 无头接收与落盘（端口 `12001`）
 
 ```powershell
-# 实时接收并保存 cpi_*.bin 与 hrrp_frames.jsonl（兼容后续多帧 MD_ZT 入口）
-python "$env:FPGA_ROOT\repo\script\hrrp_realtime_isar_viewer.py" `
+# SSH 下使用 --no-gui（可选加 --save-png 同步导出成像预览图，或 --max-frames N 采满自动退出）
+& $PY "$env:FPGA_ROOT\repo\script\hrrp_realtime_isar_viewer.py" `
     --bind 192.168.10.100 --port 12001 --peer 192.168.10.2 --board 2 `
-    --output "$env:SESSION"
-# （若无需实时窗口，也可直接用无头接收器：
-#  python "$env:FPGA_ROOT\repo\script\hrrp_udp_receive.py" --bind 192.168.10.100 --port 12001 --out "$env:SESSION\hrrp.bin"）
+    --no-gui --output "$env:SESSION"
+
+# （或使用精简无头接收器：
+# & $PY "$env:FPGA_ROOT\repo\script\hrrp_udp_receive.py" --bind 192.168.10.100 --port 12001 --peer 192.168.10.2 --board 2 --output "$env:SESSION"）
 ```
 
-### 窗口 2：启动 RV → HRRP + LO 参数外推转发中继（端口 `12002` 收 / `12000` 控 `.1`）
-
-- **模式 A（推荐新版：移动本振 `PUSH_MOTION(15)` + 固定 G5 `fixg5_d2`）**：
+### 窗口 2：启动 RV → HRRP + LO 参数外推转发中继（收 `12002` / 控 `.1` `12000`）
 
 ```powershell
-python "$env:FPGA_ROOT\repo\script\rv_hrrp_host_relay.py" `
+$LO_MODE = if ($HRRP_MODE -eq "A") { "step2x10" } else { "burst" }
+
+& $PY "$env:FPGA_ROOT\repo\script\rv_hrrp_host_relay.py" `
     --rv-bind 192.168.10.100 --rv-port 12002 --rv-peer 192.168.10.3 --rv-board 3 `
     --hrrp-host 192.168.10.2 --hrrp-port 5000 --hrrp-board 2 `
     --lo-host 192.168.10.1 --lo-port 5000 --lo-board 1 `
-    --lo-mode step2x10 --lo-pri-sec 0.001 `
+    --lo-mode $LO_MODE --lo-pri-sec 0.001 `
     --lo-bind 192.168.10.100 --lo-local-port 12000 `
     --range-offset-m -90 --lo-offset-us -0.095 `
     --lo-sync-status --lo-relock-first --lo-ack-timeout-ms 200 `
@@ -305,66 +608,69 @@ python "$env:FPGA_ROOT\repo\script\rv_hrrp_host_relay.py" `
     --output "$env:SESSION"
 ```
 
-- **模式 B（旧版兼容：固定本振 `PUSH_BURST(12)` + 移窗 G5 `dly_d3`）**：仅将 `--lo-mode step2x10` 改为 `--lo-mode burst`。
 - **多帧批处理外推**：将 `--dt-sec 0.0332` 替换为 `--epoch-schedule "$env:SESSION\epoch_schedule.json"`。
-
-> **B12 锁相说明**：`--lo-relock-first` 会在收到第 1 帧有效 RV 后自动执行 **`STOP(2) → CLEAR(3) → PUSH_MOTION(15) → ARM(4)`**（每步均验 ACK），确保 1.2 ms 静默窗严格对齐帧头，杜绝脉冲缺失；后续帧仅发 `PUSH_MOTION(15)`。
+- **单帧采集防过量**：可追加 `--max-frames 20`（采集 20 帧后自动退出），随后在窗口 1 按 `Ctrl+C` 停止接收。
+- **B12 锁相说明**：`--lo-relock-first` 在收到第 1 帧有效 RV 后自动执行 **`STOP(2) → CLEAR(3) → PUSH_MOTION(15) [或 PUSH_BURST(12)] → ARM(4)`**（每步验 ACK），确保 1.2 ms 静默窗严格对齐帧头，彻底避免末尾脉冲缺失；后续帧仅发 `PUSH_MOTION(15)` / `PUSH_BURST(12)`。
 
 ### （可选）抓取板内 ILA 阶段时延验证预算
 
 ```powershell
-# -immediate 立即抓取锁存的 8 组 64-bit 帧级时间戳（秒级完成，不超时）
-vivado -mode batch -source "$env:FPGA_ROOT\repo\script\hrrp_ila_export.tcl" -tclargs `
-    "$env:SESSION\ila_perf.csv" -device "*47DRHRRP0002A*" -immediate -ltx "$LTX_HRRP"
+& $VIVADO -mode batch -nolog -nojournal `
+    -source "$env:FPGA_ROOT\repo\script\hrrp_ila_export.tcl" `
+    -tclargs "$env:SESSION\ila_perf.csv" -device "*/47DRHRRP0002A/xczu47dr*" -immediate -ltx $LTX_HRRP
 
-python "$env:FPGA_ROOT\repo\script\hrrp_stage_timing.py" "$env:SESSION\ila_perf.csv" --out "$env:SESSION\ila_timing.csv"
+& $PY "$env:FPGA_ROOT\repo\script\hrrp_stage_timing.py" "$env:SESSION\ila_perf.csv" --out "$env:SESSION\ila_timing.csv"
 ```
 
 ---
 
-## 步骤 8：单帧 ISAR 成像与 MATLAB 理想参考评估
+## 第 9 节：单帧 ISAR 成像与 MATLAB 理想参考评估
 
-读取采集到的单帧 HRRP 矩阵（`32 × 1024 × N`），分别用 **特显点法（`VARIANCE_UNIT`，适合四散射点分辨率评估）** 或 **真值加速度模型补偿（`MODEL_CA`，适合 RCS 锥尖 0 多普勒偏移评估）** 成像并与 `RV_ISAR_Path` 理想仿真对比：
+读取落盘的单帧 HRRP-慢时间矩阵（`32 × 1024 × N`），支持 **特显点法（`VARIANCE_UNIT`，适合四散射点二维分辨率评估）** 与 **真值加速度模型补偿（`MODEL_CA`，适合 RCS 锥尖 0 多普勒偏移评估）**，并与 `RV_ISAR_Path` 理想仿真做二维归一化互相关（门禁 ≥ 0.95）：
 
-```matlab
+```powershell
+& $MATLAB -batch @"
 rvRoot   = getenv('RV_ROOT');
 fpgaRoot = getenv('FPGA_ROOT');
+sessDir  = getenv('SESSION');
 run(fullfile(rvRoot, 'startup_project.m'));
 addpath(fullfile(fpgaRoot, 'repo', 'script'));
 
-% 8.1 读取板卡回传的 HRRP-慢时间矩阵（以目标 0 为例）
-[iq, meta] = read_hrrp(fullfile(getenv('SESSION'), 'cpi_000001.bin')); % 32 x 1024 x N
+% 9.1 选取会话中最新一帧完整 cpi_*.bin
+bins = dir(fullfile(sessDir, 'cpi_*.bin'));
+assert(~isempty(bins), 'No cpi_*.bin found in SESSION');
+[iq, meta] = read_hrrp(fullfile(sessDir, bins(end).name));  % 32 x 1024 x N
 H_fpga = double(iq(:, :, 1));
 
-% 8.2 生成同参数 MATLAB 理想参考（模式 A 启用移动本振 + 固定 G5）
+% 9.2 生成同参数 MATLAB 理想参考（模式 A: 移动本振 + 固定 G5）
 simCfg = rv_isar_default_config();
 simCfg.targets.targetIndices                 = 1:numel(meta.targetId);
 simCfg.isar.Na                               = 32;
-simCfg.isar.postprocess.loTrackingMode       = "MOVING_QUANTIZED_400MHZ";
-simCfg.isar.postprocess.cropWindowMode       = "FIXED_FIRST_PULSE";
-simCfg.isar.postprocess.timeWindowMode       = "MOVING_PULSE";
-simCfg.isar.postprocess.rcmcSearchRadiusBins = 250;   % 与板端 VIO 一致
-simCfg.isar.postprocess.phaseCompensationMode = "VARIANCE_UNIT"; % RCS 锥尖偏移测试改 "MODEL_CA"
+simCfg.isar.postprocess.loTrackingMode       = 'MOVING_QUANTIZED_400MHZ'; % 模式 B 改 'STATIC_FIRST_PULSE'
+simCfg.isar.postprocess.cropWindowMode       = 'FIXED_FIRST_PULSE';       % 模式 B 改 'MOVING_VEL_CENTER'
+simCfg.isar.postprocess.timeWindowMode       = 'MOVING_PULSE';
+simCfg.isar.postprocess.rcmcSearchRadiusBins = 250;                       % 与板端 VIO 一致
+simCfg.isar.postprocess.phaseCompensationMode = 'VARIANCE_UNIT';          % RCS 锥尖偏移评估改 'MODEL_CA'
 refRes = rv_isar_run(simCfg);
 
-% 8.3 用相同后处理对板卡 HRRP 成像并计算二维相关度（门禁 >= 0.95）
+% 9.3 同后处理成像并计算去平移 2D NCC
 p = refRes.isar.scene.sharedParameters;
-H_comp = isarpath_phase_compensate(H_fpga, p);
+H_comp   = isarpath_phase_compensate(H_fpga, p);
 img_fpga = abs(isarpath_azimuth_fft(H_comp, p));
 img_ref  = abs(refRes.isar.post.image{1});
-
-% 去平移二维归一化互相关
 c2 = normxcorr2(img_ref, img_fpga);
-fprintf('Target 0 FPGA vs MATLAB max 2D NCC = %.4f\n', max(c2(:)));
+fprintf('Target 0 FPGA vs MATLAB max 2D NCC = %.4f (file=%s)\n', max(c2(:)), bins(end).name);
+"@
 ```
 
 ---
 
-## 步骤 9：多帧采集 → 距速拟合加速度 → 锥尖轨迹提取 → 微动识别
+## 第 10 节：多帧采集 → 距速拟合加速度 → 锥尖轨迹提取 → 微动识别
 
-当步骤 1（多帧 `epoch_schedule.json`）与步骤 7 采集到 **≥ 9 帧连续（或按物理历元分批的）`cpi_*.bin`** 以及同目录的 `rv_frames.csv`、`frame_manifest.jsonl`、`hrrp_frames.jsonl` 后，直接调用 `MD_ZT` 的多帧实测评估闭环：
+当第 5.3 节与第 8 节在 `$env:SESSION` 目录下采齐 **≥ 9 帧** `cpi_*.bin` 以及配套的 `rv_frames.csv`、`frame_manifest.jsonl`、`hrrp_frames.jsonl`、`epoch_schedule.json` 后，直接调用 `MD_ZT` 多帧实测评估闭环（支持无头 SSH 保存图和汇总结果）：
 
-```matlab
+```powershell
+& $MATLAB -batch @"
 rvRoot     = getenv('RV_ROOT');
 mdRoot     = getenv('MD_ROOT');
 sessionDir = getenv('SESSION');
@@ -372,45 +678,52 @@ run(fullfile(rvRoot, 'startup_project.m'));
 addpath(genpath(fullfile(mdRoot, 'functions')));
 
 evalOptions = struct();
-evalOptions.rcmcSearchRadiusBins = 250;       % 记录实板 VIO 半径（板端已对齐，不重复搬移）
-evalOptions.includeVarianceImage = true;      % 同时留存特显点法图像供人工核对
+evalOptions.rcmcSearchRadiusBins = 250;   % 记录实板 VIO 半径（板端已对齐，不重复搬移）
+evalOptions.includeVarianceImage = true;
 
-% 执行完整闭环：
-%  1. 跨帧关联 cpi_*.bin / hrrp_frames.jsonl / rv_frames.csv / epoch_schedule.json（支持目标换槽）
-%  2. 根据多帧 (t, R, V) 执行距离二次拟合（isar_ca_record_acceleration）与速度斜率拟合，求得加速度 aHat
-%  3. 以拟合加速度 aHat 做 MODEL_CA 相位补偿与方位向 FFT，得到每帧 ISAR 图像
+% 完整闭环：
+%  1. 跨帧关联 cpi_*.bin / hrrp_frames.jsonl / rv_frames.csv / epoch_schedule.json（兼容目标换槽）
+%  2. 根据多帧 (t, R, V) 距离二次拟合与速度斜率拟合估计加速度 aHat
+%  3. 以拟合加速度 aHat 执行 MODEL_CA 相位补偿与方位向 FFT
 %  4. 逐帧提取锥尖多普勒轨迹 tracksHz 与距离门 gateCenterBins
-%  5. 当有效帧数 >= 9 时自动调用 md_identify_tip_mode_batch 输出微动模式（H0 静止 / H1 进动 / H2 摆动 / H3 进动+摆动）与参数
+%  5. 有效帧数 >= 9 时自动调用 md_identify_tip_mode_batch 输出微动模式 (H0/H1/H2/H3) 与参数
 res = md_zt_eval_measured_session(sessionDir, evalOptions);
-
-% 查看汇总表（每目标：帧数、拟合加速度、速度斜率、距离拟合 RMS、微动模式与频率/锥角参数）
 disp(res.summaryTable);
+save(fullfile(sessionDir, 'md_zt_eval_result.mat'), 'res');
 
-% 查看目标 0 的逐帧锥尖轨迹与拟合记录
 t0 = res.targets(1);
-disp(t0.fitRecord);
-figure('Name', 'Cone-Tip Trajectory & Acceleration Fit');
-subplot(2,1,1); plot(t0.tFrames, t0.tracksHz, '-o', 'LineWidth', 1.5);
+fig = figure('Visible', 'off', 'Position', [100 100 900 600]);
+subplot(2,1,1); plot(t0.tFrames, t0.tracksHz, '-o', 'LineWidth', 1.5); grid on;
 xlabel('Slow Time (s)'); ylabel('Cone-Tip Doppler (Hz)');
 title(sprintf('Target 0: Mode=%s, aHat=%.2f m/s^2, fp=%.2f Hz', ...
-      t0.identification.model, t0.aHat, res.summaryTable.fpHz(1))); grid on;
-subplot(2,1,2); plot(t0.fitRecord.epochSec, t0.fitRecord.rangeM, 's-');
-xlabel('Epoch (s)'); ylabel('Measured Range (m)'); grid on;
+    string(t0.identification.model), t0.aHat, res.summaryTable.fpHz(1)));
+subplot(2,1,2); plot(t0.fitRecord.epochSec, t0.fitRecord.rangeM, 's-', 'LineWidth', 1.5); grid on;
+xlabel('Epoch (s)'); ylabel('Measured Range (m)');
+exportgraphics(fig, fullfile(sessionDir, 'target0_tip_track_and_accel.png'), 'Resolution', 200);
+fprintf('MD_ZT_SESSION_EVAL_DONE\n');
+"@
 ```
 
-> **适配边界提示（新版移动本振 + 固定 G5 多帧后处理）**：
-> - 当前 `md_zt_eval_measured_session.m` 已完成对 `hrrp_realtime_isar_viewer.py` / 独立 `hrrp_udp_receive.py` 归档索引与 `rcmcSearchRadiusBins` 元数据的兼容；
-> - 在 `MODEL_CA` 逐帧相位重建中，若使用新版 `step2x10` + 固定 G5 实采数据，请将 `frame_manifest.jsonl` 中每帧的 `lo_init_ticks_10 / lo_step_ticks_10` 展开为 32 行 `loStartSecPerPulse` 并设置 `p.cropWindowMode = "FIXED_FIRST_PULSE"` 传入 `isarpath_prior_phase`（`RV_ISAR_Path` 已完整支持该接口）；若场景中锥底散射点强于锥尖，需在 `extract_peak` 中限定相对锥尖的距离门窗（参考 `MD_ZT/functions/md_track_extract_tip.m`）以避免轨迹跳至尾点。
+> **新版移动本振 + 固定 G5 多帧后处理提示**：
+> - `md_zt_eval_measured_session.m` 已兼容 `hrrp_realtime_isar_viewer.py` / `hrrp_udp_receive.py` 的帧索引归档与 `rcmcSearchRadiusBins` 元数据；
+> - 如在模式 A（`step2x10` + 固定 G5）下需精确扣除 400 MHz 整数 tick 量化相位，可将 `frame_manifest.jsonl` 中每帧的 `lo_init_ticks_10 / lo_step_ticks_10` 展开为 32 行 `loStartSecPerPulse` 并设 `p.cropWindowMode = "FIXED_FIRST_PULSE"` 传入 `isarpath_prior_phase`；若锥底散射强于锥尖，需限定相对锥尖的距离门窗（参考 `MD_ZT/functions/md_track_extract_tip.m`）防止轨迹跳至尾点。
 
 ---
 
-## 步骤 10：常见问题与排障速查
+## 第 11 节：全链路常见问题与排障速查
 
-| 现象 | 排查要点与处理 |
+| 阶段 / 现象 | 排查要点与处理 |
 | --- | --- |
-| `.1` 返回 `result=2 (BAD_LENGTH)` | 检查 `rv_hrrp_host_relay.py` 是否使用最新提交 `d0e5897`（`step2x10` 必须发 Opcode `15` `PUSH_MOTION`，92 B 载荷）；`burst` 模式发 Opcode `12`（1292 B）。 |
-| `.1` `sync_status` 报 `config_valid=0` | SD 卡冷启动后 PL 未装载配置，按步骤 4 执行一次 `BEGIN..COMMIT` 与 `SET_BURST`。 |
-| 示波器或 HRRP 出现末尾脉冲缺失（如 `p=22..31` 缺失） | `.1` 提前 `ARM` 导致 1.2 ms 静默窗错相落入 32 ms 采集段；启用 `--lo-relock-first` 重做 `STOP → CLEAR → PUSH_MOTION → ARM`。 |
-| `.2` 帧间隔变为 `66.4 ms`（隔帧丢弃） | 检查 `.2` 烧录的是否为 `dly_d3` 或 `fixg5_d2`（旧 `dly_d2` 存在 `delay_us=1200` 提前拦截 bug）。 |
-| `step2x10` 高速目标（如 `3468 m/s`）后半段脉冲未完全对齐 | 整数 400 MHz tick 步进在 31 脉冲内累积漂移约 `189 bin`，用 `hrrp_board_arm.tcl -rcmc_radius 250`（最高可设 `1024`）放宽 `.2` 板 G6 搜索半径即可。 |
-| `md_zt_eval_measured_session` 返回 `INSUFFICIENT_FRAMES` | 微动模式识别要求单目标至少 `9` 个有效历元帧，请检查 `allFrameEpochsSec` 帧数与 `cpi_*.bin` 完整性。 |
+| **SSH 报 `kex_exchange_identification: Connection closed`** | 本机 Mihomo/Clash TUN 拦截了服务器网段；排除 `183.173.108.0/22` 并用 `Find-NetRoute` 验证直出物理网卡。 |
+| **SSH 报 `Connection timed out`** | 服务器 `WLAN` 处于 `Public` 配置导致防火墙丢包；在服务器管理员 PowerShell 执行 `Set-NetConnectionProfile -InterfaceAlias "WLAN" -NetworkCategory Private`。 |
+| **SSH 下执行 `vivado` / `xsct` 报找不到命令或缺少 `zynqmp_utils.tcl`** | 服务器工具不在默认 SSH `PATH`；必须使用绝对路径 `M:\Xilinx\...\vivado.bat` / `xsct.bat` 并设置 `$env:XILINX_VITIS = "M:\Xilinx\Vitis\2020.2"`。 |
+| **`.3` 或 `.2` 烧录完 VIO 报 `DDR` 超时或无 ADC 数据** | 未经 `launch_count_ps_init.tcl` 完整执行 `FSBL + PS_INIT_ELF`，或在第 3 节误传了 `-program` 冲掉刚跑完的 PS 初始化。重跑第 2.2 / 2.3 节并确认 `COM11` / `COM21` 串口就绪日志。 |
+| **`.2` 配置 `-rcmc_radius 250` 报找不到 `probe_out11`** | 未绑定 `fixg5_d2` 配套 `.ltx`（`hrrp_board_arm.tcl` 无 `-program` 时默认回退到旧 `dly_d2.ltx`）。按第 3.2 节先 `device ... $LTX_HRRP ""` 绑定新 LTX 再调用 `::experiment_hw::hrrp`。 |
+| **`.1` 返回 `result=2 (BAD_LENGTH)`** | `step2x10` 必须发 Opcode `15`（`PUSH_MOTION`，92 B 载荷）；`burst` 发 Opcode `12`（1292 B）。核对服务器使用的是 `M:\FPGAProj\lms\47DR_ISAR_HRRP_UDP\repo\script\rv_hrrp_host_relay.py`（提交 `d0e5897` 及之后版本）。 |
+| **`.1` `sync_status` 报 `config_valid=0` 或 `12000` 端口被占用** | SD 卡冷启动后未跑第 4 节 MATLAB 装表；或 MATLAB 跑完未执行 `clear board` 导致 `12000` 仍被占用。 |
+| **示波器或 HRRP 末尾脉冲缺失（如 `p=22..31` 缺失）** | `.1` 提前 `ARM` 导致 1.2 ms 静默窗落入 32 ms 采集中段；确保开启 `--lo-relock-first`，在首帧 RV 到达时执行 `STOP → CLEAR → PUSH → ARM` 锁相。 |
+| **`.2` 帧间隔变为 `66.4 ms`（隔帧丢弃）** | 核对 `.2` 烧录的是 `fixg5_d2` 或 `dly_d3`（旧 `dly_d2` 存在 `delay_us=1200` 提前拦截问题）。 |
+| **`step2x10` 高速目标（如 `3468 m/s`）后半段脉冲未完全对齐** | 400 MHz 整数 tick 步进在 31 脉冲内累积漂移约 `189 bin`，用第 3.2 节将 `.2` 板 VIO `-rcmc_radius` 设为 `250`（最高 `1024`）即可完全吸收。 |
+| **示波器无触发或采错通道** | 核对 UXR 物理通道：`CH1` = `.2` 拍频监视、`CH2` = 帧同步触发（`NEG`, `0.4 V`）、`CH3` = `.3` RV 监视。 |
+| **`.3` 收不到有效目标或信噪比偏低** | 检查 `.3` DDMZM 偏压控制（`COM13` 运行 `ddmzm_bias_ctl.py start`）及 `.2` 手动偏压开关位置（切勿对 `COM23` 下发脚本命令）。 |
+| **`md_zt_eval_measured_session` 返回 `INSUFFICIENT_FRAMES`** | 微动模式识别要求单目标至少 `9` 个有效历元帧，请检查 `allFrameEpochsSec` 数量与 `cpi_*.bin` 完整性。 |
