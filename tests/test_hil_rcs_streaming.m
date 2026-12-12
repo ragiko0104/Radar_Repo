@@ -1,0 +1,258 @@
+function tests = test_hil_rcs_streaming
+%TEST_HIL_RCS_STREAMING 验证 64 GSa/s 流式 FEKO 实射频回波。
+%
+% 功能说明：
+%   用共享工作簿的逐发参考检查六段 RV、ISAR、跨块尾迹和多帧幅度；
+%   用单位散射表及独立点目标流验证带内增益和混排相干叠加。
+%
+% 输入参数：
+%   无。通过 runtests('tests/test_hil_rcs_streaming.m') 离线运行。
+%
+% 输出参数：
+%   tests - matlab.unittest.FunctionTest 数组。
+tests = functiontests(localfunctions);
+end
+
+function setupOnce(tc)
+%SETUPONCE 加载项目及只读公共库，套件结束时恢复搜索路径。
+tc.addTeardown(@path,path);
+run(fullfile(fileparts(fileparts(mfilename('fullpath'))),'startup_project.m'));
+end
+
+function test_workbook_reference_and_chunk_boundaries(tc)
+%TEST_WORKBOOK_REFERENCE_AND_CHUNK_BOUNDARIES 检查真实工作簿的逐点精度和跨块尾迹。
+cfg = compact_config();
+scene = rv_isar_build_scene(cfg.simCfg);
+tc.assertTrue(endsWith(scene.targets.metadata.rcs.dataset.sourcePath,'RCS_data.xlsx'));
+tc.assertEqual(scene.targets.metadata.rcs.rfSampleRateHz,50e9);
+fs = cfg.tx.fsAwgHz;
+opts.sceneOptions.tauTxSec = 513.25/fs;
+small = hil_stream_composite_rf(scene,cfg,opts);
+[ref,starts,stops] = composite_reference(scene,cfg,opts.sceneOptions.tauTxSec);
+x = collect(small);
+tc.assertEqual(small.plan.fsAwgHz,64e9);
+tc.verifyLessThan(starts(1),0);  % 首帧左端截断，其他 RV 子段须保留负时标前沿
+tc.verifyGreaterThan(stops(1),starts(2)); % 相邻两段尾迹确实重叠
+tc.verifyEqual(small.peakScale,max(abs(ref))*cfg.tx.peakHeadroom,'RelTol',2e-7);
+raw = x*small.peakScale;
+rvEnd = small.plan.frames.isarOffsetSamples(1);
+rvErr = max(abs(raw(1:rvEnd)-ref(1:rvEnd)));
+isarErr = max(abs(raw(rvEnd+1:end)-ref(rvEnd+1:end)));
+tc.verifyLessThan(rvErr,2e-7*max(abs(ref(1:rvEnd))));
+tc.verifyLessThan(isarErr,2e-7*max(abs(ref(rvEnd+1:end))));
+cfg.tx.chunkSamples = 65536;
+large = hil_stream_composite_rf(scene,cfg,opts);
+tc.verifyEqual(large.numChunks,1);
+tc.verifyEqual(large.peakScale,small.peakScale);
+largeWave = collect(large);
+tc.verifyEqual(largeWave,x);
+fprintf('FEKO 64 GSa/s: %d samples, %d chunks, 1280 taps, max RF errors RV %.3g / ISAR %.3g, chunk difference %.3g.\n', ...
+    numel(x),small.numChunks,rvErr,isarErr,max(abs(largeWave-x)));
+end
+
+function test_two_frame_peak_modes(tc)
+%TEST_TWO_FRAME_PEAK_MODES 对照两帧物理参考检查两种归一化的裕量。
+cfg = compact_config();
+cfg.tx.frameEpochsSec = [0.4e-6,3.2e-6];
+cfg.tx.peakHeadroom = 1.125;
+cfg.simCfg.isar.echoMode = "stopAndGo";
+scene = rv_isar_build_scene(cfg.simCfg);
+% 保留工作簿的复频响与角度变化，放大散射系数以暴露误用四点骨架的峰值上界。
+ds = scene.targets.metadata.rcs.dataset;
+scene.targets.metadata.rcs.dataset.gainTheta = 1000 * ds.gainTheta;
+[ref,~,~] = composite_reference(scene,cfg,0);
+tc.assertGreaterThan(max(abs(ref)),4);
+for mode = ["exactScan","marginEstimate"]
+    cfg.tx.normalizationMode = mode;
+    s = hil_stream_composite_rf(scene,cfg);
+    x = collect(s);
+    tc.verifyEqual(s.frameEpochsSec,cfg.tx.frameEpochsSec(:));
+    tc.verifyEqual(x*s.peakScale,ref,'AbsTol',2e-7*max(abs(ref)));
+    tc.verifyLessThanOrEqual(max(abs(x)),1/cfg.tx.peakHeadroom + 4*eps);
+    tc.verifyEqual(x(s.plan.validSamplesAwg+1:end),zeros(s.plan.paddingSamplesAwg,1));
+    if mode == "exactScan"
+        tc.verifyEqual(max(abs(x)),1/cfg.tx.peakHeadroom,'AbsTol',4*eps);
+    end
+    fprintf('FEKO 2 frames %s: peakScale %.9g, normalized peak %.9g.\n', ...
+        mode,s.peakScale,max(abs(x)));
+end
+end
+
+function test_batch_mock_payload(tc)
+%TEST_BATCH_MOCK_PAYLOAD 对比双帧批次和单帧尾批的完整模拟上传载荷。
+hilCfg = compact_config();
+hilCfg.tx.chunkSamples = 1024;
+hilCfg.awg.markerPulseWidthSec = 9/hilCfg.tx.fsAwgHz;
+allFrameEpochsSec = [0.4e-6,1.5e-6,3.2e-6];
+folder = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+sessionDir = folder.Folder; %#ok<NASGU>
+framesPerBatch = 2; %#ok<NASGU>
+batchIndex = "all"; %#ok<NASGU>
+hil_run_multiframe_batch_tx;
+tc.verifyEqual(multiframeTxResult.batchTable.numFrames,[2;1]);
+scene = rv_isar_build_scene(hilCfg.simCfg);
+for b = 1:2
+    rows = multiframeTxResult.batchTable(b,:);
+    hilCfg.tx.frameEpochsSec = allFrameEpochsSec(rows.firstFrame:rows.lastFrame);
+    ref = composite_reference(scene,hilCfg,0);
+    upload = multiframeTxResult.uploads{b};
+    tc.verifyEqual(upload.peakScale,hilCfg.tx.peakHeadroom*max(abs(ref)),'RelTol',2e-7);
+    plan = hil_plan_waveforms(scene,hilCfg);
+    words = hil_build_marker_chunk(ref/upload.peakScale,0,plan,hilCfg);
+    tc.verifyEqual(upload.mockSnapshot.segmentBytes,typecast(words(:),'uint8'));
+end
+end
+
+function test_unit_gain_point(tc)
+%TEST_UNIT_GAIN_POINT 检查单位散射表对带内理想点回波的增益及相位。
+cfg = compact_config();
+cfg.simCfg.targets.v_Mach = 0;
+cfg.simCfg.targets.R0 = 384*cfg.simCfg.constants.c/(2*cfg.tx.fsAwgHz);
+cfg.simCfg.rv.Tr = 80e-9;
+cfg.simCfg.rv.T_space = 24e-9;
+cfg.simCfg.rv.T = 640e-9;
+cfg.simCfg.rv.Ta = cfg.simCfg.rv.T;
+cfg.simCfg.isar.Tr = cfg.simCfg.rv.Tr;
+cfg.simCfg.isar.T = 140e-9;
+cfg.simCfg.isar.Ta = cfg.simCfg.isar.T;
+cfg.tx.chunkSamples = 8192;
+cfg.simCfg.scatterer.overrides.dataset = struct('frequencyHz',(12e9:50e6:18e9).', ...
+    'phiDeg',[0,180],'gain',ones(121,2));
+unit = hil_stream_composite_rf(rv_isar_build_scene(cfg.simCfg),cfg);
+cfg.simCfg.scatterer.modelTypes = @scatterermodel.configs.cfg_ideal_point;
+cfg.simCfg.scatterer.overrides = struct();
+point = hil_stream_composite_rf(rv_isar_build_scene(cfg.simCfg),cfg);
+y = collect(unit)*unit.peakScale;
+p = collect(point)*point.peakScale;
+% 有限散射频带使矩形门两端出现振铃。在距两端各半个 FIR 以上逐点比较。
+width = round(cfg.simCfg.rv.Tr*cfg.tx.fsAwgHz);
+bins = (641:width-640).' + 384 + point.plan.pulses.offsetSamples.';
+diff = y(bins)-p(bins);
+rmsError = vecnorm(diff)./vecnorm(p(bins));
+tc.verifyLessThan(max(rmsError),0.008);
+fprintf('Unit-gain in-band relative RMS: RV %.3g, ISAR %.3g.\n', ...
+    max(rmsError(1:6)),max(rmsError(7:end)));
+end
+
+function test_mixed_order_and_coherent_amplitude(tc)
+%TEST_MIXED_ORDER_AND_COHERENT_AMPLITUDE 检查两种排列的逐脉冲相干幅度。
+cfg = compact_config();
+cfg.tx.chunkSamples = 1024;
+cfg.simCfg.targets.targetIndices = [1 2];
+cfg.simCfg.targets.R0 = [1;1.003];
+cfg.simCfg.targets.v_Mach = [0;0];
+cfg.simCfg.targets.a_g = [0;0];
+cfg.simCfg.scatterer.modelTypes = {@scatterermodel.configs.cfg_ideal_point;"rcs"};
+amp = [1,-1i,0,1,2,0,1,-1; 2i,3,1,0,-1,1,2,-1i];
+scene = rv_isar_build_scene(cfg.simCfg);
+s = hil_stream_composite_rf(scene,cfg,struct('targetAmplitude',amp));
+raw = collect(s)*s.peakScale;
+reference = zeros(size(raw));
+for m = 1:2
+    singleCfg = cfg.simCfg;
+    singleCfg.targets.targetIndices = m;
+    singleCfg.scatterer.modelTypes = cfg.simCfg.scatterer.modelTypes{m};
+    one = hil_stream_composite_rf(rv_isar_build_scene(singleCfg),cfg,struct('targetAmplitude',amp(m,:)));
+    reference = reference + collect(one)*one.peakScale;
+end
+tc.verifyEqual(raw,reference,'AbsTol',1e-13);
+cfg.simCfg.targets.targetIndices = [2 1];
+cfg.simCfg.scatterer.modelTypes = flipud(cfg.simCfg.scatterer.modelTypes);
+cfg.tx.normalizationMode = "marginEstimate";
+s = hil_stream_composite_rf(rv_isar_build_scene(cfg.simCfg),cfg,struct('targetAmplitude',flipud(amp)));
+x = collect(s);
+tc.verifyLessThanOrEqual(max(abs(x)),1);
+tc.verifyEqual(x*s.peakScale,reference,'AbsTol',1e-13);
+fprintf('Mixed point/FEKO: max RF error %.3g, reversed order %.3g.\n', ...
+    max(abs(raw-reference)),max(abs(x*s.peakScale-reference)));
+end
+
+function cfg = compact_config()
+%COMPACT_CONFIG 创建 64 GSa/s、单目标、短脉宽的离线台架配置。
+cfg = hil_default_config();
+fs = cfg.tx.fsAwgHz;
+cfg.awg.useMock = true;
+cfg.dso.useMock = true;
+cfg.tx.waveformType = "composite_rf";
+cfg.tx.chunkSamples = 256;
+cfg.tx.frameEpochsSec = 0.4e-6;
+cfg.tx.rvIsarGapSec = 768/fs;
+cfg.tx.interFrameGapSec = 973/fs;
+cfg.simCfg.targets.targetIndices = 1;
+cfg.simCfg.targets.R0 = 1;
+cfg.simCfg.targets.v_Mach = 4/cfg.simCfg.constants.Mach;
+cfg.simCfg.targets.a_g = 0;
+cfg.simCfg.scatterer.modelTypes = "rcs_cone";
+cfg.simCfg.rv.fc = 15e9;
+cfg.simCfg.rv.Na = 1;
+cfg.simCfg.rv.Tr = 1280/fs;
+cfg.simCfg.rv.T_space = 256.25/fs;
+cfg.simCfg.rv.T = 12000/fs;
+cfg.simCfg.rv.Ta = 12800/fs;
+cfg.simCfg.isar.Na = 2;
+cfg.simCfg.isar.Tr = 2048/fs;
+cfg.simCfg.isar.T = 5000/fs;
+cfg.simCfg.isar.Ta = 5300/fs;
+cfg.simCfg.isar.fL = 13e9;
+cfg.simCfg.isar.fH = 17e9;
+cfg.simCfg.isar.frequencyBiasHz = 0;
+cfg.simCfg.isar.omegaBody_B = [0,0,30000];
+end
+
+function x = collect(stream)
+%COLLECT 逆序读取分块流并按绝对偏移拼接 double 列向量。
+x = zeros(stream.plan.totalSamplesAwg,1);
+for k = stream.numChunks:-1:1
+    [v,offset,len] = stream.getChunk(k);
+    assert(offset == (k-1)*stream.plan.chunkSamples && mod(len,256)==0 && ...
+        isequal(size(v),[len,1]) && isreal(v) && isa(v,'double'));
+    x(offset+1:offset+len) = v;
+end
+end
+
+function [ref,starts,stops] = composite_reference(scene,cfg,tauTx)
+%COMPOSITE_REFERENCE 独立枚举六段 RV 和 ISAR 发射，在整段记录上叠加回波。
+% 输入参数：scene、cfg 为单目标场景和 HIL 配置，tauTx 为 ISAR 发射偏移 (s)。
+% 输出参数：ref 为未归一化实射频列向量，starts、stops 为分量数×帧数的零基支撑。
+fs = cfg.tx.fsAwgHz;
+rv = rvpath_derive_waveform(scene.cfgRV);
+s = scene.cfgISAR;
+target = isar_apply_micro_motion(scene.targets,s);
+isarStart = rv.Na*rv.Ta + cfg.tx.rvIsarGapSec;
+frameWidth = isarStart + s.Na*s.Ta;
+epochs = cfg.tx.frameEpochsSec;
+n = round((numel(epochs)*frameWidth + (numel(epochs)-1)*cfg.tx.interFrameGapSec)*fs);
+ref = zeros(ceil(n/256)*256,1);
+txLocal = [rv.delta_tau, isarStart+(0:s.Na-1)*s.Ta+tauTx];
+epochLocal = [rv.delta_tau, isarStart+(0:s.Na-1)*s.Ta];
+width = [repmat(rv.Tr,1,6),repmat(s.Tr,1,s.Na)];
+f0 = [rv.fc+rv.f0_v,repmat(s.fL,1,s.Na)];
+f1 = [rv.fc+rv.f1_v,repmat(s.fH,1,s.Na)];
+starts = zeros(numel(txLocal),numel(epochs));
+stops = starts;
+for frame = 1:numel(epochs)
+    frameOffset = round((frame-1)*(frameWidth+cfg.tx.interFrameGapSec)*fs);
+    for j = 1:numel(txLocal)
+        [gain,motion] = rcs_eval_aspect_gain(target,scene.radarState,epochs(frame)+epochLocal(j));
+        motion.cMps = scene.constants.c;
+        req = struct('fsHz',fs,'pulseWidthSec',width(j),'f0Hz',f0(j),'f1Hz',f1(j));
+        % 夹具中所有发射时刻都在 1/4 AWG 栅格上，以精确整数构造参考时标。
+        quarter = round(4*txLocal(j)*fs);
+        firstTx = ceil(quarter/4);
+        if mod(quarter,4) ~= 0
+            t = ((firstTx:firstTx+round(width(j)*fs)-1).'-quarter/4)/fs;
+            req.txPulse = cos(2*pi*(f0(j)*t + (f1(j)-f0(j))/(2*width(j))*t.^2));
+        end
+        model = target.metadata.rcs.intraPulseModel;
+        if j>6 && s.echoMode=="stopAndGo", model = "FROZEN"; end
+        opts = struct('ReturnSparsePulses',true,'IntraPulseModel',model);
+        [e,info] = radar.echo_generate_rcs_lfm(target.metadata.rcs.dataset.frequencyHz,gain,motion,req,opts);
+        assert(info.tapCount==1280);
+        idx = frameOffset + firstTx + (info.firstSample:info.lastSample).';
+        valid = idx>=1 & idx<=n;
+        ref(idx(valid)) = ref(idx(valid)) + double(e.pulses{1}(valid));
+        starts(j,frame) = idx(1)-1;
+        stops(j,frame) = idx(end)-1;
+    end
+end
+end

@@ -1,0 +1,218 @@
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+
+function Write-BenchText {
+    param([string]$Path, [string]$Text)
+    [IO.File]::WriteAllText($Path, $Text, $utf8)
+}
+
+function Get-BenchPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw 'Empty path' }
+    # File-system paths also work on a development host without drive M:.
+    if (![IO.Path]::IsPathRooted($Path)) { $Path = [IO.Path]::Combine($PWD.Path, $Path) }
+    [IO.Path]::GetFullPath($Path).TrimEnd('\')
+}
+
+function Assert-BenchComSafe {
+    param([string]$Com, [ValidateSet('bias','uart')][string]$Purpose = 'bias')
+    if ($Com -match 'COM0*23') { throw 'COM23 is manual only. Access forbidden.' }
+    if (($Purpose -eq 'bias' -and $Com -ne 'COM13') -or
+        ($Purpose -eq 'uart' -and $Com -notin @('COM11','COM21'))) {
+        throw "Unsafe $Purpose port: $Com"
+    }
+}
+
+function Import-BenchProfile {
+    param([string]$Path = "$PSScriptRoot\..\profiles\amd495_default.psd1")
+    $p = Import-PowerShellDataFile -LiteralPath $Path
+    Assert-BenchComSafe $p.BiasCom
+    if ($p.ForbiddenBiasCom -ne 'COM23' -or $p.BiasBaud -ne 9600 -or $p.UartBaud -ne 115200) {
+        throw 'Invalid fixed COM mapping'
+    }
+    # Only these two physical cables are allowed. No wildcard from a profile.
+    foreach ($name in 'Count','Hrrp') {
+        $b = $p[$name]
+        Assert-BenchComSafe $b.Uart uart
+        $binding = "$($b.BoardId)/$($b.Ip)/$($b.JtagSn)/$($b.Uart)"
+        $expected = @{Count='3/192.168.10.3/47DRCOUNT001/COM11'; Hrrp='2/192.168.10.2/47DRHRRP0002/COM21'}
+        if ($binding -cne $expected[$name]) { throw "Unsafe JTAG mapping: $binding" }
+    }
+    if ($p.Dds.BoardId -ne 1 -or $p.Dds.Ip -ne '192.168.10.1' -or $p.Dds.ContainsKey('JtagSn')) {
+        throw 'DDS .1 is SD only. JTAG forbidden.'
+    }
+    $p
+}
+
+function Resolve-BenchModeConfig {
+    param([hashtable]$Profile, [string]$Mode = $Profile.DefaultMode)
+    if ($Mode -notin 'A','B') { throw 'Mode must be A or B' }
+    $mode = $mode.ToUpperInvariant()
+    $cfg = $Profile.Modes[$mode].Clone()
+    $cfg.Mode = $mode
+    $export = "$($Profile.FpgaRoot)\exports\$($cfg.ExportDir)"
+    $init = "$($Profile.FpgaRoot)\exports\$($cfg.InitDir)"
+    $cfg.Bit = "$export\$($cfg.ImageBase).bit"
+    $cfg.Ltx = "$export\$($cfg.ImageBase).ltx"
+    $cfg.Xsa = "$export\$($cfg.XsaName)"
+    $cfg.Fsbl = "$init\$($cfg.FsblName)"
+    $cfg.Elf = "$init\$($cfg.ElfName)"
+    if ($cfg.PassRcmcRadius -ne ($mode -eq 'A')) { throw 'Invalid radius policy' }
+    $cfg
+}
+
+function Assert-BenchArchiveSafe {
+    param([string]$Session)
+    $dir = [IO.DirectoryInfo]::new((Get-BenchPath $Session))
+    while ($null -ne $dir) {
+        if ($dir.Name.TrimEnd(' ','.') -eq 'session_live_fixg5' -or
+            ($dir.Exists -and ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+            throw "Protected archive or junction: $dir"
+        }
+        $dir = $dir.Parent
+    }
+}
+
+function Assert-BenchSessionWritable {
+    param([string]$Session)
+    Assert-BenchArchiveSafe $Session
+    foreach ($name in 'rv_frames.jsonl','frame_manifest.jsonl','rv_frames.csv','lo_delays_us.csv') {
+        if ([IO.File]::Exists("$Session\$name")) { throw "Existing capture log: $Session\$name" }
+    }
+}
+
+function Read-BenchSessionMeta {
+    param([string]$Session)
+    [IO.File]::ReadAllText("$Session\session_meta.json", $utf8) | ConvertFrom-Json
+}
+
+function Save-BenchSessionMeta {
+    param([string]$Session, $Meta)
+    Assert-BenchArchiveSafe $Session
+    Write-BenchText "$Session\session_meta.json" (ConvertTo-Json -InputObject $Meta -Depth 12)
+}
+
+function New-BenchSession {
+    param([string]$SessionRoot, [ValidateSet('A','B')][string]$Mode = 'A',
+          [string]$Tag, [string]$Profile, [switch]$DryRun)
+    if ($Tag -and $Tag -notmatch '^[\p{L}\p{N}_-]{1,64}$') { throw 'Invalid session tag' }
+    $root = Get-BenchPath $SessionRoot
+    $dir = "$root\session_$(Get-Date -Format yyyyMMdd_HHmmssfff)_$([guid]::NewGuid().ToString('N').Substring(0,8))"
+    if ($Tag) { $dir += "_$Tag" }
+    Assert-BenchSessionWritable $dir
+    $meta = [ordered]@{session=$dir; mode=$Mode.ToUpperInvariant(); tag=$Tag; profile=$Profile
+                       created_utc=[datetime]::UtcNow.ToString('o')}
+    if (!$DryRun) {
+        [void][IO.Directory]::CreateDirectory("$dir\logs")
+        Save-BenchSessionMeta $dir $meta
+        Write-BenchText "$root\.current_session" $dir
+    }
+    $dir
+}
+
+function Resolve-BenchSession {
+    param([string]$Session, [string]$SessionRoot, [switch]$DryRun)
+    if (!$Session) {
+        $pointer = "$(Get-BenchPath $SessionRoot)\.current_session"
+        if ([IO.File]::Exists($pointer)) { $Session = [IO.File]::ReadAllText($pointer,$utf8).Trim() }
+        elseif ($DryRun) { $Session = "$SessionRoot\session_preview" }
+        else { throw 'Run init first or specify -Session' }
+    }
+    $dir = Get-BenchPath $Session
+    if (!$DryRun -and ![IO.Directory]::Exists($dir)) { throw "Missing session: $dir" }
+    $dir
+}
+
+function Get-BenchBoardArguments {
+    param([hashtable]$Profile, [hashtable]$Config, [ValidateSet('count','hrrp')][string]$Target,
+          [ValidateSet('boot','arm','ila')][string]$Command, [hashtable]$Options)
+    $b = $Profile[$Target]
+    $sn = $b.JtagSn + 'A'
+    $root = $Profile.CountRoot
+    if ($Command -eq 'boot') {
+        $image = $Config
+        if ($Target -eq 'count') {
+            $image = @{Bit="$root\myrftest_udp_vio_v1.bit"; Xsa="$root\myrftest_udp_vio_v1.xsa"
+                       Fsbl="$root\count_rvudp_vio_fsbl.elf"; Elf="$root\count_rvudp_vio_init.elf"}
+        }
+        return @("$root\launch_count_ps_init.tcl",'-cable',"*$sn*",'-bit',$image.Bit,
+                 '-xsa',$image.Xsa,'-fsbl',$image.Fsbl,'-elf',$image.Elf)
+    }
+    $scriptDir = "$($Profile.FpgaRoot)\repo\script"
+    $cmd = @('-mode','batch','-nolog','-nojournal','-source')
+    $device = "*/$sn/xczu47dr*"
+    if ($Command -eq 'ila') {
+        $cmd += @("$scriptDir\hrrp_ila_export.tcl",'-tclargs',$Options.Csv,'-device',$device,
+                  '-ltx',$Config.Ltx,'-timeout_sec',$Options.TimeoutSec)
+        if ($Options.Immediate) { $cmd += '-immediate' }
+        return $cmd
+    }
+    $cmd += @("$scriptDir\$($Target)_board_arm.tcl",'-tclargs','-device',$device)
+    if ($Target -eq 'hrrp') { $cmd += @('-ltx',$Config.Ltx) }
+    if ($Options.StatusOnly) { return $cmd + '-status_only' }
+    $cmd += @('-local_mac',$b.Mac,'-local_ip',$b.Ip,'-peer_ip',$Profile.HostIp,
+              '-local_port',$b.Port,'-peer_port',$b.HostPort,'-board_id',$b.BoardId)
+    if ($Target -eq 'count') { return $cmd + @('-samples',$Options.Samples,'-run_enable',1) }
+    $cmd += @('-delay_us',$Options.DelayUs,'-host_params',1,'-mode','continuous','-clear_sticky',1)
+    if ($Config.PassRcmcRadius) { $cmd += @('-rcmc_radius',$Options.RcmcRadius) }
+    $cmd
+}
+
+function Get-BenchRelayArguments {
+    param([hashtable]$Profile, [hashtable]$Config, [string]$OutputDir, [hashtable]$Options)
+    $p = $Profile
+    $cmd = @("$($p.FpgaRoot)\repo\script\rv_hrrp_host_relay.py",
+        '--rv-bind',$p.HostIp,'--rv-port',$p.Count.HostPort,'--rv-peer',$p.Count.Ip,'--rv-board',$p.Count.BoardId,
+        '--hrrp-host',$p.Hrrp.Ip,'--hrrp-port',$p.Hrrp.Port,'--hrrp-board',$p.Hrrp.BoardId,
+        '--lo-host',$p.Dds.Ip,'--lo-port',$p.Dds.Port,'--lo-board',$p.Dds.BoardId,
+        '--lo-mode',$Config.RelayLoMode,'--lo-pri-sec',"$($p.LoPriSec)",
+        '--lo-bind',$p.HostIp,'--lo-local-port',$p.Dds.HostPort,
+        '--range-offset-m',"$($Options.RangeOffsetM)",'--lo-offset-us',"$($Options.LoOffsetUs)",'--lo-relock-first')
+    if ($Options.Smoke) { $cmd += '--dry-run' }
+    else { $cmd += @('--lo-sync-status','--lo-ack-timeout-ms',$p.LoAckTimeoutMs) }
+    if ($Options.UseSchedule) { $cmd += @('--epoch-schedule',"$OutputDir\epoch_schedule.json") }
+    else { $cmd += @('--dt-sec',"$($Options.DtSec)") }
+    if ($Options.MaxFrames) { $cmd += @('--max-frames',$Options.MaxFrames) }
+    $cmd + @('--output',$OutputDir)
+}
+
+function Get-BenchMatlabArguments {
+    param([hashtable]$Profile, [string]$Session,
+          [ValidateSet('bench_config_dds','bench_uxr_capture','bench_eval_single_frame','bench_awg_tx','bench_eval_md_zt')][string]$Entry,
+          [hashtable]$Config, [switch]$DryRun)
+    $names = @{bench_config_dds='dds'; bench_uxr_capture='uxr'; bench_eval_single_frame='eval-single'
+               bench_awg_tx='awg'; bench_eval_md_zt='eval-md'}
+    $suffix = $names[$Entry] + '_' + (Get-Date -Format yyyyMMdd_HHmmssfff) + '_' + [guid]::NewGuid().ToString('N').Substring(0,8)
+    $path = "$Session\logs\matlab_cfg_$suffix.json"
+    $paths = @([IO.Path]::GetFullPath("$PSScriptRoot\..\matlab"))
+    $batch = ''
+    if ($Entry -in 'bench_config_dds','bench_awg_tx') { $Config.resultJsonPath = "$Session\logs\result_$suffix.json" }
+    if ($Entry -eq 'bench_config_dds') {
+        $paths += @("$($Profile.DdsRoot)\MATLAB","$($Profile.DdsRoot)\MATLAB\reference")
+    } else {
+        $lib = $Profile.MatlabResearchLibRoot.Replace("'","''")
+        $rv = $Profile.RvRoot.Replace("'","''")
+        # Set the fallback only inside MATLAB. Each startup gives its local_config.m priority.
+        $batch = "if isfolder('$lib') || isempty(getenv('MATLAB_RESEARCH_LIB_ROOT')), setenv('MATLAB_RESEARCH_LIB_ROOT','$lib'); end; "
+        $batch += "run('$rv\startup_project.m'); "
+        if ($Entry -eq 'bench_eval_md_zt') {
+            $md = $Profile.MdRoot.Replace("'","''")
+            $batch += "setenv('RV_ISAR_PATH_ROOT','$rv'); run('$md\startup_project.m'); "
+        }
+        if ($Entry -eq 'bench_eval_single_frame') { $paths += "$($Profile.FpgaRoot)\repo\script" }
+    }
+    $quoted = foreach ($folder in $paths) { "'" + $folder.Replace("'","''") + "'" }
+    $batch += "addpath($($quoted -join ',')); "
+    $batch += "$Entry('$($path.Replace("'","''"))')"
+    $json = ConvertTo-Json -InputObject $Config -Depth 10 -Compress
+    Write-Host "MATLAB JSON $json"
+    if (!$DryRun) {
+        Assert-BenchArchiveSafe "$Session\logs"
+        [void][IO.Directory]::CreateDirectory("$Session\logs")
+        Write-BenchText $path $json
+    }
+    @('-batch',$batch)
+}
+
+Export-ModuleMember -Function *-Bench*

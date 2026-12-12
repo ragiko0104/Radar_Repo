@@ -5,6 +5,8 @@ function stream = hil_stream_isar_rf(scene, hilCfg, options)
 %   按各散射体的回波包络定位有效窗，只在当前块交集内查询低速率
 %   状态节点。斜距采用三次样条，复权重线性插值。stopAndGo 使用脉首
 %   状态。逐点的双程时延、闭区间脉宽门和 LFM 相位由公共库计算。
+%   FEKO 目标在 RV 子段发射时刻或 ISAR 脉首查询复散射表，按 AWG
+%   采样率合成稀疏实射频脉冲，按有符号支撑叠加卷积和时间缩放尾迹。
 %   exactScan 扫描各有效窗的并集，marginEstimate 使用相干幅度上界。
 %
 % 输入参数：
@@ -149,8 +151,17 @@ validateattributes(rf.c, {'double'}, {'scalar','positive','finite'});
 if any(~isfinite([rf.f0Hz;rf.f1Hz]) | abs([rf.f0Hz;rf.f1Hz]) >= fs/2)
     error('hil:RfNyquist', '射频端点须位于 AWG 的第一奈奎斯特区。');
 end
-if any(~rf.frozen) && any(~[rf.targets.supportsFastTimeExact])
+isRcs = arrayfun(@(t) isfield(t,'metadata') && isfield(t.metadata,'rcs') && ...
+    isfield(t.metadata.rcs,'enabled') && t.metadata.rcs.enabled, rf.targets);
+if any(~rf.frozen) && any(~[rf.targets(~isRcs).supportsFastTimeExact])
     error('hil:FastTimeModel', '所选目标不支持脉内连续状态查询。');
+end
+scanLength = 131072;
+if any(isRcs)
+    rf.readRcs = rcs_pulse_cache();
+    if ~isfield(rf,'aspectEpochSec'), rf.aspectEpochSec = rf.epochSec; end
+    % 每个连续交集内按目标扫描一次，避免长脉冲缓存淘汰后每 131072 点重算。
+    scanLength = plan.chunkSamples;
 end
 
 blocks = cell(plan.numChunks, 1);
@@ -163,20 +174,33 @@ for j = 1:nChirps
     for m = find(amp(:,p) ~= 0).'
         target = rf.targets(m);
         radarState = rf.radarState(j);
-        edges = echo_edges(rf, j, target, radarState);
-        % 外扩一个 AWG 点，最终门限由公共库逐点判定，含两端点。
-        first = max(recordFirst, floor(origin + edges(1)*fs) - 1);
-        last = min(recordLast, ceil(origin + edges(2)*fs) + 1);
+        w.rcs = [];
+        w.bound = 0;
+        w.amplitude = amp(m,p);
+        if isRcs(m)
+            [w.rcs, txFirst] = rcs_request(rf, j, m, w.amplitude);
+            w.amplitude = abs(w.amplitude);
+            [pulse, support] = rf.readRcs(w.rcs);
+            w.origin = txFirst + support.firstSample - 1;
+            first = max(0, w.origin);
+            last = min(plan.validSamplesAwg-1, txFirst + support.lastSample - 1);
+            % 单发实测绝对峰值含时间缩放插值，重叠各发取和即为安全上界。
+            w.bound = w.amplitude * double(max(abs(pulse)));
+        else
+            edges = echo_edges(rf, j, target, radarState);
+            % 外扩一个 AWG 点，最终门限由公共库逐点判定，含两端点。
+            first = max(recordFirst, floor(origin + edges(1)*fs) - 1);
+            last = min(recordLast, ceil(origin + edges(2)*fs) + 1);
+            w.origin = origin;
+        end
         if first > last, continue, end
         for k = floor(first/plan.chunkSamples)+1:floor(last/plan.chunkSamples)+1
             b = plan.chunks(k);
             w.first = max(first, b.offsetSamples);
             w.last = min(last, b.offsetSamples + b.lengthSamples - 1);
-            w.origin = origin;
             w.target = m;
             w.segment = j;
             w.epochSec = rf.epochSec(j);
-            w.amplitude = amp(m,p);
             w.f0Hz = rf.f0Hz(j);
             w.f1Hz = rf.f1Hz(j);
             w.echoOptions = struct('DeltaTauSec', rf.deltaSec(j), ...
@@ -211,8 +235,8 @@ for k = 1:numel(blocks)
         starts = first(newRun);
         stops = ends([newRun(2:end); true]);
         for r = 1:numel(starts)
-            for offset = starts(r):131072:stops(r)
-                x = render_windows(windows, offset, min(131072, stops(r)-offset+1), fs);
+            for offset = starts(r):scanLength:stops(r)
+                x = render_windows(windows, offset, min(scanLength, stops(r)-offset+1), rf);
                 peak = max(peak, max(abs(x)));
             end
         end
@@ -288,6 +312,74 @@ if any(~rv)
     if composite, first = pulses.startTimeSec(find(~rvRows,1)); end
     rf.epochSec(~rv) = rf.epochSec(~rv) + repmat(first + s.slowTimeRelativeSec,numel(epochs),1);
 end
+rf.aspectEpochSec = rf.epochSec;
+rf.aspectEpochSec(rv) = rf.epochSec(rv) + rf.deltaSec(rv);
+end
+
+function [req, txFirst] = rcs_request(rf, j, m, amplitude)
+%RCS_REQUEST 在指定分量的物理历元建立可重放的 FEKO 合成请求。
+% 功能说明：保留查表结果和运动量，重读时复用同一频响。
+% 输入参数：rf 为展开的序列，j、m 为分量及目标的一基索引，amplitude 为非零相干幅度。
+% 输出参数：req 为标量请求结构体，txFirst 为首个发射样点的 AWG 零基编号。
+target = rf.targets(m);
+cfg = target.metadata.rcs;
+[gain, motion] = rcs_eval_aspect_gain(target, rf.radarState(j), rf.aspectEpochSec(j));
+motion.cMps = rf.c;
+fs = rf.plan.fsAwgHz;
+start = (rf.originSec(j) + rf.deltaSec(j)) * fs;
+% 秒数累加可能使整数样点多出几个 ulp，避免 ceil 跳过首点。
+if abs(start-round(start)) <= 4*eps(max(1,abs(start))), start = round(start); end
+txFirst = ceil(start);
+model = cfg.intraPulseModel;
+if rf.frozen(j), model = "FROZEN"; end
+% 复幅度的相位作用于正频散射系数；模值留到 single 回波转为 double 后相乘。
+req = struct('key',(j-1)*numel(rf.targets)+m, 'frequencyHz',cfg.dataset.frequencyHz, ...
+    'gain',gain .* (amplitude/abs(amplitude)), 'motion',motion, 'offsetSamples',txFirst-start, ...
+    'wave',struct('fsHz',fs,'pulseWidthSec',rf.widthSec(j), ...
+        'f0Hz',rf.f0Hz(j),'f1Hz',rf.f1Hz(j)), ...
+    'options',struct('IntraPulseModel',model,'TimeScaleOptions',cfg.timeScaleOptions, ...
+        'ReturnSparsePulses',true,'CheckPriBounds',false));
+end
+
+function read = rcs_pulse_cache()
+%RCS_PULSE_CACHE 创建流私有的稀疏脉冲读取器。
+% 功能说明：FIFO 缓存最多 256 发、128 MiB 的 single 样点，单发超限时仅保留该发。
+% 输入参数：无。
+% 输出参数：read(req) 返回实射频样点及公共算子的有符号支撑，淘汰后按原请求重建。
+keys = [];
+entries = {};
+sampleCount = 0;
+read = @get_pulse;
+
+    function [pulse, info] = get_pulse(req)
+        %GET_PULSE 读取请求对应的完整 single 列向量及一基支撑信息。
+        hit = find(keys == req.key,1);
+        if ~isempty(hit)
+            pulse = entries{hit}.pulse;
+            info = entries{hit}.info;
+            return
+        end
+        wave = req.wave;
+        if req.offsetSamples ~= 0
+            % 非整点发射时刻：在实际 AWG 网格上采样同一条局部 LFM。
+            n = ceil(wave.pulseWidthSec * wave.fsHz - req.offsetSamples);
+            assert(n > 0,'hil:RcsPulseWidth','脉宽内至少需要一个 AWG 发射样点。');
+            t = ((0:n-1).' + req.offsetSamples) ./ wave.fsHz;
+            slope = (wave.f1Hz-wave.f0Hz)/wave.pulseWidthSec;
+            wave.txPulse = cos(2*pi .* (wave.f0Hz.*t + 0.5*slope.*t.^2));
+        end
+        [echo, info] = radar.echo_generate_rcs_lfm(req.frequencyHz, req.gain, ...
+            req.motion, wave, req.options);
+        pulse = echo.pulses{1};
+        while ~isempty(keys) && (numel(keys) >= 256 || sampleCount + numel(pulse) > 128*2^20/4)
+            sampleCount = sampleCount - numel(entries{1}.pulse);
+            keys(1) = [];
+            entries(1) = [];
+        end
+        keys(end+1) = req.key;
+        entries{end+1} = struct('pulse',pulse,'info',info);
+        sampleCount = sampleCount + numel(pulse);
+    end
 end
 
 function edges = echo_edges(rf, j, target, radarState)
@@ -310,6 +402,7 @@ function windows = sample_windows(windows, rf, interpRateHz)
 fs = rf.plan.fsAwgHz;
 for j = 1:numel(windows)
     w = windows(j);
+    if ~isempty(w.rcs), continue, end
     t0 = (w.first-w.origin)/fs;
     t1 = (w.last-w.origin)/fs;
     if rf.frozen(w.segment)
@@ -340,16 +433,27 @@ if isempty(blocks{k})
     return
 end
 windows = sample_windows(blocks{k}, rf, interpRateHz);
-x = render_windows(windows, offset, len, plan.fsAwgHz) ./ scale;
+x = render_windows(windows, offset, len, rf) ./ scale;
 end
 
-function x = render_windows(windows, offset, len, fs)
+function x = render_windows(windows, offset, len, rf)
+fs = rf.plan.fsAwgHz;
 x = zeros(len, 1);
 for j = 1:numel(windows)
     w = windows(j);
     if w.bound == 0, continue, end
     a = max(offset, w.first);
     b = min(offset+len-1, w.last);
+    if a > b, continue, end
+    if ~isempty(w.rcs)
+        pulse = rf.readRcs(w.rcs);
+        for start = a:131072:b
+            stop = min(start+131071,b);
+            ii = (start-offset+1):(stop-offset+1);
+            x(ii) = x(ii) + w.amplitude .* double(pulse(start-w.origin+1:stop-w.origin+1));
+        end
+        continue
+    end
     for start = a:131072:b
         samples = start:min(start+131071, b);
         fastTime = (samples-w.origin)/fs;

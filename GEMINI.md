@@ -19,12 +19,12 @@
 
 ## 3. 调用 Codex
 
-- 可执行文件：`D:\Software\nodejs\npm-global\codex.ps1`（已加入 PATH，可直接用 `codex`）。
+- 可执行文件：`%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`（若当前会话未在 PATH，前置 `$env:Path = "$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin;$env:Path"`）。
 - 调用需要联网，`run_command` 需使用 `BypassSandbox: true`；任务通常较久，请用后台任务等待完成通知。
 - 任务说明较长时，先写入对话 scratch 目录下的 `codex_task.md`，再通过 stdin 传入，避免 PowerShell 引号转义问题：
 
 ```powershell
-Get-Content <scratch>\codex_task.md -Raw -Encoding UTF8 | codex exec -C D:\MatlabRepo\RV_ISAR_Path -s workspace-write -o <scratch>\codex_last.md -
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Content <scratch>\codex_task.md -Raw -Encoding UTF8 | codex exec -C D:\MatlabProj\RV_ISAR_Path -s workspace-write -o <scratch>\codex_last.md -
 ```
 
 - 返工时续接同一会话（保留上下文）：`codex exec resume --last "<返工意见>"`，或用会话 ID 替换 `--last`。
@@ -62,7 +62,7 @@ Get-Content <scratch>\codex_task.md -Raw -Encoding UTF8 | codex exec -C D:\Matla
 3. **运行测试**（MATLAB 位于 `D:\Software\Matlab\bin\matlab.exe`），优先只跑与改动相关的测试：
 
 ```powershell
-matlab -batch "cd('D:\MatlabRepo\RV_ISAR_Path'); startup_project; r = runtests('tests/test_rv_isar_fullpath_smoke.m'); disp(table(r)); assert(all([r.Passed]))"
+matlab -batch "cd('D:\MatlabProj\RV_ISAR_Path'); startup_project; r = runtests('tests/test_rv_isar_fullpath_smoke.m'); disp(table(r)); assert(all([r.Passed]))"
 ```
 
    - 改动 RV 链路：至少跑 `test_rvcal_fpga_alignment`、`test_rv_isar_fullpath_smoke`。
@@ -72,7 +72,7 @@ matlab -batch "cd('D:\MatlabRepo\RV_ISAR_Path'); startup_project; r = runtests('
 
 ## 5. 跨仓库影响
 
-- 本仓库是 RV/ISAR 共享链路的唯一代码源，`D:\MatlabRepo\MD_ZT` 直接复用本仓库的 `multiuav_*`、`isarpath_*`、`isar_*` 等函数。
+- 本仓库是 RV/ISAR 共享链路的唯一代码源，`D:\MatlabProj\MD_ZT` 直接复用本仓库的 `multiuav_*`、`isarpath_*`、`isar_*` 等函数。
 - 修改上述共享函数的接口或行为时，必须在任务说明中提醒 Codex 保持向后兼容；验收时还要在 MD_ZT 中跑相关回归（如 `test_isarpath_full_chain`、`test_isarpath_script_integration`）。
 
 ## 6. 向用户汇报

@@ -1,0 +1,306 @@
+classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
+    %TEST_BENCH_MATLAB_WRAPPERS 三机箱封装的离线回归测试。
+    % 功能说明：仅使用模拟客户端、仪器驱动 mock、合成距离像和模拟评估函数。
+    % 输入参数：无，由 runtests 调度。
+    % 输出参数：无，断言结果保存在 matlab.unittest.TestResult 中。
+
+    properties
+        folder
+    end
+
+    methods (TestClassSetup)
+        function load_paths(tc)
+            root = fileparts(fileparts(mfilename('fullpath')));
+            tc.addTeardown(@path,path);
+            run(fullfile(root,'startup_project.m'));
+            tc.applyFixture(matlab.unittest.fixtures.PathFixture(fullfile(root,'bench','matlab')));
+            fpgaRoot = getenv('FPGA_ROOT');
+            if isempty(fpgaRoot), fpgaRoot = 'D:\FPGAProj\47DR_ISAR_HRRP_UDP'; end
+            scripts = fullfile(fpgaRoot,'repo','script');
+            if isfile(fullfile(scripts,'read_hrrp.m'))
+                tc.applyFixture(matlab.unittest.fixtures.PathFixture(scripts));
+            end
+        end
+    end
+
+    methods (TestMethodSetup)
+        function create_session(tc)
+            fixture = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+            tc.folder = fixture.Folder;
+        end
+    end
+
+    methods (Test)
+        function test_awg_single_mock(tc)
+            cfg = struct('waveform','zxt4','useMock',true,'targetIndices',1, ...
+                'resultJsonPath',fullfile(tc.folder,'upload.json'));
+            file = fullfile(tc.folder,'input.json');
+            write_text(file,jsonencode(cfg));
+            out = bench_awg_tx(file);
+            tc.verifyEqual(out.targetCount,1);
+            tc.verifyEqual(out.awg.amplitudeVpp,[0.5 0.8 1]);
+            tc.verifyEqual(out.awg.offsetV,[0 0.4 0.5]);
+            tc.verifyEqual([out.awg.ch3MarkerType,out.awg.ch4MarkerType],["frame_sync","frame_sync"]);
+            tc.verifyTrue(out.awg.useMock);
+            saved = jsondecode(fileread(cfg.resultJsonPath));
+            tc.verifyGreaterThan(saved.upload.totalSamples,0);
+            tc.verifyEqual(saved.upload.totalBytesSent,2*out.upload.totalSamples);
+            tc.verifyEqual(string(saved.upload.markerMode),"ch3_ch4");
+            cfg.amplitudeVpp = [0.5 2 3];
+            tc.verifyError(@() bench_awg_tx(cfg),'bench:AwgConfig');
+            cfg = rmfield(cfg,'amplitudeVpp');
+            cfg.awg.offsetV = [0 0.8 1.5];
+            tc.verifyError(@() bench_awg_tx(cfg),'bench:AwgConfig');
+        end
+
+        function test_awg_multiframe_mock(tc)
+            cfg = struct('sessionDir',tc.folder,'waveform','multiframe','targetIndices',1, ...
+                'useMock',true,'frameEpochsSec',[0 0.2 0.4],'scheduleOnly',true, ...
+                'firstFrameId',2^32-1,'resultJsonPath',fullfile(tc.folder,'plan.json'));
+            out = bench_awg_tx(cfg);
+            tc.verifyEqual(out.numBatches,3);
+            tc.verifyEmpty(out.upload);
+            path = fullfile(tc.folder,'epoch_schedule.json');
+            original = fileread(path);
+            plan = jsondecode(original);
+            tc.verifyEqual(plan.epochs,[0;0.2;0.4]);
+            tc.verifyEqual([plan.batches.first_frame_id],[2^32-1 0 1]);
+            changed = cfg;
+            changed.frameEpochsSec(end) = 0.6;
+            tc.verifyError(@() bench_awg_tx(changed),'hil:ExistingSchedule');
+            cfg.scheduleOnly = false;
+            cfg.batchIndex = 1;
+            cfg.resultJsonPath = fullfile(tc.folder,'batch.json');
+            upload = bench_awg_tx(cfg);
+            tc.verifyEqual(upload.upload.totalSamples,plan.batches(1).samples_awg);
+            tc.verifyEqual(fileread(path),original);
+        end
+
+        function test_awg_full_plan_offline(tc)
+            % 仅规划，绝不进入仪器连接分支。完整帧点数超过十进制 2e9。
+            cfg = struct('waveform','multiframe','sessionDir',tc.folder,'scheduleOnly',true);
+            tc.verifyError(@() bench_awg_tx(cfg),'hil:BatchCapacity');
+            cfg.maxBatchSamplesAwg = 2124800000;
+            out = bench_awg_tx(cfg);
+            tc.verifyEqual(out.targetCount,10);
+            tc.verifyEqual(out.numBatches,11);
+            tc.verifyEqual(out.batches(1).samplesAwg,2124800000);
+        end
+
+        function test_md_summary(tc)
+            cfg = struct('sessionDir',tc.folder,'evalFcn',@mock_md,'noPlots',true, ...
+                'rcmcSearchRadiusBins',123,'tipGateSearchBoundsM',[-0.7 -0.2], ...
+                'tipGateRangeOffsetM',0.03,'targetIds',[0 3],'hrrpFrameIds',41:49, ...
+                'frameEpochsSec',0:0.2:1.6);
+            first = bench_eval_md_zt(cfg);
+            original = fileread(first.jsonPath);
+            tc.verifyEqual([first.summary.meetsMinEpochs],[true false]);
+            tc.verifyEqual([first.summary.numFrames],[9 8]);
+            tc.verifyEqual([first.summary.fittedAccelMps2],[-12 3]);
+            rows = readtable(first.csvPath);
+            tc.verifyEqual(rows.rangeFitRmsM,[0.02;0.04]);
+            saved = jsondecode(original);
+            tc.verifyEqual(saved.summary(1).selectedMode,'H2');
+            second = bench_eval_md_zt(struct('sessionDir',tc.folder,'evalFcn',@mock_md));
+            tc.verifyNotEqual(first.jsonPath,second.jsonPath);
+            tc.verifyNotEqual(first.csvPath,second.csvPath);
+            tc.verifyEqual(fileread(first.jsonPath),original);
+            tc.verifyEqual(numel(dir(fullfile(tc.folder,'eval_md','eval_md_*.csv'))),2);
+            cfg.hrrpFrameIds = 41:48;
+            tc.verifyError(@() bench_eval_md_zt(cfg),'bench:FrameCount');
+        end
+
+        function test_dds_cycles(tc)
+            for mode = ["A","B"]
+                [prepare,history] = mock_board(mode,"");
+                cfg = struct('mode',mode,'modelFile','unity','prepareFcn',prepare, ...
+                    'resultJsonPath',fullfile(tc.folder,"result_" + mode + ".json"));
+                result = bench_config_dds(cfg);
+                method = "setMotionCycle";
+                if mode == "B", method = "setBurstCycle"; end
+                tc.verifyEqual(history(),["prepare","status","stop","clearQueue",method, ...
+                    "arm","status","burstStatus","delete"]);
+                tc.verifyEqual(result.burstStatus.motion,mode == "A");
+                tc.verifyEqual(result.cycleMethod,method);
+                saved = jsondecode(fileread(cfg.resultJsonPath));
+                tc.verifyEqual(saved.burstStatus.silenceMs,1.2);
+                tc.verifyEqual(saved.burstStatus.subframes,32);
+            end
+        end
+
+        function test_dds_failure_cleanup(tc)
+            for fault = ["rf","cycle","arm"]
+                [prepare,history] = mock_board("A",fault);
+                cfg = struct('modelFile','unity','prepareFcn',prepare);
+                ids = struct('rf','bench:DdsRF','cycle','bench:DdsCycle','arm','mock:Arm');
+                tc.verifyError(@() bench_config_dds(cfg),ids.(fault));
+                calls = history();
+                tc.verifyEqual(calls(end),"delete");
+                tc.verifyEqual(nnz(calls == "delete"),1);
+                if fault == "rf", tc.verifyFalse(any(calls == "stop")); end
+            end
+        end
+
+        function test_uxr_json_and_no_overwrite(tc)
+            % 用 1 MSa/s 模拟波形头压缩测试数据量，仍按 200 MSa/s 配置仪器。
+            t = (0:999)'/1e6;
+            pulse = 0.1*sin(2*pi*55e3*t);
+            values = [zeros(1200,1);repmat(pulse,32,1)];
+            wave = struct('voltageV',values,'xinc',1e-6);
+            rv = struct('voltageV',[pulse;zeros(200,1)],'xinc',1e-6);
+            cfg = struct('sessionDir',tc.folder,'doAssess',true, ...
+                'mockWaveforms',struct('CH1',wave,'CH3',rv));
+            jsonPath = fullfile(tc.folder,'cfg.json');
+            write_text(jsonPath,jsonencode(cfg));
+            first = bench_uxr_capture(jsonPath);
+            tc.verifyEqual([first.channels.channel],["CH1","CH3"]);
+            tc.verifyEqual(first.channels(1).assessment.complete,32);
+            tc.verifyGreaterThan(first.channels(1).assessment.minSnrDb,25);
+            tc.verifyEqual([first.channels.durationSec],[0.0332 0.0012],'AbsTol',1e-12);
+            data = load(first.channels(1).matPath,'capture');
+            tc.verifyEqual(string(data.capture.triggerSource),"CHAN2");
+            tc.verifyTrue(any(contains(data.capture.scpiLog,'SLOPe NEG')));
+            tc.verifyTrue(any(contains(data.capture.scpiLog,'LEVel CHAN2,0.4')));
+            cfg.mockWaveforms.CH1.voltageV(1201:2200) = 0;
+            second = bench_uxr_capture(cfg);
+            tc.verifyEqual(second.channels(1).assessment.complete,31);
+            tc.verifyNotEqual(first.jsonPath,second.jsonPath);
+            tc.verifyEqual(numel(dir(fullfile(tc.folder,'uxr','*.mat'))),4);
+            summary = jsondecode(fileread(first.jsonPath));
+            tc.verifyEqual(summary.channels(1).assessment.complete,32);
+            tc.verifyTrue(all(isfile([first.channels.matPath])));
+        end
+
+        function test_uxr_missing_mock(tc)
+            cfg = struct('sessionDir',tc.folder,'channels','CH1', ...
+                'mockWaveforms',struct('CH1',[]));
+            tc.verifyError(@() bench_uxr_capture(cfg),'bench:Mock');
+        end
+
+        function test_ncc_and_outputs(tc)
+            [iq,image] = sample_data();
+            cfg = struct('sessionDir',tc.folder,'measuredIq',cat(3,iq,iq), ...
+                'measuredMeta',struct('cpi',41),'noPlots',true);
+            % 实测图相对第二幅参考图的注入位移为距离 +71、方位 -13。
+            cfg.referenceImages = cat(3,image,circshift(image,[13,-71]));
+            result = bench_eval_single_frame(cfg);
+            tc.verifyEqual([result.metrics.ncc],[1 1],'AbsTol',1e-11);
+            tc.verifyEqual([result.metrics.shiftRgBins],[0 71]);
+            tc.verifyEqual([result.metrics.shiftAzBins],[0 -13]);
+            tc.verifyEqual([result.metrics.alignAzBins],[0 13]);
+            tc.verifyEqual([result.metrics.alignRgBins],[0 953]);
+            tc.verifyEmpty(result.pngPaths);
+            tc.verifyEqual(result.loTrackingMode,"MOVING_QUANTIZED_400MHZ");
+            rows = readtable(result.csvPath);
+            tc.verifyEqual(rows.shiftRgBins,[0;71]);
+            data = jsondecode(fileread(result.jsonPath));
+            tc.verifyEqual(data.measuredMeta.cpi,41);
+            tc.verifyEqual([data.metrics.shiftAzBins],[0 -13]);
+            tc.verifyEqual(data.rcmcRadius,250);
+            cfg.mode = 'B';
+            second = bench_eval_single_frame(cfg);
+            tc.verifyEqual(second.cropWindowMode,"MOVING_VELOCITY");
+            tc.verifyEqual(second.rcmcRadius,80);
+            tc.verifyNotEqual(result.csvPath,second.csvPath);
+        end
+
+        function test_complete_bin_selection(tc)
+            % 仅当本机有配套 FPGA 仓库时，追加真实解码器集成检查。
+            if isempty(which('read_hrrp')), return; end
+            [iq,image] = sample_data();
+            file = fullfile(tc.folder,'cpi_001.bin');
+            write_bin(file,iq);
+            write_text(fullfile(tc.folder,'cpi_002.bin'),'HRRP');
+            cfg = struct('sessionDir',tc.folder,'referenceImages',image,'noPlots',true);
+            result = bench_eval_single_frame(cfg);
+            tc.verifyEqual(result.binFile,file);
+            tc.verifyEqual(result.metrics.ncc,1,'AbsTol',1e-11);
+            cfg.binIndex = 1;
+            result = bench_eval_single_frame(cfg);
+            tc.verifyEqual(result.measuredMeta.cpi,23);
+            cfg.binIndex = 2;
+            tc.verifyError(@() bench_eval_single_frame(cfg),'bench:NoFrame');
+            cfg.binFile = file;
+            result = bench_eval_single_frame(cfg);
+            tc.verifyEqual(result.metrics.shiftRgBins,0);
+        end
+    end
+end
+
+function output = mock_md(folder,opts)
+assert(isfolder(folder) && strcmp(opts.figureVisible,'off'));
+if opts.enablePlot
+    assert(isequal(opts.targetIds,0:9) && isequal(opts.tipGateSearchBoundsM,[-0.85 -0.36]));
+    assert(opts.tipGateRangeOffsetM==0 && ~isfield(opts,'hrrpFrameIds') && ~isfield(opts,'frameEpochsSec'));
+else
+    assert(isequal(opts.targetIds,[0 3]) && isequal(opts.tipGateSearchBoundsM,[-0.7 -0.2]));
+    assert(opts.rcmcSearchRadiusBins==123 && opts.tipGateRangeOffsetM==0.03);
+    assert(isequal(opts.hrrpFrameIds,41:49) && isequal(opts.frameEpochsSec,0:0.2:1.6));
+end
+output.summaryTable = table([0;3],[9;8],[-12;3],[0.02;0.04],["H2";""], ...
+    'VariableNames',{'targetIndex','numFrames','fittedAccelMps2','rangeFitRmsM','selectedMode'});
+end
+
+function [prepare,history] = mock_board(mode,fault)
+calls = strings(1,0);
+prepare = @create;
+history = @read_history;
+silence = 0;
+count = 0;
+    function actions = read_history()
+        actions = calls;
+    end
+    function note(action)
+        calls(end+1) = action;
+        if action == "arm" && fault == "arm", error('mock:Arm','mock'); end
+    end
+    function board = create(model,local,remote)
+        assert(strcmp(model,'unity') && strcmp(local,'192.168.10.100') && strcmp(remote,'192.168.10.1'));
+        note("prepare");
+        board = struct('status',@state,'stop',@() note("stop"),'clearQueue',@() note("clearQueue"), ...
+            'setMotionCycle',@(a,b) cycle("setMotionCycle",a,b), ...
+            'setBurstCycle',@(a,b) cycle("setBurstCycle",a,b), ...
+            'arm',@() note("arm"),'burstStatus',@burst,'delete',@() note("delete"));
+    end
+    function st = state()
+        note("status");
+        st = struct('digitalDac',true,'rfReady',true,'rfFault',fault == "rf", ...
+            'configured',true,'armed',true);
+    end
+    function cycle(name,a,b)
+        note(name);
+        silence = a;
+        count = b;
+    end
+    function bst = burst()
+        note("burstStatus");
+        bst = struct('enabled',true,'cyclic',true,'silenceMs',silence, ...
+            'subframes',count,'motion',xor(mode == "A",fault == "cycle"));
+    end
+end
+
+function [iq,image] = sample_data()
+stream = RandStream('mt19937ar','Seed',457);
+iq = complex(randi(stream,101,32,1024)-51,randi(stream,101,32,1024)-51);
+iq(:,100) = 500;
+sim = rv_isar_default_config();
+p = sim.isar.postprocess;
+image = isarpath_azimuth_fft(isarpath_phase_compensate(iq,p),p);
+end
+
+function write_bin(file,iq)
+fid = fopen(file,'w','ieee-le');
+closeFile = onCleanup(@() fclose(fid));
+fwrite(fid,'HRRP','char');
+fwrite(fid,[1 1],'uint8');
+fwrite(fid,32,'uint16');
+fwrite(fid,[23 262144 0 0 0 0],'uint32');
+words = reshape(iq.',1,[]);
+fwrite(fid,[real(words);imag(words)],'int32');
+end
+
+function write_text(file,text)
+fid = fopen(file,'w','n','UTF-8');
+closeFile = onCleanup(@() fclose(fid));
+fprintf(fid,'%s',text);
+end
