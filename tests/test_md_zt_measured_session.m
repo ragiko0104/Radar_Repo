@@ -6,7 +6,7 @@ function test_md_zt_measured_session()
 %   交替交换两个目标的板内槽号，按小端协议写盘。独立浮点图谱作为峰位参考。
 %   同时检查双帧短会话、两个接收器的归档格式及 AWG 计划的 Python 字段。
 %   另用带有已知门内谱线的定点 HRRP 检查整数步进本振、距离门与识别的联合闭环。
-%   全程使用临时目录。
+%   验证循环移位、多周期择优和自定义负速度目标的 RV 与成像分流。全程使用临时目录。
 % 输入参数：
 %   无。无需 FPGA、仪器或已有采集文件。
 % 输出参数：
@@ -154,11 +154,218 @@ check_batch_limits(tmp,rv_isar_path_root,t);
 check_step2x10_tip_gate(tmp,board);
 check_lo_fallbacks();
 check_signed_gate(board);
+check_cycle_boundaries();
+check_cyclic_fallbacks(tmp);
+check_cyclic_sessions(tmp,board);
 fprintf(['PASS test_md_zt_measured_session: legacy 11-frame a=%.12g, absErr=%.3g m/s^2, ', ...
     'velocitySlope=%.12g m/s^2, rangeRMS=%.3g m, peakMaxErr=%.3g Hz, mode=%s; ', ...
     'pair a=%.12g m/s^2, status=%s; receiver timestamps %s, %s ns\n'], ...
     tr.aHat,abs(tr.aHat-aTrue),T.velSlopeAccelMps2,T.rangeFitRmsM, ...
     max(abs(tr.tracksHz-referenceHz)),T.selectedMode,primary.aHat,primary.status,stamps(1),stamps(2));
+end
+
+function check_cycle_boundaries()
+%CHECK_CYCLE_BOUNDARIES 检查回卷判别、丢帧和重叠去重。
+% 功能说明：用十目标双向速度和末帧静止的单目标覆盖中位数退化情形。
+% 输入参数：无。
+% 输出参数：无，失败时抛出断言。
+o = struct('epochStepSec',0.2);
+v = [-50:-10:-90,50:10:90];
+for k = 1:11
+    f(k) = struct('frameId',k-1,'cpi',100+k,'rangesM',2000*(1:10)+v*(k-1)*0.2, ...
+        'velsMps',v,'loError',false,'hasCompleteCpi',true); %#ok<AGROW>
+end
+[u,c] = md_zt_unwrap_cyclic_frames(f,o);
+assert(~c.detected && ~c.isCyclicShifted && c.numWraps==0 && u.firstIdx==1 && u.lastIdx==11);
+assert(~any(u.wrapMismatched) && isequal(u.isarIndices,(1:11).'));
+overlap = f([8:11,1:9]);
+overlap(5).rangesM(3) = [];
+overlap(5).velsMps(3) = [];
+overlap(7).rangesM(6) = NaN;
+overlap(7).velsMps(6) = NaN;
+[u,c] = md_zt_unwrap_cyclic_frames(overlap,o);
+assert(c.cycleLength==11 && isequal(c.selectedFrameIds,(0:10).') && ...
+    isequal(find(u.wrapMismatched),5) && numel(c.selectedCpis)==10);
+% 两个内部周期各有一处缺损，第一段丢整帧，第二段只有 HRRP 不完整。
+multi = f([10:11,1:4,6:11,1:11,1:2]);
+multi(20).hasCompleteCpi = false;
+[u,c] = md_zt_unwrap_cyclic_frames(multi,o);
+assert(c.numCompleteCycles==2 && c.selectedCycleIndex==2 && c.cycleLength==11);
+assert(numel(u.rvIndices)==11 && numel(u.isarIndices)==9 && ~ismember(20,u.isarIndices));
+multi(19).loError = true;
+[u,c] = md_zt_unwrap_cyclic_frames(multi,o);
+assert(c.selectedCycleIndex==1 && max(abs(u.rvEpochsSec-[0:3,5:10].'*0.2))<1e-12);
+o.strategy = 'merge_cycles';
+[u,c] = md_zt_unwrap_cyclic_frames(multi,o);
+assert(isempty(c.selectedCycleIndex) && isequal(c.selectedFrameIds,(0:10).') && ...
+    numel(u.isarIndices)==10 && ~any(u.wrapMismatched(u.isarIndices)));
+for k = 1:11
+    t = 0.2*(k-1);
+    f(k).rangesM = 8000+20*t-5*t^2;
+    f(k).velsMps = 20-10*t;
+end
+[~,c] = md_zt_unwrap_cyclic_frames(f([8:11,1:7]),o);
+assert(c.numWraps==1 && c.wrapAfterIndices==4 && c.firstFrameId==0 && c.lastFrameId==10);
+end
+
+function check_cyclic_fallbacks(tmp)
+%CHECK_CYCLIC_FALLBACKS 检查无 count 的 BIN 和跨周期重复时间的内存输入。
+% 功能说明：比较自动模式与默认模式，校验缺 BIN、LO 失败和 RV 独立计时。
+% 输入参数：tmp 为临时根目录。
+% 输出参数：无，失败时抛出断言。
+folder = fullfile(tmp,'cyclic_bins');
+mkdir(folder);
+phase = [3;4;0;1;2];
+iq = zeros(32,1024);
+iq(:,513) = 1;
+for k = 1:numel(phase)
+    write_bin(fullfile(folder,sprintf('cpi_%d.bin',k)),k,32*[9000+10*phase(k),50],iq);
+end
+o = struct('cyclicMode','auto','cyclicEpochStepSec',0.2);
+bare = md_zt_eval_measured_session(folder,o);
+assert(bare.cyclicInfo.applied && bare.cyclicInfo.cycleLength==5 && ...
+    isequal(bare.perTarget.cpi,[4;5;1;2]) && ~any(bare.perTarget.fitRecord.isCount));
+frames = bare.sessionInfo.hrrpFrames(1:2);
+mem = struct('hrrpFrames',frames);
+automatic = md_zt_eval_measured_session(mem,o);
+legacy = md_zt_eval_measured_session(mem);
+assert(~automatic.cyclicInfo.applied && ~isfield(legacy,'cyclicInfo') && ...
+    isequaln(automatic.summaryTable,legacy.summaryTable));
+
+% 两个完整周期。第二个周期缺一帧 BIN，故选第一个，即使它有一次 LO 失败。
+t = repmat((0:4).'*0.2,2,1);
+rv = struct('epochSec',t,'rangeM',9000+50*t+5*t.^2,'velocityMps',50+10*t,'frameId',(1:10).');
+frames = repmat(struct('iq',iq,'cpi',0,'rangeM',0,'velocityMps',0,'loError',false),9,1);
+for k = 1:numel(frames)
+    frames(k).cpi = k;
+    frames(k).rangeM = rv.rangeM(k);
+    frames(k).velocityMps = rv.velocityMps(k);
+end
+frames(3).loError = true;
+mem = struct('hrrpFrames',frames,'rvMeasurements',rv);
+first = md_zt_eval_measured_session(mem,o);
+assert(first.cyclicInfo.selectedCycleIndex==1 && isequal(first.perTarget.cpi,[1;2;4;5]));
+assert(height(first.perTarget.fitRecord)==5 && all(first.perTarget.fitRecord.isCount) && ...
+    abs(first.perTarget.aHat-10)<1e-8);
+end
+
+function check_cyclic_sessions(tmp,board)
+%CHECK_CYCLIC_SESSIONS 检查循环播放时实测入口的历元、加速度和 H1 判决。
+% 功能说明：分别写入单周期、带本振错误的 28 帧采集和三目标负速度采集。
+% 输入参数：tmp 为临时根目录，board 为板端配置结构。
+% 输出参数：无，失败时抛出断言。
+for test = 1:3
+    phase = [7:10,0:6];
+    motion = [10050,85,6.25];
+    bad = [];
+    opts = struct('cyclicMode','force','cyclicEpochStepSec',0.2,'targetIds','auto', ...
+        'frequencyBiasHz',20e6,'tipGateSearchBoundsM',[-0.3,0.3]);
+    if test==2
+        phase = mod(7:34,11);
+        bad = 8;
+        opts.cyclicMode = 'auto';
+        opts.expectedCycleLength = 11;
+    elseif test==3
+        motion = [9100,-80,-6.25;13300,-115,12.5;17750,-190,-18.75];
+        opts.targetIds = [];
+        opts.cyclicEpochStepSec = [];
+    end
+    folder = fullfile(tmp,sprintf('cyclic_%d',test));
+    mkdir(folder);
+    wire = (301:300+numel(phase)).';
+    opts.hrrpFrameIds = wire;
+    delay = board.rv.Na*board.rv.Ta;
+    if test==3
+        schedule = struct('epochs',(0:10)*0.2,'first_frame_id',wire(1), ...
+            'isar_delay_s',delay,'rv_ref_offset_s',0);
+        writelines(string(jsonencode(schedule)),fullfile(folder,'epoch_schedule.json'));
+    end
+    [opts.rcmcShifts,tipHz] = write_cyclic_capture(folder,board,phase,wire,motion,bad);
+    result = md_zt_eval_measured_session(folder,opts);
+    c = result.cyclicInfo;
+    assert(c.detected && c.isCyclicShifted && c.applied && c.strategy=="best_cycle" && c.cycleLength==11);
+    if test==2
+        expected = (16:26).';
+        assert(c.numCompleteCycles==2 && c.selectedCycleIndex==2 && ...
+            isequal(c.wrapAfterIndices,[4;15;26]) && isequal(c.excludedWrapFrameIds,wire([5;16;27])));
+    else
+        expected = [5:11,1:4].';
+        assert(c.numWraps==1 && c.wrapAfterIndices==4 && c.excludedWrapFrameIds==wire(5));
+    end
+    assert(c.firstFrameId==wire(expected(1)) && c.lastFrameId==wire(expected(end)));
+    assert(isequal(c.selectedFrameIds,wire(expected)) && isequal(c.selectedCpis,wire(expected(2:end))+500));
+    assert(isequal(c.excludedWrapCpis,c.excludedWrapFrameIds+500) && ...
+        isequal(result.sessionInfo.captureIndex.cpi,c.selectedCpis));
+    t = (0:10).'*0.2;
+    assert(max(abs(c.rvEpochsSec-t))<1e-12 && max(abs(c.isarEpochsSec-t(2:end)-delay))<1e-12);
+    T = result.summaryTable;
+    assert(isequal(T.targetIndex,(0:size(motion,1)-1).') && all(T.numFrames==10));
+    assert(all(T.status=="OK" & T.selectedMode=="H1") && max(abs(T.fittedAccelMps2-motion(:,3)))<1e-8);
+    for j = 1:height(T)
+        tr = result.perTarget(j);
+        assert(all(tr.fitRecord.isCount) && height(tr.fitRecord)==11 && max(abs(tr.fitRecord.epochSec-t))<1e-12);
+        assert(isequal(tr.cpi,c.selectedCpis) && all(tr.frameMetadata.tipGateHit) && ...
+            max(abs(tr.tracksHz-tipHz(2:end)))<0.1);
+        assert(max(abs(tr.fitRecord.velocityMps-motion(j,2)-motion(j,3)*t))<1e-10);
+    end
+end
+end
+
+function [shifts,tipHz] = write_cyclic_capture(folder,board,phase,wire,motion,bad)
+%WRITE_CYCLIC_CAPTURE 生成带独立 count 与本振错误标志的循环回放文件。
+% 功能说明：共享相位模型调制门内谱线，回卷时只污染 HRRP，保留真实 RV。
+% 输入参数：folder 为临时目录，board 为板端配置，phase、wire 为历元和帧号，
+%   motion 每行给出初距 (m)、初速 (m/s)、加速度 (m/s²)，bad 为 LO 错误下标。
+% 输出参数：shifts 为逐帧 RCMC 位移 cell (bin)，tipHz 为 11×1 锥尖谱线频率。
+w = board.isar;
+w.kr = (w.fH-w.fL)/w.Tr;
+w.propagationSpeed = 3e8;
+p = isarpath_settings(w);
+p.timeWindowMode = "MOVING_PULSE";
+delay = board.rv.Na*board.rv.Ta;
+local = (0:w.Na-1).'*w.Ta;
+cfg = isar_tip_motion_cfg(struct('lambdaM',2*w.propagationSpeed/(w.fL+w.fH), ...
+    'dwellSec',w.Na*w.Ta,'prfHz',1/w.Ta));
+tipHz = isar_tip_motion_doppler((0:10).'*0.2+delay,[1,8,0,1,0,0],cfg);
+stream = RandStream('mt19937ar','Seed',29);
+tones = tipHz+0.015*randn(stream,size(tipHz));
+shifts = cell(numel(wire),1);
+lines = strings(size(wire));
+[fid,msg] = fopen(fullfile(folder,'rv_frames.csv'),'w','n','UTF-8');
+assert(fid>=0,'%s',msg);
+guard = onCleanup(@() fclose(fid));
+fprintf(fid,'rx_unix_ns,frame_id,sequence,proc_latency_cycles,proc_latency_us,target_index,range_m,vel_mps,r_q5,v_q5\n');
+for k = 1:numel(wire)
+    time = phase(k)*0.2;
+    a = motion(:,3);
+    r = motion(:,1)+motion(:,2)*time+0.5*a*time^2;
+    v = motion(:,2)+a*time;
+    q = extrapolate([r,v],delay);
+    iq = complex(zeros(w.Na,p.hrrfBins,numel(r)));
+    shifts{k} = repmat(mod((0:w.Na-1).'+k,4),1,numel(r));
+    for j = 1:numel(r)
+        fprintf(fid,'%d,%d,%d,2400,12,%d,%.12g,%.12g,%d,%d\n', ...
+            k*33000000,wire(k),k,j-1,r(j),v(j),round(32*r(j)),round(32*v(j)));
+        rec = struct('t',time+delay,'rangeM',q(j,1)/32,'velocityMps',q(j,2)/32,'mode',"measured");
+        prior = isar_cone_processing_prior(rec,1,a(j),20e6,w);
+        ref = isarpath_prior_phase(w,prior,rec.t+local,p,shifts{k}(:,j),"MODEL_CA");
+        centre = floor(p.hrrfBins/2)+1+round(ref.fixedGateOffsetHz/p.frequencyBinSpacingHz);
+        iq(:,centre,j) = exp(2j*pi*tones(phase(k)+1)*local).*conj(ref.phaseCorrection);
+    end
+    if phase(k)==0 || ismember(k,bad)
+        iq = randn(stream,size(iq))+1j*randn(stream,size(iq));
+    end
+    if phase(k)==0
+        % 错配的描述符仍从 E10 匀速外推，只有 CSV 中的 E0 是真实首帧。
+        previous = [motion(:,1)+2*motion(:,2)+2*a,motion(:,2)+2*a];
+        q = extrapolate(previous,0.2+delay);
+    end
+    write_bin(fullfile(folder,sprintf('cpi_%04d.bin',k)),wire(k)+500,q,round(iq*2^20));
+    entry = struct('rv_frame_id',wire(k)-1,'hrrp_frame_id',wire(k),'dt_sec',0.2+delay,'status',"sent");
+    if ismember(k,bad), entry.status = "lo_error"; end
+    lines(k) = jsonencode(entry);
+end
+writelines(lines,fullfile(folder,'frame_manifest.jsonl'),'Encoding','UTF-8');
 end
 
 function check_step2x10_tip_gate(tmp,board)

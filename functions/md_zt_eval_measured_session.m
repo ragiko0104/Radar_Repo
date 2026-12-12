@@ -10,8 +10,14 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     含 iq (32×1024×N)、cpi、rangeM、velocityMps、epochSec（首脉冲时刻，s），
 %     可附当帧描述符槽 targetId（默认 0:N-1）及 relay 同名的 lo_* 清单字段。
 %     可选 rvMeasurements 含 epochSec、rangeM、
-%     velocityMps，可给逐历元结构数组或 K×N 数值记录。
-%   options - 可选标量结构。targetIds 默认全部，按首见的零基航迹编号筛选；
+%     velocityMps，可给逐历元结构数组或 K×N 数值记录。循环采集时两种帧均可
+%     附 frameId，缺省按 CPI 升序对应，内存帧的默认 ISAR 和 RV 时延均为零。
+%   options - 可选标量结构。targetIds 默认 []，与 'auto' 均按实际描述符
+%     零基编号并集升序评估。数值向量按首见的零基航迹编号筛选；
+%     cyclicMode 默认 'off'，'auto' 检出回卷才解卷，'force' 始终重建历元。
+%     cyclicEpochStepSec 默认 []，无等步长计划时指定物理步长 (s)。
+%     cyclicStrategy 默认 'best_cycle'，也可 'merge_cycles' 按历元择优。
+%     expectedCycleLength 默认 []，自动推断。
 %     associationGateM 默认 500 m。frequencyBiasHz 按当帧零基描述符槽循环，
 %     默认 [20e6 45e6]。frameEpochsSec 可按 CPI 升序指定各 ISAR 首脉冲时刻。
 %     若 CPI 与 relay 独立计数，可按同一顺序给 hrrpFrameIds（uint32 线缆帧号）。
@@ -28,6 +34,7 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     RV 时长，rvRefOffsetSec 默认 0；仅 CSV 时可用显式历元恢复压缩播放的物理时间。
 % 输出参数：
 %   result - 标量结构，含 summaryTable、perTarget、sessionInfo、figureHandles。
+%     开启循环检测时另含 cyclicInfo，记录原始帧号、可成像 CPI 与物理时间 (s)。
 %     目录输入的 sessionInfo.captureIndex 按 CPI 列出 BIN、UDP 外层帧号、
 %     主机接收时间（十进制纳秒字符串，保留全部有效位）和 viewer 日志匹配标志。
 %     perTarget 中 tracksHz、isarImages 与 tFrames 逐帧对应。rangeFitRmsM 仅在
@@ -39,6 +46,10 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 
 if nargin < 2 || isempty(options), options = struct(); end
 validateattributes(options, {'struct'}, {'scalar'});
+mode = opt(options,'cyclicMode',"off");
+mustBeTextScalar(mode);
+options.cyclicMode = lower(string(mode));
+assert(ismember(options.cyclicMode,["off","auto","force"]),'MD_ZT:CyclicMode','无效的 cyclicMode。');
 board = rv_isar_default_config();
 cfg = md_zt_default_config("ca_chain", struct('waveform', struct( ...
     'fL',board.isar.fL,'fH',board.isar.fH,'Tr',board.isar.Tr, ...
@@ -80,7 +91,34 @@ idCfg.prfHz = 1/w.Ta;
 idCfg.dwellSec = w.Na*w.Ta;
 nf = w.Na*p.slowTimeZeroPaddingFactor;
 fd = ((0:nf-1).'-floor(nf/2))/(nf*w.Ta);
-[frames, rv, info] = load_session(sessionDirOrData,options,board);
+[frames,rv,info,cyclicInfo] = load_session(sessionDirOrData,options,board);
+wanted = opt(options,'targetIds',[]);
+if isempty(wanted) || ((ischar(wanted) || isStringScalar(wanted)) && strcmpi(wanted,'auto'))
+    wanted = unique(vertcat(frames.targetId));
+end
+cycleApplied = ~isempty(cyclicInfo) && cyclicInfo.applied;
+if cycleApplied
+    [~,keep] = ismember(cyclicInfo.selectedCpis,[frames.cpi]);
+    assert(~isempty(keep),'MD_ZT:CyclicCpi','所选周期没有可成像的 CPI。');
+    shifts = opt(options,'rcmcShifts',[]);
+    if iscell(shifts)
+        assert(numel(shifts)==numel(frames),'MD_ZT:RcmcShape','位移 cell 需逐帧提供。');
+        options.rcmcShifts = shifts(keep);
+    elseif ~isempty(shifts) && ~(isvector(shifts) && numel(shifts)==w.Na)
+        assert(size(shifts,2)==numel(frames),'MD_ZT:RcmcShape','位移的第二维需对应全部 CPI。');
+        options.rcmcShifts = shifts(:,keep,:);
+    end
+    frames = frames(keep);
+    if isfield(info,'captureIndex'), info.captureIndex = info.captureIndex(keep,:); end
+    info.epochSource = "cyclic RV";
+    if isfield(info,'timing')
+        info.timing.source = info.epochSource;
+        info.timing.hrrpFrameIds = info.timing.hrrpFrameIds(keep);
+    end
+    for k = 1:numel(frames), frames(k).epochSec = cyclicInfo.isarEpochsSec(k); end
+    % 有丢帧时实际峰值时间仍带空洞，但可辨识频带由原播放步长限定。
+    idCfg = set_sample_step(idCfg,cyclicInfo.epochStepSec);
+end
 info.loClockHz = p.loQuantizationHz;
 info.tipGateSearchBoundsM = double(gateBounds(:).');
 info.tipGateRangeOffsetM = double(rangeOffset);
@@ -94,8 +132,7 @@ if ~isempty(info.rcmcSearchRadiusBins)
         {'scalar','real','finite','integer','nonnegative'},mfilename,'options.rcmcSearchRadiusBins');
 end
 [slots, ids] = associate_frames(frames,gateM);
-measurements = associate_rv(frames,slots,rv,gateM);
-wanted = opt(options,'targetIds',ids);
+measurements = associate_rv(frames,slots,rv,gateM,cycleApplied);
 validateattributes(wanted,{'numeric'},{'vector','integer','nonnegative','finite'});
 [found,indices] = ismember(wanted(:),ids);
 assert(all(found) && numel(unique(indices)) == numel(indices), ...
@@ -111,12 +148,19 @@ info.waveform = w;
 info.dopplerHz = fd;
 result = struct('summaryTable',struct2table(rows(:)), 'perTarget',perTarget, ...
     'sessionInfo',info,'figureHandles',gobjects(0));
+if ~isempty(cyclicInfo)
+    result.cyclicInfo = cyclicInfo;
+    fprintf('RV 循环  首帧 %d  末帧 %d  K=%d  入选周期 %s  剔除错配 HRRP %s\n', ...
+        cyclicInfo.firstFrameId,cyclicInfo.lastFrameId,cyclicInfo.cycleLength, ...
+        mat2str(cyclicInfo.selectedCycleIndex),mat2str(cyclicInfo.excludedWrapFrameIds.'));
+end
 if opt(options,'enablePlot',false)
     result.figureHandles = plot_session(result,opt(options,'figureVisible','on'));
 end
 end
 
-function [frames,rv,info] = load_session(source,o,board)
+function [frames,rv,info,cyclicInfo] = load_session(source,o,board)
+cyclicInfo = [];
 rv = zeros(0,3);  % [物理时间 s、距离 m、速度 m/s]，每行一个 count 观测
 explicit = opt(o,'frameEpochsSec',[]);
 if isstruct(source)
@@ -126,7 +170,7 @@ if isstruct(source)
     assert(iscell(raw) && ~isempty(raw),'MD_ZT:Frames','hrrpFrames 不能为空。');
     info = struct('directory',"",'epochSource',"hrrpFrames.epochSec");
     if isfield(source,'rvMeasurements') && ~isempty(source.rvMeasurements)
-        rv = unpack_rv(source.rvMeasurements);
+        [rv,countIndex] = unpack_rv(source.rvMeasurements);
     end
 else
     mustBeTextScalar(source);
@@ -164,18 +208,49 @@ if ~isempty(explicit)
 end
 if ~isstruct(source)
     info.captureIndex = read_capture_index(source,files(order),frames);
-    [epochs,rv,timing,loRows] = disk_timing(source,cpi,explicit,o,board);
+    [epochs,rv,timing,loRows,cyclicInfo] = disk_timing(source,frames,explicit,o,board);
     for k = 1:numel(frames)
         if ~isempty(loRows{k}), frames(k) = copy_lo_fields(frames(k),loRows{k}); end
     end
     info.epochSource = timing.source;
     info.timing = timing;
-elseif ~isempty(explicit)
-    epochs = explicit;
-    info.epochSource = "options.frameEpochsSec";
 else
     epochs = [frames.epochSec];
+    if ~isempty(explicit)
+        epochs = explicit;
+        info.epochSource = "options.frameEpochsSec";
+    end
+    if o.cyclicMode~="off"
+        raw = raw(order);
+        wire = cellfun(@(f) double(opt(f,'frameId',f.cpi)),raw);
+        wire = double(opt(o,'hrrpFrameIds',wire));
+        counts = rv;
+        if ~isempty(rv)
+            data = source.rvMeasurements;
+            if istable(data), data = table2struct(data); end
+            if isfield(data,'frameId')
+                countIds = double(vertcat(data.frameId));
+            else
+                countIds = wire(:);
+                if max(countIndex)~=numel(countIds)
+                    % 表格也可按目标逐行提供同一历元的多个观测。
+                    [~,~,countIndex] = unique(rv(:,1),'stable');
+                end
+            end
+            assert(max(countIndex)==numel(countIds),'MD_ZT:CyclicRv','内存 count 与 CPI 数目不符，请提供逐帧 frameId。');
+            counts(:,1) = countIds(countIndex);
+        end
+        [cyclicInfo,selectedRv] = select_cycle(frames,wire(:),raw,counts,o,[], ...
+            opt(o,'isarDelaySec',0),opt(o,'rvRefOffsetSec',0));
+        if cyclicInfo.applied
+            rv = selectedRv;
+        elseif all(isnan(epochs))
+            epochs = (0:numel(cpi)-1).'*o.cyclicEpochStepSec+opt(o,'isarDelaySec',0);
+            info.epochSource = "options.cyclicEpochStepSec";
+        end
+    end
 end
+if ~isempty(cyclicInfo) && cyclicInfo.applied, return; end
 validateattributes(epochs,{'numeric'},{'real','finite','vector','numel',numel(cpi)});
 assert(numel(unique(epochs))==numel(cpi),'MD_ZT:Epoch','各 CPI 的慢时间必须互异。');
 for k = 1:numel(frames), frames(k).epochSec = double(epochs(k)); end
@@ -259,11 +334,13 @@ f = struct('iq',permute(reshape(complex(words(1,:),words(2,:)),1024,32,n),[2 1 3
     'velocityMps',double(typecast(d(3,:),'int32'))/32);
 end
 
-function rows = unpack_rv(data)
+function [rows,countIndex] = unpack_rv(data)
 if istable(data), data = table2struct(data); end
 assert(isstruct(data) && all(isfield(data,{'epochSec','rangeM','velocityMps'})), ...
     'MD_ZT:RvFields','rvMeasurements 需要 epochSec、rangeM、velocityMps。');
 parts = cell(numel(data),1);
+groups = cell(numel(data),1);
+start = 0;
 for k = 1:numel(data)
     t = double(data(k).epochSec(:));
     r = double(data(k).rangeM);
@@ -278,14 +355,20 @@ for k = 1:numel(data)
         times = repmat(t,size(r,2),1);
     end
     parts{k} = [times,r(:),v(:)];
+    % 按记录而非时间值区分不同播放周期中重复的物理历元。
+    groups{k} = start+repmat((1:numel(t)).',numel(times)/numel(t),1);
+    start = start+numel(t);
 end
 rows = vertcat(parts{:});
+countIndex = vertcat(groups{:});
 assert(isreal(rows) && all(isfinite(rows),'all') && all(rows(:,2)>=0), ...
     'MD_ZT:RvValues','count 测量含无效值。');
 end
 
-function [epochs,rv,timing,loRows] = disk_timing(folder,cpi,explicit,o,board)
+function [epochs,rv,timing,loRows,cyclicInfo] = disk_timing(folder,frames,explicit,o,board)
 % base 表示 RV 段起始时刻。由同一物理时基分别定位 RV 测量和 ISAR 首脉冲。
+cyclicInfo = [];
+cpi = [frames.cpi].';
 schedulePath = fullfile(folder,'epoch_schedule.json');
 manifestPath = fullfile(folder,'frame_manifest.jsonl');
 csvPath = fullfile(folder,'rv_frames.csv');
@@ -318,6 +401,10 @@ if isfile(manifestPath)
     for k = 1:numel(lines)
         row = jsondecode(char(lines(k)));
         manifest{k} = copy_lo_fields(struct(),row);
+        if o.cyclicMode~="off"
+            manifest{k}.loError = strcmpi(opt(row,'status',""),'lo_error') || ...
+                opt(row,'loError',opt(row,'lo_error',false));
+        end
         a = row.rv_frame_id;
         b = row.hrrp_frame_id;
         validateattributes(a,{'numeric'},{'scalar','integer','>=',0,'<',2^32});
@@ -356,13 +443,26 @@ if isempty(loggedIds), loggedIds = planIds; end
 % step2x10 清单可能恰好从首个 CPI 的前一 RV 开始，此时目的帧号已完整匹配。
 hasStepRows = any(cellfun(@(entry) valid_ticks(entry.lo_init_ticks_10) && ...
     valid_ticks(entry.lo_step_ticks_10),manifest));
-indexed = ~isfield(o,'hrrpFrameIds') && ~isempty(explicit) && ...
+indexed = ~isfield(o,'hrrpFrameIds') && (~isempty(explicit) || ...
+    (o.cyclicMode~="off" && ~isempty(csvIds) && ~any(ismember(cpi,loggedIds)))) && ...
     ~(hasStepRows && all(ismember(cpi,edges(:,2)))) && ...
     numel(loggedIds)==numel(cpi) && ~all(ismember(cpi,loggedIds));
 if indexed, wireIds = loggedIds(:); end
 [matched,rowIndex] = ismember(wireIds,edges(:,2));
 loRows = cell(size(wireIds));
 loRows(matched) = manifest(rowIndex(matched));
+if o.cyclicMode~="off"
+    counts = zeros(0,3);
+    if ~isempty(csvIds), counts = [csvIds,csv.range_m,csv.vel_mps]; end
+    [cyclicInfo,rv] = select_cycle(frames,wireIds,loRows,counts,o,planTimes,delay,offset);
+    if cyclicInfo.applied
+        epochs = cyclicInfo.isarEpochsSec;
+        timing = struct('source',"cyclic RV",'isarDelaySec',delay,'rvRefOffsetSec',offset, ...
+            'hrrpFrameIds',wireIds,'pairedByIndex',indexed,'manifestEdges',edges, ...
+            'numMappedCountRows',size(rv,1),'numCountRows',numel(csvIds));
+        return
+    end
+end
 ids = unique([wireIds;planIds(:);edges(:,1);edges(:,2);csvIds]);
 base = nan(size(ids));
 [~,ci] = ismember(wireIds,ids);
@@ -379,6 +479,11 @@ elseif ~isempty(planTimes)
 elseif ~isempty(from)
     base(from(1)) = 0;
     source = "frame_manifest.jsonl (relative physical epochs)";
+elseif ~isempty(cyclicInfo)
+    % 未检测到回卷且无物理时钟记录时，按给定步长保持原始采集顺序。
+    [~,order] = ismember(cyclicInfo.selectedFrameIds,ids);
+    base(order) = cyclicInfo.rvEpochsSec-offset;
+    source = "options.cyclicEpochStepSec";
 elseif ~isempty(ri)
     % CSV 独有接收机时钟，压缩播放与人工换批时无法据此反解场景物理历元。
     [indices,firstRow] = unique(ri,'stable');
@@ -411,6 +516,70 @@ end
 timing = struct('source',source,'isarDelaySec',delay,'rvRefOffsetSec',offset, ...
     'hrrpFrameIds',wireIds,'pairedByIndex',indexed,'manifestEdges',edges, ...
     'numMappedCountRows',size(rv,1),'numCountRows',numel(ri));
+end
+
+function [info,rv] = select_cycle(frames,wire,metadata,counts,o,planTimes,delay,offset)
+%SELECT_CYCLE 以采集帧号连接 count、描述符和目标 CPI 的清单。
+% 功能说明：缺 BIN 的 count 仍参与拟合，缺 count 的帧以锁存描述符判别回卷。
+% 输入参数：frames、metadata 为 CPI 升序帧和清单，wire 为对应线缆帧号列，
+%   counts 为 [帧号 距离(m) 速度(m/s)]，o 为选项，计划和时延单位均为 s。
+% 输出参数：info 为解卷摘要，rv 为 [历元(s) 距离(m) 速度(m/s) 选后 CPI 下标]。
+validateattributes(wire,{'numeric'},{'column','numel',numel(frames),'integer','nonnegative','finite'});
+assert(numel(unique(wire))==numel(wire),'MD_ZT:WireIds','线缆帧号必须唯一。');
+validateattributes(delay,{'numeric'},{'scalar','real','finite'});
+validateattributes(offset,{'numeric'},{'scalar','real','finite'});
+dt = opt(o,'cyclicEpochStepSec',[]);
+origin = 0;
+if ~isempty(planTimes)
+    dt = median(diff(planTimes));
+    assert(all(abs(diff(planTimes)-dt)<=1e-8*dt),'MD_ZT:CyclicStep','循环解卷需要等步长历元计划。');
+    origin = planTimes(1);
+end
+assert(~isempty(dt),'MD_ZT:CyclicStep','无历元计划时请指定 cyclicEpochStepSec。');
+args = struct('epochStepSec',dt,'strategy',opt(o,'cyclicStrategy',"best_cycle"), ...
+    'expectedCycleLength',opt(o,'expectedCycleLength',[]),'associationGateM',opt(o,'associationGateM',500));
+ids = unique(counts(:,1),'stable');
+if isempty(ids)
+    ids = wire;
+elseif ~all(ismember(wire,ids))
+    % 两种流独立丢帧。用首条 count 作参考恢复跨 uint32 零点的采集顺序。
+    ids = union(ids,wire,'stable');
+    [~,order] = sort(mod(ids-ids(1)+2^31,2^32)-2^31);
+    ids = ids(order);
+end
+[~,bin] = ismember(ids,wire);
+[~,group] = ismember(counts(:,1),ids);
+rows = cell(numel(ids),1);
+if ~isempty(group)
+    rows = accumarray(group,(1:numel(group)).',[numel(ids),1],@(idx){idx},{[]});
+end
+input = repmat(struct('frameId',0,'rangesM',[],'velsMps',[],'cpi',[], ...
+    'hasCompleteCpi',false,'loError',false),numel(ids),1);
+for k = 1:numel(ids)
+    input(k).frameId = ids(k);
+    if bin(k)>0
+        f = frames(bin(k));
+        meta = metadata{bin(k)};
+        input(k).cpi = f.cpi;
+        input(k).hasCompleteCpi = opt(meta,'hasCompleteCpi',true);
+        input(k).loError = opt(meta,'loError',false);
+        input(k).rangesM = f.rangeM;
+        input(k).velsMps = f.velocityMps;
+    end
+    if ~isempty(rows{k})
+        input(k).rangesM = counts(rows{k},2);
+        input(k).velsMps = counts(rows{k},3);
+    end
+end
+[u,info] = md_zt_unwrap_cyclic_frames(input,args);
+info.applied = info.detected || o.cyclicMode=="force";
+info.epochStepSec = double(dt);
+info.rvEpochsSec = origin+u.rvEpochsSec+offset;
+info.isarEpochsSec = origin+u.isarEpochsSec+delay;
+% 第四列为零表示该 count 没有可用图像，关联时由邻近 CPI 外推。
+[selected,pos] = ismember(group,u.rvIndices);
+[~,anchor] = ismember(group(selected),u.isarIndices);
+rv = [info.rvEpochsSec(pos(selected)),counts(selected,2:3),anchor];
 end
 
 function frame = copy_lo_fields(frame,source)
@@ -505,7 +674,7 @@ for k = order(:).'
     predicted = lastR+lastV.*(f.epochSec-lastT);
     [tracks,seen] = nearest_pairs(predicted,f.rangeM,gate);
     new = setdiff((1:numel(f.rangeM)).',seen,'stable');
-    for s = new.'
+    for s = reshape(new, 1, [])
         id = f.targetId(s);
         if ismember(id,ids), id = max(ids)+1; end
         ids(end+1,1) = id; %#ok<AGROW>
@@ -531,11 +700,11 @@ pairs = matchpairs(d/max(1,gate),min(size(d))+1);
 left = pairs(:,1); right = pairs(:,2);
 end
 
-function records = associate_rv(frames,slots,rv,gate)
+function records = associate_rv(frames,slots,rv,gate,cycleApplied)
 % 对独立采样的 RV 在其实际测量时刻做关联。第四列标记最近一次 HRRP 观测。
 t = [frames.epochSec].';
 records = repmat({zeros(0,4)},size(slots,2),1);
-for epoch = unique(rv(:,1)).'
+for epoch = reshape(unique(rv(:,1)), 1, [])
     obs = rv(rv(:,1)==epoch,:);
     anchor = zeros(size(records));
     prediction = nan(size(records));
@@ -549,6 +718,8 @@ for epoch = unique(rv(:,1)).'
         end
         s = slots(k,i);
         anchor(i) = k;
+        % 回卷首帧虽借邻帧预测，不能挤掉邻帧自身的锁存记录。
+        if cycleApplied, anchor(i) = obs(1,4); end
         prediction(i) = frames(k).rangeM(s)+frames(k).velocityMps(s)*(epoch-t(k));
     end
     [ii,jj] = nearest_pairs(prediction,obs(:,2),gate);
@@ -653,11 +824,7 @@ if nnz(good)>=9
     peaks = table(t(good),tracks(good),'VariableNames',{'slowTimeSec','extractedTipPeakHz'});
     step = diff(peaks.slowTimeSec);
     if max(abs(step-median(step))) <= 1e-8*median(step)
-        idCfg.sampleStepSec = median(step);
-        nyquist = 0.5/idCfg.sampleStepSec;
-        if nyquist>idCfg.minFrequencyHz
-            idCfg.maxFrequencyHz = min(idCfg.maxFrequencyHz,nyquist);
-        end
+        idCfg = set_sample_step(idCfg,median(step));
     end
     identification = md_identify_tip_mode_batch(peaks, ...
         struct('Cfg',idCfg,'DopplerBinHz',fd(2)-fd(1)));
@@ -675,6 +842,18 @@ out = struct('targetIndex',id,'tFrames',t,'cpi',[frames(kList).cpi].','targetId'
     'aHat',aHat,'accelerationSource',fitSource,'status',status,'fitRecord', ...
     table(record(:,1),record(:,2),record(:,3),isCount, ...
     'VariableNames',{'epochSec','rangeM','velocityMps','isCount'}));
+end
+
+function cfg = set_sample_step(cfg,dt)
+%SET_SAMPLE_STEP 用慢时间采样步长约束识别频带。
+% 功能说明：仅在奈奎斯特频率高于搜索下限时收紧搜索上限。
+% 输入参数：cfg 为识别配置，dt 为正标量采样间隔 (s)。
+% 输出参数：cfg 为更新采样间隔和搜索上限 (Hz) 的配置。
+cfg.sampleStepSec = dt;
+nyquist = 0.5/dt;
+if nyquist>cfg.minFrequencyHz
+    cfg.maxFrequencyHz = min(cfg.maxFrequencyHz,nyquist);
+end
 end
 
 function shifts = frame_shifts(allShifts,k,s,nFrames,nSlots,na)
