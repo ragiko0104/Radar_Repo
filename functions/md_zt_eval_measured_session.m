@@ -3,12 +3,13 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %
 % 功能说明：
 %   在各自的物理历元关联 count 观测和锁存描述符，用距离二次拟合加速度。
-%   MODEL_CA 使用每帧实际本振槽和板内已对齐的 HRRP。全场门峰值进入 H0–H3 识别器。
+%   MODEL_CA 使用当帧本振槽和板内已对齐的 HRRP。可按相对距离限定锥尖搜索与积分。
 %
 % 输入参数：
 %   sessionDirOrData - 实验目录，或含 hrrpFrames 的标量结构。每帧为标量结构，
 %     含 iq (32×1024×N)、cpi、rangeM、velocityMps、epochSec（首脉冲时刻，s），
-%     可附 targetId（默认 0:N-1）。可选 rvMeasurements 含 epochSec、rangeM、
+%     可附当帧描述符槽 targetId（默认 0:N-1）及 relay 同名的 lo_* 清单字段。
+%     可选 rvMeasurements 含 epochSec、rangeM、
 %     velocityMps，可给逐历元结构数组或 K×N 数值记录。
 %   options - 可选标量结构。targetIds 默认全部，按首见的零基航迹编号筛选；
 %     associationGateM 默认 500 m。frequencyBiasHz 按当帧零基描述符槽循环，
@@ -16,6 +17,10 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     若 CPI 与 relay 独立计数，可按同一顺序给 hrrpFrameIds（uint32 线缆帧号）。
 %     rcmcShifts 为已应用的位移 (bin)，默认零，支持 32×1、32×K、32×K×槽，
 %     或按帧给 cell，每项 32×N，K 轴按 CPI 升序。gateHalfWidthBins 取 ca_chain 默认。
+%     loClockHz 默认 400e6 Hz。loTrackingMode、cropWindowMode 默认 "AUTO"，
+%     有效 step2x10 槽自动使用移动量化本振、固定首脉冲截窗。也可指定共享模式名。
+%     tipGateSearchBoundsM 为相对先验中心的递增两元素距离窗 (m)，默认 [] 搜全幅。
+%     tipGateRangeOffsetM 为加到距离窗两端的物理偏心 (m)，正值向远距，默认 0。
 %     rcmcSearchRadiusBins 为可选的板端 VIO 搜索半径 (bin)，仅记录到 sessionInfo；
 %     默认 [] 表示未提供实板读数。
 %     slowTimeZeroPaddingFactor 默认 8。idCfg 可覆盖识别参数。
@@ -27,6 +32,10 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     主机接收时间（十进制纳秒字符串，保留全部有效位）和 viewer 日志匹配标志。
 %     perTarget 中 tracksHz、isarImages 与 tFrames 逐帧对应。rangeFitRmsM 仅在
 %     距离二次拟合可辨时有值；两点用速度斜率，单点按匀速成像并标注来源。
+%     sessionInfo.hrrpFrames(k).slotMetadata 按描述符列出清单来源、实际相位来源、
+%     两种模式、逐脉冲起点 (cell，每项 Na×1 s 或 [])。burst 仅归档，沿用标量。
+%     perTarget.frameMetadata 为本航迹逐帧选中的行，另含 G2 标量起点 (s)、
+%     一基闭区间搜索门与积分门、选中 bin 及命中标志。无有效门内能量时峰值为 NaN。
 
 if nargin < 2 || isempty(options), options = struct(); end
 validateattributes(options, {'struct'}, {'scalar'});
@@ -46,6 +55,19 @@ p.cropCenterOffsetBinsEffective = 110;
 p.phaseCompensationMode = "MODEL_CA";
 p.slowTimeZeroPaddingFactor = opt(options,'slowTimeZeroPaddingFactor',p.slowTimeZeroPaddingFactor);
 half = opt(options,'gateHalfWidthBins',cfg.ca.gateHalfWidthBins);
+gateBounds = opt(options,'tipGateSearchBoundsM',[]);
+if ~isempty(gateBounds)
+    validateattributes(gateBounds,{'numeric'},{'vector','numel',2,'real','finite','increasing'}, ...
+        mfilename,'options.tipGateSearchBoundsM');
+end
+rangeOffset = opt(options,'tipGateRangeOffsetM',0);
+validateattributes(rangeOffset,{'numeric'},{'scalar','real','finite'},mfilename,'options.tipGateRangeOffsetM');
+clockHz = opt(options,'loClockHz',400e6);
+validateattributes(clockHz,{'numeric'},{'scalar','real','positive','finite'},mfilename,'options.loClockHz');
+p.loQuantizationHz = double(clockHz);
+loMode = read_mode(options,'loTrackingMode', ...
+    ["FIXED_FIRST_PULSE","MOVING_CONTINUOUS","MOVING_QUANTIZED_400MHZ"]);
+cropMode = read_mode(options,'cropWindowMode',["MOVING_VELOCITY","FIXED_FIRST_PULSE"]);
 gateM = opt(options,'associationGateM',500);
 bias = opt(options,'frequencyBiasHz',[20e6;45e6]);
 validateattributes(p.slowTimeZeroPaddingFactor,{'numeric'},{'scalar','integer','positive','finite'});
@@ -59,6 +81,13 @@ idCfg.dwellSec = w.Na*w.Ta;
 nf = w.Na*p.slowTimeZeroPaddingFactor;
 fd = ((0:nf-1).'-floor(nf/2))/(nf*w.Ta);
 [frames, rv, info] = load_session(sessionDirOrData,options,board);
+info.loClockHz = p.loQuantizationHz;
+info.tipGateSearchBoundsM = double(gateBounds(:).');
+info.tipGateRangeOffsetM = double(rangeOffset);
+gateBounds = double(gateBounds(:)) + info.tipGateRangeOffsetM;
+for k = 1:numel(frames)
+    frames(k).slotMetadata = resolve_slot_lo(frames(k),p,w.Na,info.loClockHz,loMode,cropMode);
+end
 info.rcmcSearchRadiusBins = opt(options,'rcmcSearchRadiusBins',[]);
 if ~isempty(info.rcmcSearchRadiusBins)
     validateattributes(info.rcmcSearchRadiusBins,{'numeric'}, ...
@@ -74,7 +103,7 @@ assert(all(found) && numel(unique(indices)) == numel(indices), ...
 for i = 1:numel(indices)
     j = indices(i);
     [perTarget(i),rows(i)] = process_track(frames,slots(:,j),ids(j),measurements{j}, ...
-        w,p,fd,half,bias,idCfg,options); %#ok<AGROW>
+        w,p,fd,half,gateBounds,bias,idCfg,options); %#ok<AGROW>
 end
 info.hrrpFrames = frames;
 info.processingSettings = p;
@@ -122,9 +151,10 @@ for k = 1:numel(raw)
     id = opt(f,'targetId',0:n-1);
     validateattributes(id,{'numeric'},{'vector','numel',n,'integer','nonnegative','finite'});
     assert(numel(unique(id))==n,'MD_ZT:Descriptor','同帧 targetId 必须唯一。');
-    frames(k,1) = struct('cpi',double(f.cpi),'targetId',double(id(:)), ...
+    frame = struct('cpi',double(f.cpi),'targetId',double(id(:)), ...
         'rangeM',double(f.rangeM(:)),'velocityMps',double(f.velocityMps(:)), ...
-        'epochSec',opt(f,'epochSec',NaN),'iq',f.iq); %#ok<AGROW>
+        'epochSec',opt(f,'epochSec',NaN),'iq',f.iq);
+    frames(k,1) = copy_lo_fields(frame,f); %#ok<AGROW>
 end
 [cpi,order] = sort([frames.cpi].');
 frames = frames(order);
@@ -134,7 +164,10 @@ if ~isempty(explicit)
 end
 if ~isstruct(source)
     info.captureIndex = read_capture_index(source,files(order),frames);
-    [epochs,rv,timing] = disk_timing(source,cpi,explicit,o,board);
+    [epochs,rv,timing,loRows] = disk_timing(source,cpi,explicit,o,board);
+    for k = 1:numel(frames)
+        if ~isempty(loRows{k}), frames(k) = copy_lo_fields(frames(k),loRows{k}); end
+    end
     info.epochSource = timing.source;
     info.timing = timing;
 elseif ~isempty(explicit)
@@ -251,7 +284,7 @@ assert(isreal(rows) && all(isfinite(rows),'all') && all(rows(:,2)>=0), ...
     'MD_ZT:RvValues','count 测量含无效值。');
 end
 
-function [epochs,rv,timing] = disk_timing(folder,cpi,explicit,o,board)
+function [epochs,rv,timing,loRows] = disk_timing(folder,cpi,explicit,o,board)
 % base 表示 RV 段起始时刻。由同一物理时基分别定位 RV 测量和 ISAR 首脉冲。
 schedulePath = fullfile(folder,'epoch_schedule.json');
 manifestPath = fullfile(folder,'frame_manifest.jsonl');
@@ -276,12 +309,15 @@ validateattributes(delay,{'numeric'},{'scalar','real','finite'});
 validateattributes(offset,{'numeric'},{'scalar','real','finite'});
 % 每条 manifest 是 RV(k) -> HRRP(k+1)。末条 dt_sec=null，无后继约束。
 edges = zeros(0,3);
+manifest = cell(0,1);
 if isfile(manifestPath)
     lines = strip(readlines(manifestPath,'Encoding','UTF-8'));
     lines(lines=="") = [];
     edges = nan(numel(lines),3);
+    manifest = cell(numel(lines),1);
     for k = 1:numel(lines)
         row = jsondecode(char(lines(k)));
+        manifest{k} = copy_lo_fields(struct(),row);
         a = row.rv_frame_id;
         b = row.hrrp_frame_id;
         validateattributes(a,{'numeric'},{'scalar','integer','>=',0,'<',2^32});
@@ -317,9 +353,16 @@ assert(numel(unique(wireIds))==numel(cpi),'MD_ZT:WireIds','hrrpFrameIds 必须�
 loggedIds = unique(csvIds,'stable');
 if isempty(loggedIds), loggedIds = edges(:,1); end
 if isempty(loggedIds), loggedIds = planIds; end
+% step2x10 清单可能恰好从首个 CPI 的前一 RV 开始，此时目的帧号已完整匹配。
+hasStepRows = any(cellfun(@(entry) valid_ticks(entry.lo_init_ticks_10) && ...
+    valid_ticks(entry.lo_step_ticks_10),manifest));
 indexed = ~isfield(o,'hrrpFrameIds') && ~isempty(explicit) && ...
+    ~(hasStepRows && all(ismember(cpi,edges(:,2)))) && ...
     numel(loggedIds)==numel(cpi) && ~all(ismember(cpi,loggedIds));
 if indexed, wireIds = loggedIds(:); end
+[matched,rowIndex] = ismember(wireIds,edges(:,2));
+loRows = cell(size(wireIds));
+loRows(matched) = manifest(rowIndex(matched));
 ids = unique([wireIds;planIds(:);edges(:,1);edges(:,2);csvIds]);
 base = nan(size(ids));
 [~,ci] = ismember(wireIds,ids);
@@ -368,6 +411,87 @@ end
 timing = struct('source',source,'isarDelaySec',delay,'rvRefOffsetSec',offset, ...
     'hrrpFrameIds',wireIds,'pairedByIndex',indexed,'manifestEdges',edges, ...
     'numMappedCountRows',size(rv,1),'numCountRows',numel(ri));
+end
+
+function frame = copy_lo_fields(frame,source)
+%COPY_LO_FIELDS 将 relay 原始本振字段挂接到帧。
+% 功能说明：缺失字段统一填 []，保留输入 tick 类型。
+% 输入参数：frame、source 为标量结构，source 为清单行或内存帧。
+% 输出参数：frame 为附有五项清单字段的标量结构。
+for name = ["lo_init_ticks_10","lo_step_ticks_10","lo_ticks_10","lo_active_targets","lo_parked_slots"]
+    frame.(name) = opt(source,name,[]);
+end
+end
+
+function mode = read_mode(options,name,allowed)
+%READ_MODE 读取自动或显式的本振、截窗模式。
+% 功能说明：空值与空文本均取 "AUTO"。
+% 输入参数：options 为标量结构，name 为字段名，allowed 为可选模式字符串行向量。
+% 输出参数：mode 为已校验的大写标量 string。
+value = opt(options,name,"AUTO");
+mustBeTextScalar(value);
+mode = upper(strip(string(value)));
+if mode == "", mode = "AUTO"; end
+assert(ismember(mode,["AUTO",allowed]),'MD_ZT:Mode','无效的 %s。',name);
+end
+
+function metadata = resolve_slot_lo(frame,p,na,clockHz,loMode,cropMode)
+%RESOLVE_SLOT_LO 按每帧描述符槽解析本振与截窗设置。
+% 功能说明：仅对有效 step2x10 槽按整数表递推，分开记录清单与相位所用来源。
+% 输入参数：frame、p 为帧和共享设置，na 为脉冲数，clockHz 为 tick 频率 (Hz)，
+%   loMode、cropMode 为已校验的模式字符串。
+% 输出参数：metadata 为逐槽 table，起点 cell 的非空项均为 na×1 double (s)。
+descriptorSlot = frame.targetId;
+n = numel(descriptorSlot);
+eligible = descriptorSlot<10;
+active = frame.lo_active_targets;
+parked = frame.lo_parked_slots;
+if ~isempty(active)
+    validateattributes(active,{'numeric'},{'scalar','real','finite','integer','nonnegative'});
+    eligible = eligible & descriptorSlot<active;
+end
+if ~isempty(parked)
+    validateattributes(parked,{'numeric'},{'vector','real','integer','>=',0,'<',10});
+    eligible = eligible & ~ismember(descriptorSlot,parked);
+end
+loManifestSource = repmat("none",n,1);
+if valid_ticks(frame.lo_ticks_10) && all(frame.lo_ticks_10>=0)
+    loManifestSource(eligible) = "manifest_burst";
+end
+hasStepTable = valid_ticks(frame.lo_init_ticks_10) && all(frame.lo_init_ticks_10>=0) && ...
+    valid_ticks(frame.lo_step_ticks_10);
+hasStep = eligible & hasStepTable;
+loManifestSource(hasStep) = "manifest_step2x10";
+loStartSecPerPulse = cell(n,1);
+if any(hasStep)
+    idx = descriptorSlot(hasStep)+1;
+    init = double(frame.lo_init_ticks_10(idx));
+    step = double(frame.lo_step_ticks_10(idx));
+    starts = (init(:).' + (0:na-1).' .* step(:).') ./ clockHz;
+    assert(all(isfinite(starts),'all'),'MD_ZT:LoStarts','逐脉冲本振起点超出有限秒数范围。');
+    loStartSecPerPulse(hasStep) = num2cell(starts,1).';
+end
+loTrackingMode = repmat(loMode,n,1);
+if loMode=="AUTO"
+    loTrackingMode(:) = p.loTrackingMode;
+    loTrackingMode(hasStep) = "MOVING_QUANTIZED_400MHZ";
+end
+cropWindowMode = repmat(cropMode,n,1);
+if cropMode=="AUTO"
+    cropWindowMode(:) = p.cropWindowMode;
+    cropWindowMode(hasStep) = "FIXED_FIRST_PULSE";
+end
+loSource = repmat("scalar_fallback",n,1);
+loSource(hasStep & loTrackingMode~="FIXED_FIRST_PULSE") = "manifest_step2x10";
+metadata = table(descriptorSlot,loManifestSource,loSource,loStartSecPerPulse,loTrackingMode,cropWindowMode);
+end
+
+function ok = valid_ticks(x)
+%VALID_TICKS 检查本振表的长度与整数值。
+% 功能说明：初值及步长共用结构检查，初值的符号由调用方检查。
+% 输入参数：x 为原始清单字段或 []，单位 tick。
+% 输出参数：ok 为标量 logical。
+ok = isnumeric(x) && isreal(x) && isvector(x) && numel(x)>=10 && all(isfinite(x)) && all(x==fix(x));
 end
 
 function [slots,ids] = associate_frames(frames,gate)
@@ -435,7 +559,7 @@ for epoch = unique(rv(:,1)).'
 end
 end
 
-function [out,row] = process_track(frames,slots,id,measured,w,p,fd,half,bias,idCfg,o)
+function [out,row] = process_track(frames,slots,id,measured,w,p,fd,half,gateBounds,bias,idCfg,o)
 kList = find(slots>0);
 [t,order] = sort([frames(kList).epochSec].');
 kList = kList(order);
@@ -478,26 +602,48 @@ doVariance = opt(o,'includeVarianceImage',false);
 if doVariance, variance = cell(n,1); end
 tracks = nan(n,1);
 gateBins = nan(n,1);
+frameRows = cell(n,1);
+loStartSec = zeros(n,1);
+searchBins = repmat([1,p.hrrfBins],n,1);
+integrationBins = nan(n,2);
 for j = 1:n
     k = kList(j);
     s = slots(k);
     hz = bias(mod(wireIds(j),numel(bias))+1);
     prior = isar_cone_processing_prior(latched,j,aHat,hz,w);
+    meta = frames(k).slotMetadata(s,:);
+    frameRows{j} = meta;
+    % G2 截窗以描述符的未量化参考起点定位；硬件 tick 只描述去斜用的 LO。
+    loStartSec(j) = prior.loStartSec;
+    prior.loStartSecPerPulse = meta.loStartSecPerPulse{1};
+    pFrame = p;
+    pFrame.loTrackingMode = meta.loTrackingMode;
+    pFrame.cropWindowMode = meta.cropWindowMode;
     shifts = frame_shifts(opt(o,'rcmcShifts',[]),k,s,numel(frames),numel(frames(k).targetId),w.Na);
     pulseTime = t(j)+(0:w.Na-1).'*w.Ta;
-    ref = isarpath_prior_phase(w,prior,pulseTime,p,shifts,"MODEL_CA");
+    ref = isarpath_prior_phase(w,prior,pulseTime,pFrame,shifts,"MODEL_CA");
+    if ~isempty(gateBounds)
+        searchBins(j,:) = tip_search_bins(gateBounds,w,prior,pFrame,ref);
+    end
     H = double(frames(k).iq(:,:,s));
-    total = isarpath_phase_compensate(H,p,ref);
-    [images{j},valid] = isarpath_azimuth_fft(total,p);
+    total = isarpath_phase_compensate(H,pFrame,ref);
+    [images{j},valid] = isarpath_azimuth_fft(total,pFrame);
     if valid
-        [tracks(j),gateBins(j)] = extract_peak(total,fd,half);
+        [tracks(j),gateBins(j),integrationBins(j,:)] = extract_peak(total,fd,half,searchBins(j,:));
     end
     if doVariance
-        pv = p;
+        pv = pFrame;
         pv.phaseCompensationMode = "VARIANCE_UNIT";
         variance{j} = isarpath_azimuth_fft(isarpath_phase_compensate(H,pv),pv);
     end
 end
+frameMetadata = vertcat(frameRows{:});
+frameMetadata.cpi = [frames(kList).cpi].';
+frameMetadata.loStartSec = loStartSec;
+frameMetadata.tipRangeBin = gateBins;
+frameMetadata.tipGateSearchBins = searchBins;
+frameMetadata.tipGateIntegrationBins = integrationBins;
+frameMetadata.tipGateHit = ~isempty(gateBounds) & isfinite(gateBins);
 good = isfinite(tracks);
 identification = [];
 mode = "";
@@ -524,6 +670,7 @@ row = struct('targetIndex',id,'numFrames',nnz(good),'fittedAccelMps2',aHat, ...
     'fpHz',theta(1),'alphaDeg',theta(2),'swingAmpDeg',theta(3),'fwHz',theta(4),'status',status);
 out = struct('targetIndex',id,'tFrames',t,'cpi',[frames(kList).cpi].','targetId',wireIds, ...
     'rangeM',r,'velocityMps',v,'tracksHz',tracks,'gateCenterBins',gateBins, ...
+    'tipRangeBin',gateBins,'frameMetadata',frameMetadata, ...
     'isarImages',{images},'varianceIsarImages',{variance},'identification',identification, ...
     'aHat',aHat,'accelerationSource',fitSource,'status',status,'fitRecord', ...
     table(record(:,1),record(:,2),record(:,3),isCount, ...
@@ -548,9 +695,61 @@ validateattributes(shifts,{'numeric'},{'real','finite','column','numel',na});
 shifts = double(shifts);
 end
 
-function [hz,b] = extract_peak(total,fd,half)
-[~,b] = max(sum(abs(total).^2,1));
-gate = max(1,b-half):min(size(total,2),b+half);
+function bins = tip_search_bins(boundsM,w,prior,p,ref)
+%TIP_SEARCH_BINS 将相对先验中心的距离窗映射到板内已对齐的 HRRP 列。
+% 功能说明：从首脉冲裁剪坐标恢复正频谱距离轴，裁掉 1024 列以外的部分。
+% 输入参数：boundsM 为含系统偏心的 2×1 距离窗 (m)，w、prior、p、ref
+%   分别为当前实测波形、运动先验、处理设置和 MODEL_CA 相位参考结构。
+% 输出参数：bins 为 1×2 double，一基闭区间 [首列 末列]。
+% RCMC 对齐到首脉冲。两个 G5 模式的裁剪中心都映射到一基列 floor(Nr/2)+1。
+% fixedGateOffsetHz 已扣除该脉冲的实际裁剪中心、色散及传入的 RCMC 位移。
+centre = floor(p.hrrfBins/2)+1 + ref.fixedGateOffsetHz/p.frequencyBinSpacingHz;
+% 正频支路在零拍频处折叠。用孔径中点的有符号 IF 判定距离轴方向。
+mid = ref.apertureMidpointSec(1);
+arrival = 2*(prior.rangeM + prior.velocityMps*mid + 0.5*prior.accelerationMps2*mid^2)/w.propagationSpeed;
+velocity = prior.velocityMps + prior.accelerationMps2*mid;
+lo = prior.loStartSec;
+if p.loTrackingMode=="FIXED_FIRST_PULSE"
+    lo = round(lo*w.fs)/w.fs;
+elseif ~isempty(prior.loStartSecPerPulse)
+    lo = prior.loStartSecPerPulse(1);
+end
+signedHz = w.kr*(arrival-lo) + 2*velocity/w.propagationSpeed*(w.fL+w.kr*(mid-arrival));
+if p.loTrackingMode=="FIXED_FIRST_PULSE" && p.cropWindowMode=="MOVING_VELOCITY"
+    % 旧相位分支保留有符号的中心频率。G5 截取的仍是折叠后的正频谱。
+    centre = centre + (abs(signedHz)-signedHz)/p.frequencyBinSpacingHz;
+end
+% 以 m 表示中心到零拍频的有符号距离，跨零时取折叠区间的完整像。
+fromDcM = signedHz*p.rangeBinSpacingM/p.frequencyBinSpacingHz;
+endsM = fromDcM + boundsM;
+if endsM(1)>=0
+    displacementM = boundsM + min(0,2*fromDcM);
+elseif endsM(2)<=0
+    displacementM = -flipud(boundsM) - max(0,2*fromDcM);
+else
+    displacementM = [0;max(abs(endsM))] - abs(fromDcM);
+end
+relativeM = ((1:p.hrrfBins) - centre)*p.rangeBinSpacingM;
+keep = find(relativeM>=displacementM(1) & relativeM<=displacementM(2));
+assert(~isempty(keep),'MD_ZT:EmptyTipGate','指定锥尖距离窗与本帧 HRRP 无共同距离单元。');
+bins = keep([1 end]);
+end
+
+function [hz,b,limits] = extract_peak(total,fd,half,searchBins)
+%EXTRACT_PEAK 在给定距离窗内选列、积分并细化多普勒峰。
+% 功能说明：搜索窗同时限制门中心与积分边缘，零能量返回 NaN。
+% 输入参数：total 为 Na×Nr 复距离像，fd 为多普勒轴 (Hz)，half 为积分半宽 (bin)，
+%   searchBins 为 1×2 一基搜索边界。
+% 输出参数：hz 为峰频率 (Hz)，b 为门中心，limits 为 1×2 实际积分边界 (bin)。
+candidate = searchBins(1):searchBins(2);
+[energy,idx] = max(sum(abs(total(:,candidate)).^2,1));
+if energy==0
+    hz = NaN; b = NaN; limits = [NaN NaN];
+    return
+end
+b = candidate(idx);
+limits = [max(searchBins(1),b-half),min(searchBins(2),b+half)];
+gate = limits(1):limits(2);
 spectrum = fftshift(fft(total(:,gate),numel(fd),1),1)/size(total,1);
 power = sum(abs(spectrum).^2,2);
 [~,i0] = max(power);

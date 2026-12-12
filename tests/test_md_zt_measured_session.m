@@ -5,6 +5,7 @@ function test_md_zt_measured_session()
 %   11 个物理历元用 ca_chain 四点锥体合成浮点总场，另放一条负速度校准轨。
 %   交替交换两个目标的板内槽号，按小端协议写盘。独立浮点图谱作为峰位参考。
 %   同时检查双帧短会话、两个接收器的归档格式及 AWG 计划的 Python 字段。
+%   另用带有已知门内谱线的定点 HRRP 检查整数步进本振、距离门与识别的联合闭环。
 %   全程使用临时目录。
 % 输入参数：
 %   无。无需 FPGA、仪器或已有采集文件。
@@ -114,6 +115,9 @@ assert(isequal(idx.binFile,binFiles) && isequal(idx.cpi,ids(1:2)) && ...
 assert(short.sessionInfo.rcmcSearchRadiusBins==32);
 assert(all(short.summaryTable.numFrames==2 & short.summaryTable.status=="INSUFFICIENT_FRAMES"));
 primary = short.perTarget(1);
+assert(isequal(primary.frameMetadata.loManifestSource,["none";"manifest_burst"]) && ...
+    all(primary.frameMetadata.loSource=="scalar_fallback") && ...
+    numel(short.sessionInfo.hrrpFrames(2).lo_ticks_10)==10);
 assert(isempty(primary.identification) && primary.accelerationSource=="velocity_slope" && ...
     abs(primary.aHat-aTrue)<1e-10 && isnan(short.summaryTable.rangeFitRmsM(1)));
 assert(max(abs(primary.tracksHz-referenceHz(1:2)))<1e-4);
@@ -147,11 +151,230 @@ assert(all(inMemory.perTarget(1).fitRecord.isCount) && ...
     inMemory.sessionInfo.rcmcSearchRadiusBins==0 && ...
     isequal(inMemory.perTarget(1).isarImages,primary.isarImages));
 check_batch_limits(tmp,rv_isar_path_root,t);
+check_step2x10_tip_gate(tmp,board);
+check_lo_fallbacks();
+check_signed_gate(board);
 fprintf(['PASS test_md_zt_measured_session: legacy 11-frame a=%.12g, absErr=%.3g m/s^2, ', ...
     'velocitySlope=%.12g m/s^2, rangeRMS=%.3g m, peakMaxErr=%.3g Hz, mode=%s; ', ...
     'pair a=%.12g m/s^2, status=%s; receiver timestamps %s, %s ns\n'], ...
     tr.aHat,abs(tr.aHat-aTrue),T.velSlopeAccelMps2,T.rangeFitRmsM, ...
     max(abs(tr.tracksHz-referenceHz)),T.selectedMode,primary.aHat,primary.status,stamps(1),stamps(2));
+end
+
+function check_step2x10_tip_gate(tmp,board)
+%CHECK_STEP2X10_TIP_GATE 验证模式 A 会话和两个独立对照。
+% 功能说明：写入 16 帧换槽 HRRP 及倒序 relay 清单，检验补偿、距离门和盲识别。
+% 输入参数：tmp 为临时根目录，board 为板端配置结构。
+% 输出参数：无，失败时抛出断言。
+folder = fullfile(tmp,'step2x10');
+mkdir(folder);
+% 合成板内已对齐的 HRRP。相位由共享模型正向调制，谱线、槽序、整数表独立指定。
+w = board.isar;
+w.kr = (w.fH-w.fL)/w.Tr;
+w.propagationSpeed = 3e8;
+p = isarpath_settings(w);
+p.loTrackingMode = "MOVING_QUANTIZED_400MHZ";
+p.timeWindowMode = "MOVING_PULSE";
+p.cropWindowMode = "FIXED_FIRST_PULSE";
+clockHz = 400e6;
+bias = [18e6;45e6];
+t = (0:15).'/4;
+m = (0:w.Na-1).';
+local = m*w.Ta;
+a = -24;
+idCfg = isar_tip_motion_cfg(struct('lambdaM',2*w.propagationSpeed/(w.fL+w.fH), ...
+    'dwellSec',w.Na*w.Ta,'prfHz',1/w.Ta));
+theta = [1,8,0,1,0,0];
+tipHz = isar_tip_motion_doppler(t,theta,idCfg);
+tipM = isar_tip_motion_kinematics(t,1,8,0,1,0,0,idCfg);
+toneHz = tipHz + 0.02*randn(RandStream('mt19937ar','Seed',29),size(t));
+tipBin = zeros(size(t));
+tailBin = zeros(size(t));
+slot = zeros(size(t));
+g2 = zeros(size(t));
+expectSearch = zeros(numel(t),2);
+expectedStarts = cell(size(t));
+shifts = cell(size(t));
+lines = strings(size(t));
+wireIds = mod(2^32-3+(0:numel(t)-1).',2^32);
+for k = 1:numel(t)
+    order = slot_order(k);
+    s = find(order==1);
+    slot(k) = s-1;
+    r = [9000.0625-240*t(k)+0.5*a*t(k)^2;17000+300*t(k)];
+    v = [-240+a*t(k);300];
+    r = r(order); v = v(order);
+    scalar = 2*r/w.propagationSpeed - bias/w.kr;
+    init = round(scalar*clockHz);
+    step = round(2*v*w.Ta/w.propagationSpeed*clockHz);
+    assert(step(s)<0 && step(3-s)>0);
+    g2(k) = scalar(s);
+    prior = struct('epochSec',t(k),'rangeM',r(s),'velocityMps',v(s),'accelerationMps2',a, ...
+        'beatOffsetHz',bias(s),'loStartSec',g2(k));
+    prior.loStartSecPerPulse = (init(s)+m*step(s))/clockHz;
+    assert(any(round((g2(k)+2*v(s)*local/w.propagationSpeed)*clockHz) ~= init(s)+m*step(s)));
+    expectedStarts{k} = prior.loStartSecPerPulse;
+    shifts{k} = zeros(w.Na,2);
+    shifts{k}(:,s) = round(w.kr/p.frequencyBinSpacingHz * ...
+        (2*(v(s)*local+0.5*a*local.^2)/w.propagationSpeed-m*step(s)/clockHz));
+    ref = isarpath_prior_phase(w,prior,t(k)+local,p,shifts{k}(:,s),"MODEL_CA");
+    centre = floor(p.hrrfBins/2)+1+round(ref.fixedGateOffsetHz/p.frequencyBinSpacingHz);
+    expectSearch(k,:) = centre+[-46 -28];
+    tipBin(k) = centre+round(tipM(k)/p.rangeBinSpacingM);
+    tailBin(k) = centre+2;
+    tip = exp(2j*pi*toneHz(k)*local).*conj(ref.phaseCorrection);
+    tail = exp(2j*pi*140*local).*conj(ref.phaseCorrection);
+    iq = complex(zeros(w.Na,p.hrrfBins,2));
+    iq(:,tipBin(k),s) = tip;
+    iq(:,tailBin(k),s) = 8*tail;
+    iq(:,expectSearch(k,2)+1,s) = 3*tail; % 门边紧邻的锥底泄漏
+    iq(:,513,3-s) = 1;
+    write_bin(fullfile(folder,sprintf('cpi_%04d.bin',k)),600+k,32*[r,v],round(iq*2^20));
+    row = struct('rv_frame_id',mod(wireIds(k)-1,2^32),'hrrp_frame_id',wireIds(k), ...
+        'dt_sec',0.25,'lo_init_ticks_10',[init(:);(360000:-40000:80000).'], ...
+        'lo_step_ticks_10',[step(:);zeros(8,1)],'lo_active_targets',2,'lo_parked_slots',2:9);
+    lines(k) = jsonencode(row);
+end
+% JSON 行倒序、CPI 与线缆号独立，且有效目的帧号跨 uint32 回卷。
+writelines(flipud(lines),fullfile(folder,'frame_manifest.jsonl'),'Encoding','UTF-8');
+opts = struct('targetIds',0,'hrrpFrameIds',wireIds,'frameEpochsSec',t, ...
+    'frequencyBiasHz',bias,'rcmcShifts',{shifts},'gateHalfWidthBins',4, ...
+    'tipGateSearchBoundsM',[-46.25 -27.75]*p.rangeBinSpacingM);
+res = md_zt_eval_measured_session(folder,opts);
+tr = res.perTarget;
+meta = tr.frameMetadata;
+assert(isequal(tr.targetId,slot) && isequal(meta.descriptorSlot,slot));
+assert(all(meta.loSource=="manifest_step2x10" & meta.loTrackingMode=="MOVING_QUANTIZED_400MHZ" & ...
+    meta.cropWindowMode=="FIXED_FIRST_PULSE") && isequal(meta.loStartSecPerPulse,expectedStarts));
+assert(isequal(meta.loStartSec,g2) && all(abs(g2-cellfun(@(x)x(1),expectedStarts))>1e-10));
+for k = 1:numel(t)
+    f = res.sessionInfo.hrrpFrames(k);
+    assert(isequal(f.lo_parked_slots(:),(2:9).') && f.lo_active_targets==2 && ...
+        isequal(f.slotMetadata.loStartSecPerPulse{slot(k)+1},expectedStarts{k}));
+end
+assert(all(meta.tipGateHit) && isequal(tr.tipRangeBin,tipBin) && isequal(meta.tipGateSearchBins,expectSearch));
+assert(any(tipBin+4>expectSearch(:,2)) && ...
+    isequal(meta.tipGateIntegrationBins,[max(tipBin-4,expectSearch(:,1)),min(tipBin+4,expectSearch(:,2))]));
+assert(abs(tr.aHat-a)<1e-8 && tr.identification.model=="H1");
+err = sqrt(mean((tr.tracksHz-tipHz).^2));
+assert(err<0.1,'模式 A 的锥尖轨迹 RMS 误差 %.4g Hz。',err);
+
+wide = md_zt_eval_measured_session(folder,rmfield(opts,'tipGateSearchBoundsM'));
+assert(isequal(wide.perTarget.tipRangeBin,tailBin) && all(abs(wide.perTarget.tracksHz-140)<0.1) && ...
+    sqrt(mean((wide.perTarget.tracksHz-tipHz).^2))>max(50,10*err));
+% 保持同一搜索门、RCMC 和固定 G5，仅禁用逐脉冲本振。
+opts.loTrackingMode = "FIXED_FIRST_PULSE";
+fixed = md_zt_eval_measured_session(folder,opts);
+assert(all(fixed.perTarget.frameMetadata.loSource=="scalar_fallback") && ...
+    all(fixed.perTarget.frameMetadata.cropWindowMode=="FIXED_FIRST_PULSE") && ...
+    isequal(fixed.perTarget.tipRangeBin,tipBin) && ...
+    sqrt(mean((fixed.perTarget.tracksHz-tipHz).^2))>max(5,10*err));
+
+% 两帧的 CPI 直接等于清单目的帧号。即使 RV 源行数相等也不能按行错配。
+pairDir = fullfile(tmp,'step_pair'); mkdir(pairDir);
+pairLines = strings(2,1);
+for k = 1:2
+    copyfile(fullfile(folder,sprintf('cpi_%04d.bin',k)),pairDir);
+    entry = jsondecode(lines(k));
+    entry.rv_frame_id = 599+k;
+    entry.hrrp_frame_id = 600+k;
+    if k==1, entry.lo_parked_slots = [0;entry.lo_parked_slots(:)]; end
+    pairLines(k) = jsonencode(entry);
+end
+writelines(flipud(pairLines),fullfile(pairDir,'frame_manifest.jsonl'),'Encoding','UTF-8');
+pairOpts = struct('targetIds',0,'frameEpochsSec',t(1:2),'frequencyBiasHz',bias);
+pair = md_zt_eval_measured_session(pairDir,pairOpts);
+meta = pair.perTarget.frameMetadata;
+assert(~pair.sessionInfo.timing.pairedByIndex && ...
+    isequal(meta.loSource,["scalar_fallback";"manifest_step2x10"]) && ...
+    isequal(meta.cropWindowMode,["MOVING_VELOCITY";"FIXED_FIRST_PULSE"]) && ...
+    isempty(meta.loStartSecPerPulse{1}) && isequal(meta.loStartSecPerPulse{2},expectedStarts{2}));
+end
+
+function check_lo_fallbacks()
+%CHECK_LO_FALLBACKS 验证内存输入的本振兼容性。
+% 功能说明：检查停放与超限槽、零 tick、两种显式模式、burst 及非法输入。
+% 输入参数：无。
+% 输出参数：无，失败时抛出断言。
+% 打乱内存描述符顺序；有效零 tick 槽、停放槽、超 active 槽和第 11 槽各自独立。
+slots = [1;0;2;10];
+f = struct('iq',ones(32,1024,4),'targetId',slots,'rangeM',50+100*slots, ...
+    'velocityMps',zeros(4,1),'epochSec',0,'cpi',7,'lo_active_targets',2, ...
+    'lo_parked_slots',1,'lo_init_ticks_10',uint32(zeros(1,10)), ...
+    'lo_step_ticks_10',int32(zeros(10,1)));
+o = struct('frequencyBiasHz',20e6,'loTrackingMode',"AUTO",'cropWindowMode',"", ...
+    'loClockHz',320e6);
+result = md_zt_eval_measured_session(struct('hrrpFrames',f),o);
+meta = result.sessionInfo.hrrpFrames.slotMetadata;
+assert(isequal(meta.loStartSecPerPulse{2},zeros(32,1)) && ...
+    all(meta.loSource(slots~=0)=="scalar_fallback") && all(cellfun(@isempty,meta.loStartSecPerPulse(slots~=0))));
+f = rmfield(f,{'lo_active_targets','lo_parked_slots'});
+f.lo_init_ticks_10(2) = 38;
+f.lo_step_ticks_10(2) = -1;
+o.loTrackingMode = "MOVING_CONTINUOUS";
+o.cropWindowMode = "MOVING_VELOCITY";
+result = md_zt_eval_measured_session(struct('hrrpFrames',f),o);
+meta = result.sessionInfo.hrrpFrames.slotMetadata;
+assert(isequal(meta.loStartSecPerPulse{1},(38-(0:31).')/320e6) && ...
+    meta.loSource(4)=="scalar_fallback" && all(meta.loTrackingMode=="MOVING_CONTINUOUS") && ...
+    all(meta.cropWindowMode=="MOVING_VELOCITY"));
+
+f = rmfield(f,{'lo_init_ticks_10','lo_step_ticks_10'});
+old = md_zt_eval_measured_session(struct('hrrpFrames',f));
+f.lo_ticks_10 = 1:10;
+burst = md_zt_eval_measured_session(struct('hrrpFrames',f));
+meta = burst.sessionInfo.hrrpFrames.slotMetadata;
+assert(all(meta.loManifestSource(slots<10)=="manifest_burst") && all(meta.loSource=="scalar_fallback") && ...
+    all(meta.loTrackingMode=="FIXED_FIRST_PULSE" & meta.cropWindowMode=="MOVING_VELOCITY") && ...
+    isequaln(burst.summaryTable,old.summaryTable) && isequal({burst.perTarget.tracksHz},{old.perTarget.tracksHz}));
+f.lo_init_ticks_10 = zeros(1,9);
+f.lo_step_ticks_10 = zeros(1,10);
+bad = md_zt_eval_measured_session(struct('hrrpFrames',f));
+assert(all(bad.sessionInfo.hrrpFrames.slotMetadata.loSource=="scalar_fallback"));
+f.lo_init_ticks_10(10) = NaN;
+bad = md_zt_eval_measured_session(struct('hrrpFrames',f));
+assert(all(bad.sessionInfo.hrrpFrames.slotMetadata.loSource=="scalar_fallback"));
+try
+    md_zt_eval_measured_session(struct('hrrpFrames',f),struct('tipGateSearchBoundsM',[0.1 -0.1]));
+catch ex
+    assert(contains(ex.message,'tipGateSearchBoundsM'));
+    return
+end
+error('Test:MissingError','应拒绝非递增距离门。');
+end
+
+function check_signed_gate(board)
+%CHECK_SIGNED_GATE 验证两种 G5 截窗下负拍频的距离轴方向。
+% 功能说明：独立计算含已知偏心与 RCMC 位移的门，验证边缘裁剪和门内无能量标志。
+% 输入参数：board 为板端配置结构。
+% 输出参数：无，失败时抛出断言。
+% 静止点、整数 ns 本振，独立从 FFT 绝对频率和裁剪中心算一基 HRRP 坐标。
+w = board.isar;
+w.kr = (w.fH-w.fL)/w.Tr;
+w.propagationSpeed = 3e8;
+p = isarpath_settings(w);
+bias = -18e6;
+f = struct('rangeM',9000,'velocityMps',0,'cpi',1,'epochSec',0);
+for mode = ["MOVING_VELOCITY","FIXED_FIRST_PULSE"]
+    cropBin = round(abs(bias)/p.frequencyBinSpacingHz)+1-p.cropCenterOffsetBinsEffective;
+    peak = abs(bias)/p.frequencyBinSpacingHz;
+    if mode=="FIXED_FIRST_PULSE", peak = round(peak); end
+    centre = floor(p.hrrfBins/2)+1 + peak-(cropBin-1+3);
+    % 正偏心 +2 bin 后物理距离为 [-8.4,-5.6] bin，负拍频使它落在中心右方。
+    limits = [ceil(centre+5.6),floor(centre+8.4)];
+    f.iq = zeros(32,1024);
+    f.iq(:,limits(2)) = 1;
+    f.iq(:,limits(2)+1) = 8;
+    opts = struct('cropWindowMode',mode,'frequencyBiasHz',bias,'rcmcShifts',3*ones(32,1), ...
+        'tipGateRangeOffsetM',2*p.rangeBinSpacingM,'tipGateSearchBoundsM',[-10.4;-7.6]*p.rangeBinSpacingM);
+    result = md_zt_eval_measured_session(struct('hrrpFrames',f),opts);
+    meta = result.perTarget.frameMetadata;
+    assert(meta.tipGateHit && meta.tipRangeBin==limits(2) && isequal(meta.tipGateSearchBins,limits) && ...
+        isequal(meta.tipGateIntegrationBins,limits));
+    f.iq(:,limits(2)) = 0;
+    result = md_zt_eval_measured_session(struct('hrrpFrames',f),opts);
+    assert(~result.perTarget.frameMetadata.tipGateHit && isnan(result.perTarget.tracksHz));
+end
 end
 
 function write_viewer_log(folder,frames,names,udpFrames,stamps)
@@ -243,6 +466,12 @@ for k = 1:numel(t)
         q = extrapolate(raw,entry.dt_sec);
         entry.targets_q5 = q;
         entry.lo_delays_us = (2*q(:,1)/32/3e8-bias(:)/6e13)*1e6;
+        if k==1
+            entry.lo_ticks_10 = [round(400*entry.lo_delays_us);(360000:-40000:80000).'];
+            entry.lo_active_targets = 2;
+            entry.lo_parked_slots = 2:9;
+            entry.lo_sent = true;
+        end
         entry.hrrp_board = 1;
         entry.hrrp_sent = true;
         entry.status = "sent";
