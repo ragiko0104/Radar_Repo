@@ -11,7 +11,8 @@ function result = bench_awg_tx(cfg)
 %         frameEpochsSec 为递增秒向量，默认 0:0.2:2。firstFrameId 默认 0
 %         (uint32 范围)，framesPerBatch、batchIndex 默认 1，maxBatchSamplesAwg
 %         默认 2e9 点，scheduleOnly 默认 false。targetIndices 默认 []（全部
-%         10 个目标），非空为一基索引。ipAddress 默认 192.168.1.102。
+%         10 个目标），非空为一基索引。也可用 targetsJson 路径或
+%         customTargets 结构数组指定 1..10 个目标。ipAddress 默认 192.168.1.102。
 %         useMock 默认 false，true 时使用模拟连接且只合成一个 ISAR 脉冲。
 %         resultJsonPath 为可选摘要路径。
 %
@@ -26,7 +27,8 @@ validateattributes(cfg,{'struct'},{'scalar'});
 defaults = struct('waveform',"zxt4",'targetModel',"zxt4",'sessionDir',"", ...
     'frameEpochsSec',0:0.2:2,'firstFrameId',0,'framesPerBatch',1,'batchIndex',1, ...
     'maxBatchSamplesAwg',2e9,'scheduleOnly',false,'useMock',false, ...
-    'targetIndices',[],'ipAddress',"192.168.1.102",'resultJsonPath',"");
+    'targetIndices',[],'targetsJson',"",'customTargets',[], ...
+    'ipAddress',"192.168.1.102",'resultJsonPath',"");
 % 仅接收白名单配置，避免隐藏在 awg 或 hilCfg 子树中的电平/驱动覆盖。
 extra = setdiff(fieldnames(cfg),[fieldnames(defaults);{'mode'}]);
 assert(isempty(extra),'bench:AwgConfig','不允许覆盖台架设置或传入未知字段 %s。',strjoin(extra,', '));
@@ -62,14 +64,8 @@ if strlength(string(cfg.resultJsonPath)) > 0
     assert(~strcmpi(string(stem)+ext,"epoch_schedule.json"),'bench:Output','摘要路径不能指向计划。');
 end
 
-sim = rv_isar_default_config();
+[sim,summary] = bench_apply_targets_config(rv_isar_default_config(),cfg);
 sim.switches.runMode = "both";
-if ~isempty(cfg.targetIndices)
-    idx = cfg.targetIndices;
-    validateattributes(idx,{'numeric'},{'vector','integer','>=',1,'<=',numel(sim.targets.R0)});
-    assert(numel(idx)==numel(unique(idx)),'bench:TargetIndices','目标索引重复。');
-    sim.targets.targetIndices = double(idx(:));
-end
 sim.isar.bodyRotationMode = "coneSpin";
 if model == "rcs10"
     sim.scatterer.modelTypes = "rcs_cone";
@@ -84,9 +80,8 @@ awg = struct('ipAddress',string(cfg.ipAddress),'useMock',logical(cfg.useMock), .
     'ch4MarkerType',"frame_sync",'amplitudeVpp',[0.5 0.8 1.0],'offsetV',[0 0.4 0.5]);
 hilCfg = hil_default_config(struct('simCfg',sim,'awg',awg, ...
     'tx',struct('waveformType',"composite_rf",'frameEpochsSec',0)));
-count = numel(sim.targets.R0);
-if ~isempty(cfg.targetIndices), count = numel(cfg.targetIndices); end
-result = struct('waveform',waveform,'targetModel',model,'targetCount',count, ...
+result = struct('waveform',waveform,'targetModel',model,'targetCount',summary.targetCount, ...
+    'targets',summary.targets, ...
     'awg',awg,'scheduleOnly',logical(cfg.scheduleOnly),'schedulePath',"", ...
     'batchIndex',cfg.batchIndex,'numBatches',1,'upload',[]);
 if waveform == "multiframe"

@@ -1,4 +1,5 @@
 #requires -Version 5.1
+param([string]$OfflinePython, [string]$OfflineFpgaRoot)
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 $bench = Split-Path -Parent $PSScriptRoot
@@ -67,8 +68,25 @@ function Test-PresetTimeoutOffline {
     $epochs = '0,0.2'; $targetModel = 'zxt4'; $sessionRoot = $root; $fullFrameSamples = 2124800000L
     $delayUs = 1200; $rcmcRadius = 250; $loOffsetUs = -0.095; $rangeOffsetM = -90
     $waitTimeoutSec = 1; $noEval = $false
+    $cyclicPlayback = $false; $targetIndices = ''; $targetsJson = ''
+    $rvMatchGateM = 500; $noRvError = $false; $rvErrorInterval = 0
+    $receiver = 'viewer'; $noIsarRender = $false; $savePng = $false
+    $viewerPhaseComp = 'dominant'; $computeBackend = 'auto'
     Assert-Rejected { Invoke-BenchPreset 'Invoke-OfflineStage' } 'Capture timeout'
     Assert-Result (($trace -join ',') -eq 'init,preflight,arm,dds,dryrun,awg,capture start,awg,capture stop') 'timeout cleanup and no eval'
+
+    # In cyclic mode the receiver can exit on its own exactly at the requested count.
+    $trace.Clear()
+    $cyclicPlayback = $true; $epochStepSec = 0.125; $maxCpiFrames = 30
+    $expectedCycleLength = 12; $cyclicStrategy = 'merge_cycles'; $withIla = $false; $withUxr = $false
+    function Get-BenchManagedProcesses { [pscustomobject]@{service='relay'; state='running'} }
+    function Get-BenchCaptureStats { [pscustomobject]@{complete_cpi=30; lo_error=0} }
+    Invoke-BenchPreset 'Invoke-OfflineStage'
+    Assert-Result (($trace -join ',') -eq 'init,preflight,arm,dds,dryrun,capture start,capture stop,eval-md') 'cyclic success and cleanup'
+    $trace.Clear()
+    $maxCpiFrames = 31
+    Assert-Rejected { Invoke-BenchPreset 'Invoke-OfflineStage' } 'Receiver exited before completion'
+    Assert-Result ($trace[-1] -eq 'capture stop') 'cyclic early exit cleanup'
 }
 
 $root = [IO.Path]::Combine([IO.Path]::GetTempPath(),('bench test ' + [guid]::NewGuid().ToString('N')))
@@ -112,6 +130,9 @@ try {
     Assert-Preview help arm @{} @('StatusOnly')
     Assert-Preview help awg @{} @('-ScheduleOnly','-BatchIndex','-Background')
     Assert-Preview help eval-md @{} @('-TipGateBounds','-HrrpFrameIds')
+    Assert-Preview help init @{} @('-TargetIndices','-TargetsJson','targets_truth.json')
+    Assert-Preview help rv-error @{} @('-RvCsv','-RangeOffsetM','-LoOffsetUs','-JsonOut','-RvMatchGateM')
+    Assert-Preview help capture @{} @('-NoIsarRender','-ComputeBackend','-ViewerPhaseComp','-CyclicPlayback')
     Assert-Preview help run-preset @{} @('single_zxt4','single_rcs10','multiframe','-ColdBoot')
     Assert-Preview init '' @{Tag='trial'} @('SESSION=','_trial')
     # A new powershell.exe -File binds script parameter defaults before PSScriptRoot is set.
@@ -153,6 +174,50 @@ try {
         '"tipGateSearchBoundsM":[-0.78,-0.25]','"tipGateRangeOffsetM":0.1','"rcmcSearchRadiusBins":173',
         '"hrrpFrameIds":[10,11,12]','"frameEpochsSec":[0,0.2,0.4]')
     Assert-Preview eval-md '' @{TargetIds='3'; HrrpFrameIds='0'} @('"targetIds":[3]','"hrrpFrameIds":[0]')
+    Assert-Preview eval-md '' @{} @('"targetIds":"auto"','"cyclicMode":"off"','"cyclicStrategy":"best_cycle"')
+    Assert-Preview eval-md '' @{TargetIds='auto'; CyclicMode='auto'; CyclicEpochStepSec=0.15
+        CyclicStrategy='merge_cycles'; ExpectedCycleLength=12} @('"cyclicMode":"auto"','"cyclicEpochStepSec":0.15',
+        '"cyclicStrategy":"merge_cycles"','"expectedCycleLength":12')
+    Assert-Preview dryrun '' @{RvErrorInterval=2; RvMatchGateM=0} @(
+        '--rv-truth default10 --print-rv-error','--rv-error-interval 2','--rv-match-gate-m 0')
+    Assert-Preview dryrun '' @{NoRvError=$true} @('--dry-run') @('--rv-truth','--print-rv-error','--rv-match-gate-m')
+    Assert-Preview rv-error '' @{} @('--eval-rv-csv','rv_frames.csv','--rv-truth default10','--rv-match-gate-m 500',
+        '--range-offset-m -90 --lo-offset-us -0.095','--json-out','rv_error_summary.json') @('--rv-bind','--lo-host','--dry-run')
+    Assert-Preview capture start @{CyclicPlayback=$true; MaxCpiFrames=31; EpochStepSec=0.125; NoIsarRender=$true
+        ViewerPhaseComp='none'; ComputeBackend='opencl'; RvMatchGateM=200; RvErrorInterval=3} @(
+        '--dt-sec 0.125','--max-frames 31','--no-isar-render','--phase-comp none --compute-backend opencl',
+        '--rv-truth default10 --print-rv-error','--rv-match-gate-m 200','--rv-error-interval 3') @('--epoch-schedule','--save-png')
+    Assert-Preview capture start @{CyclicPlayback=$true; NoRvError=$true} @('--dt-sec 0.2',
+        '--phase-comp dominant --compute-backend auto') @('--no-isar-render','--rv-truth','--print-rv-error')
+    Assert-Preview capture start @{Receiver='udp'} @('hrrp_udp_receive.py') @('--phase-comp','--compute-backend','--no-isar-render')
+    Assert-Rejected { & $cli capture start -SavePng -NoIsarRender -DryRun } 'SavePng'
+    Assert-Rejected { & $cli capture start -Receiver udp -NoIsarRender -DryRun } 'viewer'
+    Assert-Rejected { & $cli capture start -Receiver udp -ViewerPhaseComp dominant -DryRun } 'viewer'
+    Assert-Rejected { & $cli capture start -Receiver udp -ComputeBackend auto -DryRun } 'viewer'
+    Assert-Rejected { & $cli run-preset -Preset single_zxt4 -Receiver udp -ComputeBackend cpu -DryRun } 'viewer'
+    Assert-Rejected { & $cli run-preset -Preset multiframe -SavePng -NoIsarRender -DryRun } 'SavePng'
+    Assert-Rejected { & $cli capture start -CyclicPlayback -UseSchedule -DryRun } 'conflicts'
+    Assert-Rejected { & $cli capture start -CyclicPlayback -DtSec 0 -DryRun } 'conflicts'
+    Assert-Rejected { & $cli capture start -CyclicPlayback -EpochStepSec 0 -DryRun } 'EpochStepSec'
+    Assert-Rejected { & $cli run-preset -Preset multiframe -CyclicPlayback -MaxCpiFrames 0 -DryRun } 'MaxCpiFrames'
+    Assert-Rejected { & $cli eval-md -CyclicEpochStepSec -1 -DryRun } 'CyclicEpochStepSec'
+    Assert-Rejected { & $cli eval-md -ExpectedCycleLength 0 -DryRun } 'ExpectedCycleLength'
+    Assert-Rejected { & $cli eval-md -TargetIds '0..10' -DryRun } 'TargetIds'
+    Assert-Rejected { & $cli rv-error -RvMatchGateM -1 -DryRun } 'RvMatchGateM'
+    Assert-Rejected { & $cli dryrun -RvErrorInterval 0 -DryRun } 'RvErrorInterval'
+    $cyclicOrder = @('init','preflight','arm','dds','dryrun','capture start','capture stop','eval-md')
+    $trace = Assert-PresetOrder @{Preset='multiframe'; CyclicPlayback=$true; TargetIndices='1..4'} $cyclicOrder @(
+        '-TargetIndices 1..4','target_count=4','targets_truth.json','--print-rv-error','--dt-sec 0.2','--max-frames 25',
+        'WAIT complete_cpi >= 25','"cyclicMode":"force"','"cyclicEpochStepSec":0.2','"cyclicStrategy":"best_cycle"',
+        '"targetIds":"auto"') @('STEP awg','--epoch-schedule','-UseSchedule','"expectedCycleLength"')
+    Assert-Result ($trace -match '(?s)STEP dryrun.*CONFIRM AWG .*loop.*STEP capture start.*WAIT complete_cpi.*STEP capture stop.*STEP eval-md') 'cyclic order'
+    $null = Assert-PresetOrder @{Preset='multiframe'; CyclicPlayback=$true; MaxCpiFrames=38; EpochStepSec=0.125
+        NoIsarRender=$true; ViewerPhaseComp='none'; ComputeBackend='cpu'; ExpectedCycleLength=12; CyclicStrategy='merge_cycles'} $cyclicOrder @(
+        '-CyclicPlayback','-EpochStepSec 0.125','--dt-sec 0.125','--max-frames 38','WAIT complete_cpi >= 38',
+        '--no-isar-render','--phase-comp none --compute-backend cpu','"cyclicMode":"force"','"cyclicEpochStepSec":0.125',
+        '"cyclicStrategy":"merge_cycles"','"expectedCycleLength":12') @('STEP awg','--epoch-schedule')
+    $null = Assert-PresetOrder @{Preset='multiframe'; CyclicPlayback=$true; ColdBoot=$true; NoEval=$true} @(
+        'init','preflight','boot','arm','dds','dryrun','capture start','capture stop') @('WAIT complete_cpi >= 25') @('STEP eval-md','STEP awg')
     $order = @('init','preflight','boot','arm','dds','awg','dryrun','capture start','ila','uxr','capture stop','eval-single')
     $trace = Assert-PresetOrder @{Preset='single_zxt4'; Tag='p01'; ColdBoot=$true; WithIla=$true; WithUxr=$true;
         DelayUs=1180; RcmcRadius=192; RangeOffsetM=-78; LoOffsetUs=-0.07} $order @(
@@ -211,6 +276,82 @@ try {
     $initLog = & $cli init -SessionRoot "$root\new" -Mode B -Tag offline 6>&1 | Out-String -Width 8192
     $current = Resolve-BenchSession '' "$root\new"
     Assert-Result ($initLog.Contains("SESSION=$current") -and (Read-BenchSessionMeta $current).mode -eq 'B') 'CLI init'
+    $meta = Read-BenchSessionMeta $current
+    Assert-Result ($meta.target_count -eq 10 -and $meta.targets_truth -eq "$current\targets_truth.json") 'default truth metadata'
+    $default = (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($meta.targets_truth))).targets
+    Assert-Result ($default.Count -eq 10 -and $default[9].R0_m -eq 120050 -and $default[3].a_radial_mps2 -eq -108) 'default truth'
+    foreach ($n in 1..10) {
+        $truth = Resolve-BenchTargetsConfig -TargetIndices "1..$n"
+        Assert-Result ($truth.targets.Count -eq $n -and $truth.targets[-1].id -eq ($n-1)) "subset length $n"
+    }
+    foreach ($bad in '0','11','1,1','1..11','1..0','1,,2') {
+        Assert-Rejected { & $cli init -SessionRoot $preview -TargetIndices $bad -DryRun } 'TargetIndices'
+    }
+    $targetFile = "$root\custom targets.json"
+    $targetRoot = "$root\target sessions"
+    $list = '[{"R0_m":12345,"v_radial_mps":-12.5,"v_Mach":55,"a_radial_mps2":3.5,"a_g":-9},' +
+        '{"id":7,"R0_m":22222,"v_Mach":1.5,"a_g":-2},{"R0_m":0,"v_radial_mps":0}]'
+    Write-BenchText $targetFile $list
+    Assert-Rejected { & $cli init -TargetsJson $targetFile -TargetIndices '1' -DryRun } 'conflicts'
+    Assert-Preview init '' @{TargetsJson=$targetFile} @('target_count=3','targets_truth.json')
+    $null = & $cli init -SessionRoot $targetRoot -TargetsJson $targetFile
+    $custom = Resolve-BenchSession '' $targetRoot
+    $meta = Read-BenchSessionMeta $custom
+    $archive = "$custom\targets_truth.json"
+    $original = [IO.File]::ReadAllText($archive)
+    $rows = (ConvertFrom-Json -InputObject $original).targets
+    Assert-Result ($meta.target_count -eq 3 -and $meta.targets_truth -eq $archive -and
+        [IO.File]::ReadAllBytes($archive)[0] -eq 123) 'custom truth archived UTF8 without BOM'
+    Assert-Result ($rows[0].id -eq 0 -and $rows[0].v_radial_mps -eq -12.5 -and $rows[0].a_radial_mps2 -eq 3.5 -and
+        $rows[1].id -eq 7 -and [math]::Abs($rows[1].v_radial_mps - 510/[math]::Sqrt(2)) -lt 1e-11 -and
+        [math]::Abs($rows[1].a_radial_mps2 + 20/[math]::Sqrt(2)) -lt 1e-12 -and $rows[2].a_radial_mps2 -eq 0) 'motion units and precedence'
+    $null = & $cli init -SessionRoot $targetRoot -TargetIndices '1,3,5'
+    $subset = Resolve-BenchSession '' $targetRoot
+    $rows = (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText("$subset\targets_truth.json"))).targets
+    Assert-Result (($rows.R0_m -join ',') -eq '10050,30050,50050') 'one-based subset order'
+    $single = '[{"R0_m":9000,"v_radial_mps":12}]'
+    Write-BenchText $targetFile $single
+    $null = & $cli init -SessionRoot $targetRoot -TargetsJson $targetFile
+    $singleton = Resolve-BenchSession '' $targetRoot
+    $rows = (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText("$singleton\targets_truth.json"))).targets
+    Assert-Result ($rows -is [array] -and $rows.Count -eq 1) 'one target stays an array'
+    foreach ($cmd in 'awg','eval-single','eval-md') {
+        Assert-Preview $cmd '' @{Session=$custom} @('"targetsJson"', $archive.Replace('\','\\'))
+        Assert-Preview $cmd '' @{Session=$custom; TargetsJson=$targetFile} @($targetFile.Replace('\','\\')) @('targets_truth.json')
+    }
+    foreach ($cmd in 'dryrun','capture','rv-error') {
+        $action = if ($cmd -eq 'capture') { 'start' } else { '' }
+        Assert-Preview $cmd $action @{Session=$custom} @('--rv-truth', $archive)
+        Assert-Preview $cmd $action @{Session=$custom; TargetsJson=$targetFile} @('--rv-truth',$targetFile) @('targets_truth.json')
+    }
+    Assert-Result ([IO.File]::ReadAllText($archive) -eq $original) 'overrides preserve session truth'
+    $trace = Assert-PresetOrder @{Preset='single_zxt4'; TargetsJson=$targetFile; ComputeBackend='opencl'} @(
+        'init','preflight','arm','dds','awg','dryrun','capture start','capture stop','eval-single') @(
+        "-TargetsJson $targetFile",'target_count=1','--compute-backend opencl','--print-rv-error')
+    Assert-Result ($trace -match '(?s)STEP awg .*?"targetsJson".*?STEP eval-single .*?"targetsJson".*?targets_truth.json') 'preset shares archived truth'
+    $tooMany = '[' + ((@('{"R0_m":1,"v_Mach":1}') * 11) -join ',') + ']'
+    foreach ($invalid in '[]','{"targets":[]}',$tooMany,'[{"R0_m":-1,"v_Mach":1}]','[{"R0_m":3}]',
+        '[{"R0_m":1,"v_Mach":"2"}]','[{"R0_m":1,"v_Mach":false}]','[{"R0_m":null,"v_Mach":1}]') {
+        Write-BenchText $targetFile $invalid
+        Assert-Rejected { & $cli init -SessionRoot $targetRoot -TargetsJson $targetFile } '1\.\.10|R0_m|v_Mach'
+    }
+    Assert-Result ((Resolve-BenchSession '' $targetRoot) -eq $singleton) 'invalid init preserves pointer'
+    foreach ($index in 1,2) {
+        $dry = "$custom\dryrun_00$index"
+        [void][IO.Directory]::CreateDirectory($dry)
+        Write-BenchText "$dry\rv_frames.csv" 'frame_id,range_m,vel_mps'
+    }
+    Assert-Preview rv-error '' @{Session=$custom} @("$dry\rv_frames.csv",$archive) @('dryrun_001')
+    Write-BenchText "$custom\rv_frames.csv" 'frame_id,range_m,vel_mps'
+    Assert-Preview rv-error '' @{Session=$custom} @("$custom\rv_frames.csv") @('dryrun_00')
+    Assert-Preview rv-error '' @{Session=$custom; RvCsv="$dry\rv_frames.csv"; JsonOut="$custom\review.json"
+        RvMatchGateM=75; RangeOffsetM=-3; LoOffsetUs=0.25} @("$dry\rv_frames.csv","$custom\review.json",
+        '--rv-match-gate-m 75','--range-offset-m -3 --lo-offset-us 0.25')
+    Write-BenchText "$custom\rv_error_summary.json" '{"frame_count":3,"matched_count":9,"mean_range_err_m":-5.5,"mean_vel_err_mps":0.75}'
+    Assert-Preview capture status @{Session=$custom} @('complete_cpi','rv_frame_id','lo_error','invalid_rows',
+        'mean_range_err_m','-5.5','mean_vel_err_mps','0.75')
+    Assert-Preview rv-error '' @{Session=$custom} @('logs\rv_error_summary_')
+    Assert-Result (![IO.Directory]::Exists($preview)) 'all previews are read only'
     $quoted = "$root\O'Brien"
     $model = "$quoted\calibration table.mat"
     $batch = Get-BenchMatlabArguments $p $quoted bench_config_dds @{modelFile=$model} 6>$null
@@ -228,6 +369,24 @@ try {
         Assert-Rejected { & $cli capture start -Session $dir -DryRun } 'Existing capture'
     }
     $profileText = [IO.File]::ReadAllText("$bench\profiles\amd495_default.psd1")
+    # Optional cross-repository check. The offline relay exits before any socket setup.
+    if ($OfflinePython -or $OfflineFpgaRoot) {
+        if (!$OfflinePython -or !$OfflineFpgaRoot) { throw 'Set both OfflinePython and OfflineFpgaRoot' }
+        $relayProfile = "$root\offline_relay.psd1"
+        Write-BenchText $relayProfile ($profileText.Replace($p.Python,$OfflinePython).Replace($p.FpgaRoot,$OfflineFpgaRoot))
+        $csv = @('frame_id,range_m,vel_mps','7,10053,3469','7,30055,3468','8,30054,3471','8,10054,3468')
+        Write-BenchText "$subset\rv_frames.csv" ($csv -join [Environment]::NewLine)
+        $report = & $cli rv-error -Profile $relayProfile -Session $subset 6>&1 | Out-String -Width 8192
+        $summary = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText("$subset\rv_error_summary.json"))
+        Assert-Result ($report.Contains('RV_ERR_SUMMARY') -and $report.Contains('equiv_delay=') -and
+            $report.Contains('rec --range-offset-m') -and $report.Contains('or --lo-offset-us')) 'offline calibration output'
+        Assert-Result ($summary.mean_range_err_m -eq 4 -and $summary.mean_vel_err_mps -eq 1 -and
+            $summary.matched_count -eq 4 -and $summary.suggest_range_offset_m -eq -4) 'offline error means'
+        $null = & $cli rv-error -Profile $relayProfile -Session $subset -RvMatchGateM 0
+        $latest = Get-ChildItem -LiteralPath "$subset\logs" -Filter 'rv_error_summary_*.json'
+        $empty = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($latest.FullName))
+        Assert-Result ($empty.matched_count -eq 0 -and $null -eq $empty.mean_range_err_m) 'offline unmatched summary'
+    }
     # Run the non-preview read-only path against a local stub with no Ethernet or VIO.
     $fake = "$root\offline_vivado.cmd"
     $mockProfile = "$root\offline.psd1"
@@ -299,6 +458,11 @@ try {
     Write-BenchText "$one\frame_manifest.jsonl" ($rows.Replace('frame_id','rv_frame_id'))
     $result = Parse-BenchDryRunSummary $summary $one
     Assert-Result ($result.Passed -and $result.rv_frame_id -eq 3) 'real relay logs'
+    $errorLine = 'RV_ERR_SUMMARY frames=3 matched=3/3 measured=3 mean_dR=+1.000 m mean_dv=-1.500 m/s'
+    $withErrors = $summary + [Environment]::NewLine + $errorLine
+    Assert-Result ((Parse-BenchDryRunSummary $withErrors $one).Passed) 'dryrun with RV error summary'
+    $incomplete = $summary.Replace('frames=3','frames=2') + [Environment]::NewLine + $errorLine
+    Assert-Result (!(Parse-BenchDryRunSummary $incomplete $one).Passed) 'RV stats cannot mask missing relay frames'
     Assert-Result (!(Parse-BenchDryRunSummary ($summary.Replace('lo_errors=0','lo_errors=bad')) $one).Passed) 'invalid error count'
     Assert-Result (!(Parse-BenchDryRunSummary '' $one).Passed) 'absent summary'
     Write-BenchText "$one\rv_frames.jsonl" ($rows.Replace('frame_id','rv_frame_id'))

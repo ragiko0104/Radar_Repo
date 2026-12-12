@@ -1,11 +1,12 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Position=0)][ValidateSet('help','init','preflight','boot','bias','arm','dds','dryrun','capture','ila','uxr','eval-single','awg','eval-md','run-preset')]
+    [Parameter(Position=0)][ValidateSet('help','init','preflight','boot','bias','arm','dds','dryrun','rv-error','capture','ila','uxr','eval-single','awg','eval-md','run-preset')]
     [string]$Command = 'help',
     [Parameter(Position=1)][Alias('Action')][string]$SubCommand,
     [string]$Profile,
     [string]$SessionRoot, [string]$Session, [string]$Tag,
+    [ValidateNotNullOrEmpty()][string]$TargetsJson, [ValidateNotNullOrEmpty()][string]$TargetIndices,
     [ValidateSet('A','B')][string]$Mode, [switch]$DryRun,
     [switch]$SkipJtag, [switch]$SkipInstruments,
     [ValidateSet('all','count','hrrp')][string]$Target = 'all',
@@ -17,7 +18,15 @@ param(
     [string]$ModelFile, [double]$SilenceMs, [ValidateRange(1,32)][int]$Subframes,
     [ValidateRange(1,2147483647)][int]$MaxFrames = 3, [double]$DtSec = 0,
     [double]$LoOffsetUs, [double]$RangeOffsetM, [switch]$UseSchedule,
+    [string]$RvCsv, [string]$JsonOut, [switch]$NoRvError, [double]$RvMatchGateM = 500,
+    [ValidateRange(1,2147483647)][int]$RvErrorInterval,
+    [switch]$CyclicPlayback, [double]$EpochStepSec = 0.2,
+    [ValidateSet('off','auto','force')][string]$CyclicMode = 'off', [double]$CyclicEpochStepSec,
+    [ValidateSet('best_cycle','merge_cycles')][string]$CyclicStrategy = 'best_cycle',
+    [ValidateRange(1,2147483647)][int]$ExpectedCycleLength,
     [ValidateSet('viewer','udp')][string]$Receiver = 'viewer',
+    [switch]$NoIsarRender, [ValidateSet('dominant','none')][string]$ViewerPhaseComp = 'dominant',
+    [ValidateSet('auto','opencl','cpu')][string]$ComputeBackend = 'auto',
     [ValidateRange(0,2147483647)][int]$MaxCpiFrames = 0,
     [ValidateRange(0,2147483647)][int]$MaxRvFrames = 0, [switch]$SavePng,
     [ValidateSet('receiver','relay','awg','all')][string]$Service = 'all',
@@ -32,7 +41,7 @@ param(
     [ValidateRange(1,2147483647)][int]$FramesPerBatch = 1,
     [ValidateRange(0L,4294967295L)][long]$FirstFrameId = 0,
     [double]$MaxBatchSamples = 2e9,
-    [string]$TargetIds = '0..9', [string]$TipGateBounds = '-0.85,-0.36', [double]$TipGateOffset = 0,
+    [string]$TargetIds = 'auto', [string]$TipGateBounds = '-0.85,-0.36', [double]$TipGateOffset = 0,
     [ValidateNotNullOrEmpty()][string]$HrrpFrameIds,
     [ValidateSet('single_zxt4','single_rcs10','multiframe')][string]$Preset,
     [switch]$ColdBoot, [switch]$SkipAwg, [switch]$WithIla, [switch]$WithUxr, [switch]$NoEval,
@@ -54,6 +63,10 @@ foreach ($module in 'BenchCommon','BenchParsers','BenchProcess') {
 -DryRun 只预演，不操作硬件或写入文件。dryrun 命令本身会收包。用 help 命令名查看示例。
 @init 创建唯一会话并更新当前指针。后续可传 -Session 或使用同一 -SessionRoot。
 .\exp.ps1 init -Mode A -Tag zxt4
+.\exp.ps1 init -TargetIndices "1,3,5"  或  .\exp.ps1 init -TargetsJson .\motion.json
+两者互斥，默认 10 个。-TargetIndices 也接受 "1..4"。会话归档 targets_truth.json。
+JSON 示例 {"targets":[{"R0_m":12000,"v_radial_mps":15,"a_radial_mps2":-1},{"R0_m":18000,"v_Mach":1,"a_g":0}]}
+awg、dryrun、rv-error、capture start、eval-single、eval-md 继承该文件，-TargetsJson 可临时覆盖。
 @preflight 检查服务器接口、10GbE、仪器、串口、JTAG 和端口占用。
 .\exp.ps1 preflight [-SkipJtag] [-SkipInstruments]
 @boot 仅启动 count 和 hrrp。.1 手工确认 SD 卡冷启动，.2 COM23 仅手动调偏。
@@ -68,8 +81,19 @@ foreach ($module in 'BenchCommon','BenchParsers','BenchProcess') {
 .\exp.ps1 dds -SilenceMs 1.2 -Subframes 32 [-ModelFile 路径]
 @dryrun 接收 RV 数据并验证打包，不向 .1 或 .2 发包。
 .\exp.ps1 dryrun -MaxFrames 3 -DtSec 0 -RangeOffsetM -90 -LoOffsetUs -0.095
+.\exp.ps1 dryrun -TargetsJson .\motion.json -RvMatchGateM 500 -RvErrorInterval 1
+默认打印距速误差，-NoRvError 可关闭。
+@rv-error 离线评估 RV 平均误差和链路时延。默认优先会话 CSV，其次最新 dryrun 的 CSV。
+.\exp.ps1 rv-error [-RvCsv 路径] [-TargetsJson 路径] [-RvMatchGateM 500] [-JsonOut 新路径]
+.\exp.ps1 rv-error -RangeOffsetM -90 -LoOffsetUs -0.095 -DryRun
+真值缺省取会话或 default10。按 t=0 比较，距离和本振两种校准建议不要同时应用。
 @capture 先启动接收器，随后启动中继。单帧用 -DtSec 0，多帧可改用 -UseSchedule。
 .\exp.ps1 capture start -Receiver viewer -SavePng -MaxCpiFrames 10 -MaxRvFrames 0
+.\exp.ps1 capture start -CyclicPlayback -EpochStepSec 0.2 -MaxCpiFrames 25 -ViewerPhaseComp dominant -ComputeBackend opencl
+循环模式使用固定步长，不能同时用 -UseSchedule 或 -DtSec。-MaxCpiFrames 计完整 CPI。
+viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu，首项为默认值。
+-NoIsarRender 关闭默认开启的实时成像，与 -SavePng 互斥。以上成像参数不可用于 udp。
+可选 -TargetsJson 路径、-RvMatchGateM 500、-RvErrorInterval 帧数或 -NoRvError。
 .\exp.ps1 capture start -Receiver udp
 .\exp.ps1 capture status
 .\exp.ps1 capture logs -Service relay -Stream stderr -Tail 50 -Follow
@@ -82,18 +106,26 @@ foreach ($module in 'BenchCommon','BenchParsers','BenchProcess') {
 .\exp.ps1 uxr -Channels CH1,CH3 -Assess -Waveform zxt4
 @eval-single 选最新完整帧或从 1 开始编号的完整帧，可改用 -BinFile 路径。
 .\exp.ps1 eval-single -BinIndex last -Waveform rcs10 -PhaseComp model_ca -NoPlots
+默认从会话加载目标，-TargetsJson 路径可覆盖本次参考场景。
 @awg 单帧连续播放或分批单次播放。默认每批上限 2e9 点，完整帧需显式传 2124800000。
-.\exp.ps1 awg -Waveform zxt4 [-Background]
+.\exp.ps1 awg -Waveform zxt4 [-Background] [-TargetsJson 路径]
 .\exp.ps1 awg -Waveform rcs10 -DryRun
 .\exp.ps1 awg -Waveform multiframe -TargetModel zxt4 -Epochs "0:0.2:2.0" -FirstFrameId 0 -FramesPerBatch 1 -MaxBatchSamples 2124800000 -ScheduleOnly
 计划确认后用 -BatchIndex 1 替换 -ScheduleOnly，按批次递增。
 @eval-md MD_ZT 多历元评估，默认从计划匹配时间，-Epochs 可指定各 CPI 的 ISAR 时刻。
+默认 -TargetIds auto 按实测目标评估。可用 -TargetsJson 路径覆盖归档真值。
+.\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.2 -CyclicStrategy best_cycle -ExpectedCycleLength 11
+-CyclicMode off|auto|force 默认 off，-CyclicStrategy best_cycle|merge_cycles 默认 best_cycle。
 .\exp.ps1 eval-md -TargetIds "0..9" -TipGateBounds "-0.85,-0.36" -TipGateOffset 0 -RcmcRadius 250 -NoPlots
 .\exp.ps1 eval-md -TargetIds "0,3,7" -HrrpFrameIds "4..6" -Epochs "0,0.2,0.4" -DryRun
 @run-preset 新建会话，预检并依次配置、采集、评估。仅 -ColdBoot 烧录，-Yes 跳过确认。
 .\exp.ps1 run-preset -Preset single_zxt4 -Mode A -Tag uxr -WithIla -WithUxr -MaxCpiFrames 20 -DryRun
 .\exp.ps1 run-preset -Preset single_rcs10 -LoOffsetUs -0.095 -RangeOffsetM -90 -SkipAwg -NoEval -DryRun
 .\exp.ps1 run-preset -Preset multiframe -Epochs "0:0.2:2.0" -TargetModel zxt4 -RcmcRadius 250 -DelayUs 1200 -WaitTimeoutSec 180 -DryRun
+.\exp.ps1 run-preset -Preset multiframe -CyclicPlayback -EpochStepSec 0.2 -MaxCpiFrames 25 -ExpectedCycleLength 11 -CyclicStrategy best_cycle -TargetIndices "1..4" -DryRun
+循环模式由外部 AWG 回放，默认采集 25 帧，-NoEval 跳过识别。可改用 -CyclicStrategy merge_cycles。
+预设支持 -TargetsJson 或 -TargetIndices，以及 -NoRvError、-RvMatchGateM、-RvErrorInterval。
+接收选项同 capture start，包括 -Receiver、-NoIsarRender、-SavePng、-ViewerPhaseComp、-ComputeBackend。
 #>
 if ($Command -eq 'help') {
     $docs = ([IO.File]::ReadAllText($PSCommandPath,[Text.Encoding]::UTF8) -split '<#',2)[1].Split('#')[0]
@@ -136,9 +168,10 @@ function Assert-FreePorts {
 function Invoke-Preflight {
     $checks = @{
         "$scripts\hrrp_board_arm.tcl" = @('-ltx','-status_only')
-        "$scripts\rv_hrrp_host_relay.py" = @('step2x10','--lo-relock-first')
+        "$scripts\rv_hrrp_host_relay.py" = @('step2x10','--lo-relock-first','--rv-truth','--eval-rv-csv')
+        "$scripts\hrrp_realtime_isar_viewer.py" = @('--isar-render','--phase-comp','--compute-backend')
         "$($p.RvRoot)\functions\hil\hil_stream_isar_rf.m" = @('rcs_pulse_cache')
-        "$($p.MdRoot)\functions\md_zt_eval_measured_session.m" = @('loStartSecPerPulse','tipGateSearchBoundsM')
+        "$($p.MdRoot)\functions\md_zt_eval_measured_session.m" = @('loStartSecPerPulse','tipGateSearchBoundsM','cyclicMode')
     }
     foreach ($file in $checks.Keys) {
         Write-Host "Check P1 interface $file $($checks[$file])"
@@ -239,14 +272,36 @@ function Invoke-BoardBoot {
     Write-Host "$Name boot PASS"
 }
 
-function Start-Capture {
-    if ($Receiver -eq 'udp' -and ($SavePng -or $MaxCpiFrames)) {
-        throw 'SavePng and MaxCpiFrames require -Receiver viewer'
+function Invoke-RvError {
+    $csv = "$Session\rv_frames.csv"
+    if ($RvCsv) { $csv = Get-BenchPath $RvCsv }
+    elseif (![IO.File]::Exists($csv) -and [IO.Directory]::Exists($Session)) {
+        $latest = Get-ChildItem -LiteralPath $Session -Directory -Filter 'dryrun_*' |
+            ForEach-Object { Get-Item -LiteralPath "$($_.FullName)\rv_frames.csv" -ErrorAction SilentlyContinue } |
+            Sort-Object LastWriteTimeUtc,FullName -Descending | Select-Object -First 1
+        if ($latest) { $csv = $latest.FullName }
     }
+    if (!$DryRun -and ![IO.File]::Exists($csv)) { throw "Missing RvCsv: $csv" }
+    $output = [IO.Path]::Combine([IO.Path]::GetDirectoryName($csv),'rv_error_summary.json')
+    if ($JsonOut) { $output = Get-BenchPath $JsonOut }
+    elseif ([IO.File]::Exists($output)) { $output = "$Session\logs\rv_error_summary_$stamp.json" }
+    Assert-BenchArchiveSafe $output
+    if ([IO.File]::Exists($output)) { throw "JsonOut already exists: $output" }
+    $truth = if ($TargetsJson) { $TargetsJson } else { 'default10' }
+    $argv = @("$scripts\rv_hrrp_host_relay.py",'--eval-rv-csv',$csv,'--rv-truth',$truth,
+        '--rv-match-gate-m',"$RvMatchGateM",'--range-offset-m',"$RangeOffsetM",
+        '--lo-offset-us',"$LoOffsetUs",'--json-out',$output)
+    $null = Invoke-Tool $p.Python $argv "$logs\rv_error_$stamp.log"
+}
+
+function Start-Capture {
     if ($UseSchedule -and $dtSpecified) { throw 'UseSchedule conflicts with DtSec' }
     if ($UseSchedule -and (!$DryRun -or [IO.Directory]::Exists($Session)) -and
         ![IO.File]::Exists("$Session\epoch_schedule.json")) { throw 'Missing epoch_schedule.json' }
     Assert-BenchSessionWritable $Session
+    if (!$NoRvError -and [IO.File]::Exists("$Session\rv_error_summary.json")) {
+        throw 'Existing capture summary: rv_error_summary.json'
+    }
     Assert-FreePorts $allPorts
     $file = if ($Receiver -eq 'viewer') { 'hrrp_realtime_isar_viewer.py' } else { 'hrrp_udp_receive.py' }
     $rx = @("$scripts\$file",'--bind',$p.HostIp,'--port',$p.Hrrp.HostPort,
@@ -254,6 +309,10 @@ function Start-Capture {
     if ($Receiver -eq 'viewer') { $rx += '--no-gui' }
     if ($SavePng) { $rx += '--save-png' }
     if ($MaxCpiFrames) { $rx += @('--max-frames',$MaxCpiFrames) }
+    if ($Receiver -eq 'viewer') {
+        if ($NoIsarRender) { $rx += '--no-isar-render' }
+        $rx += @('--phase-comp',$ViewerPhaseComp.ToLowerInvariant(),'--compute-backend',$ComputeBackend.ToLowerInvariant())
+    }
     $tx = Get-BenchRelayArguments $p $cfg $Session $relay
     $jobs = [ordered]@{receiver=$rx; relay=$tx}
     $started = @()
@@ -299,6 +358,13 @@ function Invoke-Capture {
             if (!$DryRun -or [IO.Directory]::Exists($Session)) {
                 Get-BenchManagedProcesses $Session | Format-List
                 Get-BenchCaptureStats $Session | Format-List
+                $summary = "$Session\rv_error_summary.json"
+                if ([IO.File]::Exists($summary)) {
+                    try {
+                        $errors = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($summary))
+                        $errors | Format-List frame_count,matched_count,mean_range_err_m,mean_vel_err_mps,equiv_delay_err_us
+                    } catch { Write-Warning "Cannot read $summary" }
+                }
             }
         }
         stop {
@@ -342,6 +408,9 @@ function Invoke-MatlabEntry {
     param([string]$Entry,[hashtable]$Options)
     $Options.mode = $cfg.Mode
     $Options.sessionDir = $Session
+    if ($TargetsJson -and $Entry -in 'bench_awg_tx','bench_eval_single_frame','bench_eval_md_zt') {
+        $Options.targetsJson = $TargetsJson
+    }
     $argv = Get-BenchMatlabArguments $p $Session $Entry $Options -DryRun:$DryRun
     if ($Background) {
         $argv = @('-wait') + $argv
@@ -361,35 +430,56 @@ if ($Command -eq 'capture') {
 } elseif ($SubCommand) { throw "Unexpected action: $SubCommand" }
 
 # Reject misplaced options so a typo cannot silently change a hardware command.
+$rvOptions = 'TargetsJson LoOffsetUs RangeOffsetM RvMatchGateM'
+$liveOptions = "$rvOptions NoRvError RvErrorInterval"
+$receiverOptions = 'Receiver SavePng NoIsarRender ViewerPhaseComp ComputeBackend'
 $allowed = @{
-    init='Tag'; preflight='SkipJtag SkipInstruments'; boot='Target SkipUartCheck BootSettleSec UartWatchSec'
+    init='Tag TargetsJson TargetIndices'; preflight='SkipJtag SkipInstruments'; boot='Target SkipUartCheck BootSettleSec UartWatchSec'
     bias='Com'; arm='Target RcmcRadius DelayUs Samples StatusOnly'; dds='ModelFile SilenceMs Subframes'
-    dryrun='MaxFrames DtSec LoOffsetUs RangeOffsetM'
-    'capture start'='Receiver LoOffsetUs RangeOffsetM DtSec UseSchedule MaxCpiFrames MaxRvFrames SavePng'
+    dryrun="MaxFrames DtSec $liveOptions"
+    'rv-error'="RvCsv JsonOut $rvOptions"
+    'capture start'="$receiverOptions $liveOptions DtSec UseSchedule MaxCpiFrames MaxRvFrames CyclicPlayback EpochStepSec"
     'capture status'=''; 'capture logs'='Service Stream Tail Follow'; 'capture stop'='Service'
     ila='TimeoutSec Immediate'; uxr='Channels Assess Waveform AllowWithoutRelay'
-    'eval-single'='BinIndex BinFile Waveform RcmcRadius PhaseComp NoPlots'
-    awg='Waveform Background'
-    'eval-md'='TargetIds TipGateBounds TipGateOffset HrrpFrameIds Epochs RcmcRadius NoPlots'
-    'run-preset'='Preset Tag ColdBoot SkipAwg NoEval LoOffsetUs RangeOffsetM RcmcRadius DelayUs WaitTimeoutSec Yes'
+    'eval-single'='BinIndex BinFile Waveform RcmcRadius PhaseComp NoPlots TargetsJson'
+    awg='Waveform Background TargetsJson'
+    'eval-md'='TargetIds TipGateBounds TipGateOffset HrrpFrameIds Epochs RcmcRadius NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
+    'run-preset'="Preset Tag ColdBoot SkipAwg NoEval RcmcRadius DelayUs WaitTimeoutSec Yes TargetIndices $receiverOptions $liveOptions"
 }
 if ($Command -eq 'awg' -and $Waveform -eq 'multiframe') {
     $allowed.awg += ' TargetModel Epochs ScheduleOnly BatchIndex FramesPerBatch FirstFrameId MaxBatchSamples'
 } elseif ($Waveform -eq 'multiframe') { throw 'Use -Waveform multiframe only with awg' }
 if ($Command -eq 'run-preset') {
     if (!$Preset) { throw 'Specify -Preset single_zxt4|single_rcs10|multiframe' }
-    if ($Preset -eq 'multiframe') { $allowed['run-preset'] += ' Epochs TargetModel' }
+    if ($Preset -eq 'multiframe') {
+        $allowed['run-preset'] += ' CyclicPlayback'
+        if ($CyclicPlayback) {
+            $allowed['run-preset'] += ' MaxCpiFrames EpochStepSec ExpectedCycleLength CyclicStrategy'
+            if (!$PSBoundParameters.ContainsKey('MaxCpiFrames')) { $MaxCpiFrames = 25 }
+        } else { $allowed['run-preset'] += ' Epochs TargetModel' }
+    }
     else {
         $allowed['run-preset'] += ' MaxCpiFrames WithIla WithUxr'
         if (!$PSBoundParameters.ContainsKey('MaxCpiFrames')) { $MaxCpiFrames = 20 }
-        if (!$MaxCpiFrames) { throw 'MaxCpiFrames must be positive for a preset' }
     }
+    if (($Preset -ne 'multiframe' -or $CyclicPlayback) -and !$MaxCpiFrames) { throw 'MaxCpiFrames must be positive for a preset' }
 }
 $key = if ($Command -eq 'capture') { "capture $SubCommand" } else { $Command }
 $valid = ('Command SubCommand Profile SessionRoot Session Mode DryRun Verbose Debug ErrorAction ' + $allowed[$key]) -split ' '
 foreach ($option in $PSBoundParameters.Keys) {
     if ($option -notin $valid) { throw "Invalid option -$option for $key" }
 }
+if ($TargetsJson -and $TargetIndices) { throw 'TargetsJson conflicts with TargetIndices' }
+if ($NoIsarRender -and $SavePng) { throw 'NoIsarRender conflicts with SavePng' }
+if ($Receiver -eq 'udp' -and ($NoIsarRender -or $SavePng -or $PSBoundParameters.ContainsKey('ViewerPhaseComp') -or
+    $PSBoundParameters.ContainsKey('ComputeBackend') -or ($key -eq 'capture start' -and $MaxCpiFrames))) {
+    throw 'NoIsarRender, SavePng, ViewerPhaseComp, ComputeBackend and capture MaxCpiFrames require -Receiver viewer'
+}
+if ($CyclicPlayback -and ($UseSchedule -or $PSBoundParameters.ContainsKey('DtSec'))) {
+    throw 'CyclicPlayback conflicts with UseSchedule or DtSec'
+}
+if (!$CyclicPlayback -and $PSBoundParameters.ContainsKey('EpochStepSec')) { throw 'EpochStepSec requires CyclicPlayback' }
+if ($CyclicPlayback) { $DtSec = $EpochStepSec }
 $p = Import-BenchProfile $Profile
 if (!$SessionRoot) { $SessionRoot = "$($p.RvRoot)\results" }
 if ($Command -in 'init','run-preset' -and $Session) { throw 'Use -SessionRoot for a new session' }
@@ -400,6 +490,17 @@ if ($Command -notin 'init','preflight','bias','run-preset') {
         $meta = Read-BenchSessionMeta $Session
         if (!$Mode) { $Mode = $meta.mode }
         if ($Mode -ne $meta.mode) { throw 'Mode conflicts with session. Use init for a new mode.' }
+    }
+    if ($key -in 'awg','dryrun','rv-error','capture start','eval-single','eval-md') {
+        $archived = "$Session\targets_truth.json"
+        if ($TargetsJson) { $TargetsJson = Get-BenchPath $TargetsJson }
+        elseif ([IO.File]::Exists($archived) -or ($meta -and $meta.PSObject.Properties['targets_truth'])) {
+            $TargetsJson = $archived
+        }
+        # A preset preview models init without creating the session on disk.
+        if ($TargetsJson -and !($DryRun -and $TargetsJson -eq $archived -and ![IO.Directory]::Exists($Session))) {
+            $null = Resolve-BenchTargetsConfig -TargetsJson $TargetsJson
+        }
     }
     if ($key -notin 'capture status','capture logs','capture stop') {
         Assert-BenchArchiveSafe $Session
@@ -424,12 +525,16 @@ if (!$PSBoundParameters.ContainsKey('RcmcRadius')) {
     $RcmcRadius = $cfg.DefaultRcmcRadius
     if ($meta -and $Mode -eq $meta.mode -and $meta.PSObject.Properties['rcmcRadius']) { $RcmcRadius = $meta.rcmcRadius }
 }
-foreach ($number in $RangeOffsetM,$LoOffsetUs,$DtSec,$SilenceMs,$TipGateOffset,$MaxBatchSamples) {
+foreach ($number in $RangeOffsetM,$LoOffsetUs,$DtSec,$SilenceMs,$TipGateOffset,$MaxBatchSamples,$RvMatchGateM,$CyclicEpochStepSec) {
     if ([double]::IsNaN($number) -or [double]::IsInfinity($number)) { throw 'Non-finite input' }
 }
+if ($RvMatchGateM -lt 0) { throw 'RvMatchGateM must be nonnegative' }
+if ($EpochStepSec -le 0) { throw 'EpochStepSec must be positive' }
+if ($PSBoundParameters.ContainsKey('CyclicEpochStepSec') -and $CyclicEpochStepSec -le 0) { throw 'CyclicEpochStepSec must be positive' }
 if ($DtSec -lt 0) { throw 'Negative DtSec' }
 $dtSpecified = $PSBoundParameters.ContainsKey('DtSec')
 $relay = @{LoOffsetUs=$LoOffsetUs; RangeOffsetM=$RangeOffsetM; DtSec=$DtSec; UseSchedule=$UseSchedule
+           TargetsJson=$TargetsJson; NoRvError=$NoRvError; RvMatchGateM=$RvMatchGateM; RvErrorInterval=$RvErrorInterval
            MaxFrames=$MaxRvFrames; Smoke=($Command -eq 'dryrun')}
 if (!$DryRun) {
     $env:XILINX_VITIS = $p.XilinxVitis
@@ -440,7 +545,7 @@ Write-Host "Mode=$($cfg.Mode) $($cfg.ExportDir) $($cfg.RelayLoMode) DryRun=$DryR
 
 switch ($Command) {
     init {
-        $dir = New-BenchSession $SessionRoot $Mode $Tag (Get-BenchPath $Profile) -DryRun:$DryRun
+        $dir = New-BenchSession $SessionRoot $Mode $Tag (Get-BenchPath $Profile) -DryRun:$DryRun -TargetsJson $TargetsJson -TargetIndices $TargetIndices
         Write-Output "SESSION=$dir"
     }
     preflight { Invoke-Preflight }
@@ -503,6 +608,7 @@ switch ($Command) {
             $summary
         }
     }
+    rv-error { Invoke-RvError }
     capture { Invoke-Capture }
     awg {
         $options = @{waveform=$Waveform.ToLowerInvariant(); ipAddress=$p.AwgIp}
@@ -529,8 +635,15 @@ switch ($Command) {
     eval-md {
         $bounds = @(ConvertTo-BenchNumbers $TipGateBounds TipGateBounds)
         if ($bounds.Count -ne 2 -or $bounds[0] -ge $bounds[1]) { throw 'TipGateBounds must be two increasing numbers' }
-        $options = @{targetIds=@(ConvertTo-BenchIds $TargetIds TargetIds); tipGateSearchBoundsM=$bounds
+        $options = @{targetIds='auto'; tipGateSearchBoundsM=$bounds
+            cyclicMode=$CyclicMode.ToLowerInvariant(); cyclicStrategy=$CyclicStrategy.ToLowerInvariant()
             tipGateRangeOffsetM=$TipGateOffset; rcmcSearchRadiusBins=$RcmcRadius; noPlots=[bool]$NoPlots}
+        if ($TargetIds -ne 'auto') {
+            $options.targetIds = @(ConvertTo-BenchIds $TargetIds TargetIds)
+            if (($options.targetIds | Measure-Object -Maximum).Maximum -gt 9) { throw 'TargetIds must be auto or 0..9' }
+        }
+        if ($CyclicEpochStepSec) { $options.cyclicEpochStepSec = $CyclicEpochStepSec }
+        if ($ExpectedCycleLength) { $options.expectedCycleLength = $ExpectedCycleLength }
         if ($HrrpFrameIds) { $options.hrrpFrameIds = @(ConvertTo-BenchIds $HrrpFrameIds HrrpFrameIds) }
         if ($Epochs) { $options.frameEpochsSec = @(ConvertTo-BenchEpochs $Epochs) }
         if ($Epochs -and $HrrpFrameIds -and $options.frameEpochsSec.Count -ne $options.hrrpFrameIds.Count) {

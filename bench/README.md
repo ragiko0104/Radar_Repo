@@ -1,6 +1,7 @@
 # 三机箱实验脚本速查
 
 在服务器的 RV_ISAR_Path 仓库根目录使用 Windows PowerShell 5.1。接线、上电和模式对应关系见[完整指南](../docs/THREE_CHASSIS_END_TO_END_EXPERIMENT_GUIDE.md)。先运行下面的预演，核对路径、板卡和参数后再去掉 `-DryRun`。
+> [三机箱参数化联调完整流程与注意事项](../docs/THREE_CHASSIS_SCRIPTED_EXPERIMENT_WORKFLOW.md) · RV 误差校准、实时 ISAR 成像与多帧回放。
 
 ```powershell
 .\bench\exp.ps1 help
@@ -16,6 +17,68 @@
 |---|---|---|---|
 | A（默认） | fixg5_d2 | setMotionCycle / step2x10 | 固定窗，默认 250 bin，arm 可写 0–1024 |
 | B | dly_d3 | setBurstCycle / burst | 移窗，默认 80 bin，arm 不写半径 |
+
+## 会话目标与真值
+
+`init` 和 `run-preset` 默认加载 [标准 10 目标](profiles/targets_default10.json)。用 `-TargetIndices "1,3,5"` 或 `"1..4"` 从标准列表按一基索引选择，索引不能重复。自定义运动时使用 `-TargetsJson`，两种参数互斥。以下为可保存到 `motion.json` 的 UTF-8 示例。
+
+```json
+{
+  "targets": [
+    {"id": 0, "R0_m": 12000, "v_radial_mps": 150, "a_radial_mps2": -2.5},
+    {"id": 1, "R0_m": 24500, "v_Mach": 1.25, "a_g": -0.3},
+    {"id": 2, "R0_m": 37000, "v_radial_mps": -50}
+  ]
+}
+```
+
+- 也可直接提供顶层数组。数量为 1–10，初距为非负有限值。速度必填，加速度默认零。径向字段优先，正速度表示远离。换算采用工程常量 340 m/s、10 m/s² 和 45° 投影。真值 `id` 为唯一非负整数，缺省按行从 0 编号。子集保留原标签。
+- 正式初始化将两种单位补齐，写入 `SESSION\targets_truth.json`，并在 `session_meta.json` 记录 `targets_truth` 和 `target_count`。`awg`、`dryrun`、`rv-error`、`capture start`、`eval-single` 和 `eval-md` 自动继承。单条命令的 `-TargetsJson` 只覆盖本次调用。旧会话无真值文件时使用默认场景，中继使用 `default10`。
+- MATLAB 可直接给 AWG、单帧封装传 `cfg.targetsJson`、`cfg.customTargets` 或 `cfg.targetIndices`。单帧评估按 BIN 距离描述符匹配初距，缺少描述符时沿用配置顺序。CSV 中的 `targetId` 表示实测槽号，`truthId` 表示真值标签，JSON 中的 `targets` 按实测槽序记录对应真值。漏检且最近初距匹配冲突时，请按实际槽位提供本帧目标列表。
+
+```powershell
+.\bench\exp.ps1 init -Tag three -TargetsJson .\motion.json
+.\bench\exp.ps1 awg -Waveform zxt4 -DryRun
+.\bench\exp.ps1 eval-single -BinIndex last -NoPlots -DryRun
+.\bench\exp.ps1 run-preset -Preset single_zxt4 -TargetIndices "1,3,5" -DryRun
+```
+
+## RV 误差与离线校准
+
+`dryrun` 和 `capture start` 默认把真值传给中继并打印误差。用 `-RvMatchGateM` 设置非负匹配门限（默认 500 m），`-RvErrorInterval` 设置打印间隔（正整数，默认干跑每帧、采集每 10 帧），`-NoRvError` 关闭统计。这些参数也适用于预设。采集中用 `capture logs -Service relay` 查看，`capture status` 在会话根目录有 `rv_error_summary.json` 时额外显示均值和等效时延。
+
+```powershell
+.\bench\exp.ps1 dryrun -MaxFrames 3 -RvErrorInterval 1 -RvMatchGateM 500 -DryRun
+.\bench\exp.ps1 rv-error -RangeOffsetM -90 -LoOffsetUs -0.095 -DryRun
+.\bench\exp.ps1 rv-error -RvCsv .\rv_frames.csv -TargetsJson .\motion.json -JsonOut .\review.json -DryRun
+```
+
+`rv-error` 只读取 CSV，不打开网络端口。默认先找会话根目录的 `rv_frames.csv`，再取最近修改的 `dryrun_*\rv_frames.csv`。摘要默认与 CSV 同目录，已有同名文件时改存会话 `logs\rv_error_summary_时间戳.json`。显式 `-JsonOut` 须指向新文件。若直接停止后台中继而未生成摘要，可用 `rv-error` 从已保存的 CSV 补算。
+
+中继将原始观测与固定的 **t=0** 真值按距离配对，输出平均距离误差、平均速度误差、标准差和等效时延。移动多历元数据中含有目标自身运动，应选与初始时刻一致的数据做校准。只选一种建议，`-RangeOffsetM` 替换当前距偏并作用于 HRRP 和本振，或在距离偏移为零时用 `-LoOffsetUs` 单独调整本振。脚本不自动修改配置，无匹配时不提供校准值。
+
+## 循环多帧与实时成像
+
+```powershell
+.\bench\exp.ps1 run-preset -Preset multiframe -CyclicPlayback -TargetIndices "1..4" -EpochStepSec 0.2 -ExpectedCycleLength 11 -MaxCpiFrames 25 -ComputeBackend opencl -DryRun
+.\bench\exp.ps1 capture start -Receiver viewer -CyclicPlayback -EpochStepSec 0.2 -MaxCpiFrames 32 -ViewerPhaseComp dominant -ComputeBackend auto -SavePng -DryRun
+.\bench\exp.ps1 capture start -Receiver viewer -NoIsarRender -MaxCpiFrames 25 -DryRun
+.\bench\exp.ps1 eval-md -TargetIds auto -CyclicMode force -CyclicEpochStepSec 0.2 -CyclicStrategy best_cycle -ExpectedCycleLength 11 -NoPlots -DryRun
+```
+
+循环预设使用已备好的外部 AWG 多帧波形，目标列表和步长须与回放内容一致。预设在预检、人工确认、可选冷启动、arm 和 DDS 后做 3 帧 RV 验包，提示确认循环播放，再启动接收器与中继。采满 `-MaxCpiFrames` 个完整 CPI 后停止采集并以 `force` 评估，`-NoEval` 可跳过。预设默认 25 帧，可按周期及丢帧情况调整。单独 `capture start` 默认不限帧，帧数上限只控制 viewer，结束后仍需 `capture stop` 停中继。
+
+| 参数 | 作用 |
+|---|---|
+| `-CyclicPlayback -EpochStepSec 0.2` | 按固定物理步长传 `--dt-sec`，默认 0.2 s。与 `-UseSchedule`、`-DtSec` 互斥。循环预设不生成计划或逐批上传 |
+| `-TargetIds auto` | MD_ZT 按 BIN 中出现的零基编号选取目标，也接受 `"0..9"`、`"0,2,5"`。真值随结果归档，真值标签和 BIN 槽号可不同 |
+| `-CyclicMode off/auto/force` | 默认关闭，auto 检测到回卷才解卷，force 强制重建历元。无等步长计划时请传正数 `-CyclicEpochStepSec` |
+| `-CyclicStrategy best_cycle/merge_cycles` | 默认选最佳周期，或跨周期按历元择优。可传正整数 `-ExpectedCycleLength` 指定每周期帧数，省略则由 MD_ZT 推断 |
+| `-NoIsarRender` | 默认开启实时成像。关闭后只记录 BIN 和日志，与 `-SavePng` 互斥 |
+| `-ViewerPhaseComp dominant/none` | 实时特显点补偿默认 dominant，none 关闭补偿。单帧离线参数为 `-PhaseComp` |
+| `-ComputeBackend auto/opencl/cpu` | 默认 auto，可指定 OpenCL 或 CPU。仅改变实时 viewer 的计算后端 |
+
+后面三项和 `-SavePng` 可用于 `capture start` 与 `run-preset`，仅适用于默认的 `-Receiver viewer`。脚本保持无 GUI，存图须显式开启。`eval_md_*.json` 中的 `cyclicInfo` 记录是否解卷、首末帧号、周期长度、完整周期数、选中周期及排除的回卷 CPI。
 
 ## 操作前核对
 
@@ -76,3 +139,11 @@ $plan = @{ Waveform='multiframe'; TargetModel='zxt4'; Epochs='0:0.2:2.0'; FirstF
 ```
 
 SSH 下后台 AWG 通过本机 CIM 脱离登录会话，需具备创建本机进程的权限。`logs` 下保留配置、摘要和双流日志。峰值扫描期间可能暂时没有输出。检查 `AWG_TX_DONE` 或 `AWG_SCHEDULE_DONE` 及对应摘要，进程退出本身不能证明成功。`capture stop` 默认处理本会话所有托管进程，可指定 `receiver`、`relay` 或 `awg`。停止上传进程不会关闭仪器已经在播放的输出。
+
+## 离线回归
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\bench\tests\test_bench_exp_cli.ps1
+```
+
+同时给测试脚本传 `-OfflinePython`（Python 可执行文件）和 `-OfflineFpgaRoot`（47DR_ISAR_HRRP_UDP 工程根目录），可追加合成 CSV 的离线中继校验。MATLAB 在仓库根目录运行 `assertSuccess(runtests('tests/test_bench_matlab_wrappers.m'))`，使用模拟仪器和临时会话。

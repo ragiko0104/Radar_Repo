@@ -176,7 +176,8 @@ function Test-BenchBatchProgress {
 
 function Parse-BenchDryRunSummary {
     param([string]$Log, [string]$Session, [int]$MaxFrames = 3, [int]$ExitCode = 0)
-    $f = Get-LogFields $Log
+    # The relay also prints RV_ERR_SUMMARY frames=... after its transport counters.
+    $f = Get-LogFields ($Log -replace '(?m)^RV_ERR(?:_SUMMARY)?\b[^\r\n]*','')
     $rv = Read-FrameLog "$Session\rv_frames.jsonl" -Smoke
     $manifest = "$Session\frame_manifest.jsonl"
     $detail = Read-FrameLog $manifest -Smoke

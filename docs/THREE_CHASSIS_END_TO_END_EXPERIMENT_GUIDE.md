@@ -20,6 +20,7 @@
 ## 参数化脚本快速入口（`bench/exp.ps1`）
 
 在 RV_ISAR_Path 根目录用 Windows PowerShell 5.1 预演。核对接线、人工确认项和会话参数后再去掉 `-DryRun`。分批采集、容量限制和后台运维见 [bench/README.md](../bench/README.md)。
+> [三机箱参数化联调完整流程与注意事项](THREE_CHASSIS_SCRIPTED_EXPERIMENT_WORKFLOW.md) · RV 误差校准、实时 ISAR 成像与多帧回放。
 
 ```powershell
 .\bench\exp.ps1 run-preset -Preset single_zxt4 -Mode A -Tag p01 -WithUxr -DryRun

@@ -6,6 +6,9 @@ function Invoke-PresetStep {
     if ($Action) { $call.SubCommand = $Action; $title += " $Action" }
     if ($Name -eq 'init') { $call.SessionRoot = $SessionRoot }
     else { $call.Session = $presetSession }
+    if ($Name -in 'awg','dryrun','eval-single','eval-md' -or ($Name -eq 'capture' -and $Action -eq 'start')) {
+        $Params.TargetsJson = "$presetSession\targets_truth.json"
+    }
     $parts = foreach ($key in $Params.Keys) {
         $value = $Params[$key]
         if ($value -is [bool]) {
@@ -53,12 +56,15 @@ function Wait-PresetCapture {
 function Invoke-BenchPreset {
     param([string]$PresetCli)
     $multi = $Preset -eq 'multiframe'
-    if ($multi) {
+    $scheduled = $multi -and !$CyclicPlayback
+    if ($scheduled) {
         if (!$Epochs) { $Epochs = '0:0.2:2.0' }
         $epochCount = @(ConvertTo-BenchEpochs $Epochs -Multi).Count
-    } else { $model = $Preset.Substring(7).ToLowerInvariant() }
+    } elseif (!$multi) { $model = $Preset.Substring(7).ToLowerInvariant() }
     $initParams = @{}
     if ($Tag) { $initParams.Tag = $Tag }
+    if ($TargetIndices) { $initParams.TargetIndices = $TargetIndices }
+    if ($TargetsJson) { $initParams.TargetsJson = $TargetsJson }
     $init = Invoke-PresetStep init $initParams
     if ($init -notmatch '^SESSION=(.+)$') { throw 'Missing session from init' }
     $presetSession = $Matches[1]
@@ -69,11 +75,22 @@ function Invoke-BenchPreset {
     Invoke-PresetStep arm @{DelayUs=$DelayUs; RcmcRadius=$RcmcRadius}
     Invoke-PresetStep dds
     if (!$multi -and !$SkipAwg) { Invoke-PresetStep awg @{Waveform=$model} }
-    if ($multi -or $SkipAwg) { Write-Host 'Supply three RV triggers for dryrun. For multiframe stop after the third.' }
-    $offsets = @{LoOffsetUs=$LoOffsetUs; RangeOffsetM=$RangeOffsetM}
+    if ($scheduled -or ($SkipAwg -and !$multi)) { Write-Host 'Supply three RV triggers for dryrun. For multiframe stop after the third.' }
+    if ($CyclicPlayback) { Write-Host 'Supply RV triggers from the external cyclic AWG for dryrun.' }
+    $offsets = @{LoOffsetUs=$LoOffsetUs; RangeOffsetM=$RangeOffsetM; RvMatchGateM=$RvMatchGateM; NoRvError=[bool]$NoRvError}
+    if ($RvErrorInterval) { $offsets.RvErrorInterval = $RvErrorInterval }
     $smoke = Invoke-PresetStep dryrun ($offsets + @{MaxFrames=3})
     if (!$DryRun) { $smoke | Format-List | Out-Host }
-    if ($multi) {
+    $capture = $offsets + @{Receiver=$Receiver}
+    if ($Receiver -eq 'viewer') {
+        $capture += @{NoIsarRender=[bool]$NoIsarRender; SavePng=[bool]$SavePng
+                      ViewerPhaseComp=$ViewerPhaseComp; ComputeBackend=$ComputeBackend}
+        if (!$scheduled) { $capture.MaxCpiFrames = $MaxCpiFrames }
+    }
+    if ($CyclicPlayback) {
+        Confirm-PresetStep "AWG is playing the multiframe echo in a loop, epoch step $EpochStepSec s"
+        $capture += @{CyclicPlayback=$true; EpochStepSec=$EpochStepSec}
+    } elseif ($scheduled) {
         if ($DryRun) {
             Write-Host 'FirstFrameId = (dryrun.rv_frame_id + 1) mod 2^32 (preview uses 0)'
             $firstId = 0L
@@ -83,11 +100,11 @@ function Invoke-BenchPreset {
         $plan = @{Waveform='multiframe'; Epochs=$Epochs; FirstFrameId=$firstId; TargetModel=$TargetModel
                   FramesPerBatch=1; MaxBatchSamples=$fullFrameSamples}
         Invoke-PresetStep awg ($plan + @{ScheduleOnly=$true})
-        $capture = $offsets + @{UseSchedule=$true}
-    } else { $capture = $offsets + @{MaxCpiFrames=$MaxCpiFrames} }
+        $capture.UseSchedule = $true
+    }
     Invoke-PresetStep capture $capture start
     try {
-        if ($multi) {
+        if ($scheduled) {
             for ($i=1; $i -le $epochCount; $i++) {
                 if (!$DryRun -and !(Test-BenchBatchProgress $presetSession $firstId ($i-1) $epochCount)) {
                     throw "Invalid relay logs before batch $i"
@@ -110,7 +127,14 @@ function Invoke-BenchPreset {
         Invoke-PresetStep capture @{} stop
     }
     if (!$NoEval) {
-        if ($multi) { Invoke-PresetStep eval-md @{RcmcRadius=$RcmcRadius} }
+        if ($multi) {
+            $md = @{RcmcRadius=$RcmcRadius}
+            if ($CyclicPlayback) {
+                $md += @{CyclicMode='force'; CyclicEpochStepSec=$EpochStepSec; CyclicStrategy=$CyclicStrategy}
+                if ($ExpectedCycleLength) { $md.ExpectedCycleLength = $ExpectedCycleLength }
+            }
+            Invoke-PresetStep eval-md $md
+        }
         else { Invoke-PresetStep eval-single @{Waveform=$model; RcmcRadius=$RcmcRadius} }
     }
 }

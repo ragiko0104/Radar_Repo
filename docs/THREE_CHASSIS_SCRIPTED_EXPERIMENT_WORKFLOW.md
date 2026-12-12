@@ -1,0 +1,502 @@
+# 三机箱参数化联调实验流程与注意事项
+
+适用于通过 SSH 登录 `amd495`、使用 Windows PowerShell 5.1 的台架操作员。日常联调按本文执行。恢复接线、检查底层 Tcl、MATLAB 或仪器指令时查[原版底层操作手册](THREE_CHASSIS_END_TO_END_EXPERIMENT_GUIDE.md)，查单项参数见 [bench 速查](../bench/README.md)。
+
+> **先停触发，再配 DDS。** `.1` 只从 SD 卡启动。`.2 COM23` 只允许手动调偏。严禁提高 CH3、CH4 电平。每轮正式采集用新会话，任一步报错先停下核查。
+
+| 本轮目的 | 手工路线 | 预设入口 |
+|---|---|---|
+| P0-1 单帧闭环、P0-2 拍频居中 | 第 2–5 节 | 第 5.3 节，单帧连续回放 |
+| P0-3 已有多帧循环源 | 第 2–3 节，按第 4 节校准后走第 6.1 节 | 第 6.1 节，外部循环播放 |
+| P0-3 台架一次只能装一帧 | 第 2–3 节，按第 4 节校准后走第 6.2 节 | 第 6.2 节，按计划分批单播 |
+
+**手工和预设二选一。** 预设会自行新建会话、预检、执行 `arm` 和 `dds`。两条路线都要完成人工确认和第 7 节收尾。下文没有 `-DryRun` 的命令按实操执行，分步核对后再继续。
+
+## 1. 系统速查
+
+### 1.1 接线和电平
+
+单帧 33.2 ms，由 1.2 ms RV 和 32 个 1 ms ISAR 脉冲周期组成。两种模式均用 CH3、CH4 的 `frame_sync`，在帧头触发。
+
+| 起点 | 连接与用途 | 必查设置 |
+|---|---|---|
+| AWG CH1 | 射频前端功分，去斜拍频至 `.2`，带通下变频至 `.3` | **0.5 Vpp / 0 V** |
+| AWG CH3+ | 正相端直连 `.1 B12`（`trigger0`），不经功分 | **0.8 Vpp / +0.4 V**，上升沿 |
+| AWG CH3- | 反相端直连 UXR CH2 | DC50，**NEG 下降沿，0.4 V** |
+| AWG CH4 | 一分二功分至 `.3` 和 `.2` 外触发 | **1.0 Vpp / +0.5 V**，上升沿，核对实际负载下功分后电平 |
+| `.1` 合路 RF | 射频前端去斜混频器 LO 口 | 12–18 GHz 本振 |
+| 拍频 / RV 监视 | `.2` 前级 −20 dB 耦合抽头至 UXR CH1，`.3` 前级 RV 中频抽头至 UXR CH3 | 两路 DC50，CH2 专作触发 |
+| 10 MHz 参考源 | 功分至 AWG、UXR、射频前端和三台 47DR | 确认全部共参考 |
+
+> **LVCMOS18 红线**　CH3、CH4 严守表中幅度和偏置。无触发时先查正反相端、功分、负载与触发沿，禁止加压试通。
+
+### 1.2 固定网络、JTAG 和串口
+
+| 设备 / 板号 | IP 与端口 | MAC | AMD 端 UDP | JTAG SN / 启动 | 固定 COM |
+|---|---|---|---|---|---|
+| AMD 服务器 | `192.168.10.100/24` | 光口实际 MAC | 12000–12002 | SSH `183.173.108.62` | USB 连接 `.2`、`.3` |
+| `.1` DDS / 1 | `192.168.10.1:5000` | `02:00:00:00:00:01` | 12000 LO / ACK | **仅 SD 卡 `BOOT.BIN`** | COM31–35 预留 |
+| `.2` HRRP / 2 | `192.168.10.2:5000` | `02:00:00:00:00:02` | 12001 HRRP | `47DRHRRP0002` | COM21 UART，22 备用，**COM23 仅手动调偏**，24 PL2303GT，25 预留 |
+| `.3` count / 3 | `192.168.10.3:5000` | `02:00:00:00:00:03` | 12002 RV | `47DRCOUNT001` | COM11 UART，12 备用，**COM13 脚本调偏**，14/15 CH342 |
+| 仪器 LAN | AWG `192.168.1.102`，UXR `192.168.1.100:5025` | — | — | 千兆仪器网 | — |
+
+三板经同一 10GbE 交换机接服务器光口，全路径开 Jumbo，MTU ≥ 9000。JTAG 枚举串为表中 SN 加 `A`。COM11、COM21 均为 115200 8N1，COM13 为 9600 bps。
+
+### 1.3 模式与派生参数
+
+在 `init` 或 `run-preset` 选 `-Mode`，后续命令从会话继承。映射来自 [amd495_default.psd1](../bench/profiles/amd495_default.psd1)，由 [BenchCommon.psm1](../bench/lib/BenchCommon.psm1) 派生板卡和中继参数。
+
+| `-Mode` | `.2` BIT / LTX 导出目录 | `.1` DDS 周期方法 | 中继 `--lo-mode` | 本振 / HRRP 截窗 | RCMC 半径（bin） |
+|---|---|---|---|---|---|
+| A（默认） | `fixg5_d2` | `setMotionCycle` | `step2x10` | 400 MHz 量化步进 / 固定首脉冲窗 | `rcmc_radius=250`，`arm -RcmcRadius` 可写 0–1024 |
+| B（兼容） | `dly_d3` | `setBurstCycle` | `burst` | 固定首脉冲本振 / 随速度移窗 | 评估默认 80，`arm` 不写半径 |
+
+切换模式要新建会话并确认 `.2` 已加载对应镜像。模式 A 成功写入的半径会记入 `session_meta.json`，供后续评估读取。
+
+## 2. 登录、预检和目标配置
+
+### 2.1 进入服务器并预检
+
+本地终端登录，进入远端默认的 `cmd.exe` 后再启动 PowerShell。
+
+```powershell
+ssh amd495
+```
+
+```powershell
+powershell.exe -NoProfile
+```
+
+在远端 PowerShell 执行。确认版本为 5.1，`.2`、`.3` 已供电且 USB 可枚举，保持 AWG 触发暂停。
+
+```powershell
+$PSVersionTable.PSVersion
+Set-Location 'M:\MatlabProj\lms\FPGA_HRRP_UDP_opticalInjection\RV_ISAR_Path'
+.\bench\exp.ps1 help
+.\bench\exp.ps1 run-preset -Preset single_zxt4 -Mode A -Tag p01 -WithUxr -DryRun
+.\bench\exp.ps1 preflight
+```
+
+| 检查 | 放行条件 |
+|---|---|
+| 10GbE | `192.168.10.100/24` 为 `Preferred`，网卡 `Up`，收发均 ≥ 10 Gbps，IPv4 MTU ≥ 9000（台架设 9000） |
+| 仪器与 JTAG | AWG、UXR 均能 ping 通，XSCT 列出 `47DRCOUNT001A` 和 `47DRHRRP0002A`。ping 通过后仍须看实际仪器回读 |
+| 串口与端口 | 只读枚举 COM11、13、21、23，UDP 12000、12001、12002 全空闲 |
+| 服务器 P1 接口 | HRRP Tcl 有 `-ltx`、`-status_only`，中继有 `step2x10`、`--lo-relock-first`、`--rv-truth`、`--eval-rv-csv`，viewer 有成像、相位及后端开关，RV 有 `rcs_pulse_cache`，MD_ZT 有 `loStartSecPerPulse`、`tipGateSearchBoundsM`、`cyclicMode` |
+
+`preflight` 对 P1 做源码关键字检查。出现 `Missing` 时先核对服务器部署版本和配置路径。无报错再继续，GPU 是否启用以采集日志为准。
+
+### 2.2 选择 1–10 个目标
+
+手工路线从以下三种配置中**只选一种**。预设路线直接把同样的目标选项加到 `run-preset`。
+
+**默认 10 目标**
+
+```powershell
+.\bench\exp.ps1 init -Mode A -Tag full10
+```
+
+**从默认列表选择 3 个目标**
+
+```powershell
+.\bench\exp.ps1 init -Mode A -Tag subset -TargetIndices "1,3,5"
+```
+
+**自定义运动参数**，先按下方模板保存 `motion.json`。
+
+```powershell
+.\bench\exp.ps1 init -Mode A -Tag custom -TargetsJson .\motion.json
+```
+
+[默认 10 目标](../bench/profiles/targets_default10.json)按文件顺序如下。`-TargetIndices` 使用 **一基** 索引，不可重复，也可写 `"1..4"`。`"1,3,5"` 保留真值标签 `0,2,4`。该参数与 `-TargetsJson` 互斥。
+
+| 默认量 | 依次对应 `id` 0–9 |
+|---|---|
+| `R0_m`（m） | 10050，20050，30050，40050，50050，65050，75050，85050，100050，120050 |
+| `v_radial_mps`（m/s） | 全部 3468 |
+| `a_radial_mps2`（m/s²） | −150，−120，−110，−108，−106，−103，−102，−101，−101，−101 |
+
+将下面的模板保存为 UTF-8 无 BOM。也可以省去外层对象，直接使用顶层数组。
+
+```json
+{
+  "targets": [
+    {"id": 0, "R0_m": 12000, "v_radial_mps": 150, "a_radial_mps2": -2.5},
+    {"id": 1, "R0_m": 24500, "v_Mach": 1.25, "a_g": -0.3},
+    {"id": 2, "R0_m": 37000, "v_radial_mps": -50}
+  ]
+}
+```
+
+- `R0_m` 必填、非负。速度必填，正值表示远离。加速度默认 0。数值须有限，`id` 为唯一非负整数，省略时按行从 0 编号。
+- 速度和加速度分别优先取径向字段。另一种写法按 `v_Mach × 340 × cos(45°)` 和 `a_g × 10 × cos(45°)` 换算成径向量。
+
+### 2.3 固定会话
+
+正式 `init` 或 `run-preset` 打印 `SESSION=...`，在新目录补齐两种单位并归档 `SESSION\targets_truth.json`。`session_meta.json` 记录 `mode`、`targets_truth` 和 `target_count`。每个手工窗口粘贴同一个等号右侧的绝对路径，不带引号。
+
+```powershell
+$s = Read-Host 'SESSION'
+Get-Content -LiteralPath "$s\session_meta.json" -Encoding UTF8
+Get-Content -LiteralPath "$s\targets_truth.json" -Encoding UTF8
+```
+
+下文 `$s` 始终指本轮目录。`awg`、`dryrun`、`rv-error`、`capture start`、`eval-single`、`eval-md` 自动继承该文件，单条命令的 `-TargetsJson` 只覆盖本次。`eval-md` 用真值归档，识别依据实测数据。旧会话缺省按默认场景处理。
+
+> 默认根目录为服务器 RV 工程的 `results`。`-SessionRoot` 可另设根目录。每次新建都会更新该根目录的 `.current_session`。不要给 `init` 或 `run-preset` 传 `-Session`。多窗口操作用 `-Session $s` 防止跟到别人的会话。
+
+## 3. 冷启动与板卡配置
+
+### 3.1 人工确认和烧录
+
+1. 暂停 AWG 输出和 B12 触发，按第 1 节核对接线、参考时钟和供电。`.1` 插好正确的 SD 卡，选择 SD 启动，上电等 **5–10 s**。不要对 `.1` 做 JTAG 下载。
+2. 确认 `.2` 偏压板拨码在手动模式，人工调好并确认偏置点。释放 COM11、COM21 的串口监视器。
+3. 需要冷启动时执行 `boot`。已确认两板初始化正常且镜像匹配时，可直接检查状态。
+
+```powershell
+.\bench\exp.ps1 boot -Target all -Session $s
+```
+
+默认依次启动 `count`、`hrrp`，下载 BIT 并执行 FSBL、初始化 ELF。`logs` 下保存 XSCT 和 UART 日志。默认 `-BootSettleSec 15`、`-UartWatchSec 65`，后者须大于前者。
+
+| 板卡 | 继续条件 |
+|---|---|
+| `.3` / COM11 | XSCT 有 `COUNT_PS_INIT_LAUNCH_PASS`，LMK 双 PLL 锁定，UART 有 `Successfully ran MTS Example`，终端显示 `count boot PASS` |
+| `.2` / COM21 | 同一 XSCT 成功标志，UART 有 `PL_UDP_INIT_READY`、`TileState=0x0F`，核对 ADC0/1 最终状态，无 `ERROR expected TileState`，终端显示 `hrrp boot PASS` |
+
+如需开启 `.3` 自动偏压锁定，单独执行下行。预设不代做偏压操作。
+
+```powershell
+.\bench\exp.ps1 bias start
+```
+
+### 3.2 读状态、使能与 DDS 装表
+
+冷启动排障先只读，再正式使能。`-StatusOnly` 允许尚未使能或 ARP 未就绪，仅供诊断。
+
+```powershell
+.\bench\exp.ps1 arm -StatusOnly -Session $s
+.\bench\exp.ps1 arm -Session $s
+```
+
+- `arm` 自动给 `.2` 绑定同模式 LTX，**不带 `-program`**。`.3` 默认 `-Samples 240000`，查 `udp_link_up=1`、`udp_configured=1`、`udp_cfg_fault=0`、`ARP_peer_ready=1`。
+- `.2` 默认 `-DelayUs 1200`，查 DDR 就绪值 3、`enabled=1`、`host_mode=1`、`delay_us=1200`。模式 A 再核对 `rcmc_radius` 与 `effective_radius` 一致。两板均应显示 `VIO + ARP PASS`，邻居 MAC 对照第 1 节。原始读回见 `logs\*_arm_*.log`。
+
+**再次确认 B12 已停且 UDP 12000 空闲。** `dds` 只打印暂停提示，需操作员实际停触发。
+
+```powershell
+.\bench\exp.ps1 dds -SilenceMs 1.2 -Subframes 32 -Session $s
+```
+
+默认装载 `DdsRoot` 下的 `build\compress_20261207_232359\chassis18_H.mat`，按模式设置静默窗和周期。查 `logs\result_dds_*.json` 中 `digitalDac=1`、`rfReady=1`、`rfFault=0`、`configured=1` 及 `burstStatus`。看到 `DDS_COLDBOOT_CONFIG_PASS` 且 MATLAB 退出后，才恢复相应回放。
+
+## 4. RV 平均误差检查与链路时延校准
+
+### 4.1 用同一初始历元做基准
+
+以下两种上传方式任选一种。`zxt4` 为四散射点模型，`rcs10` 为 RCS 查表模型。两者均连续重播同一个 `t=0` 帧，目标数量取会话真值。加 `-Background` 后台上传，省略时前台等待。
+
+```powershell
+.\bench\exp.ps1 awg -Waveform zxt4 -Session $s
+```
+
+使用 RCS 模型并在后台上传时改用下行。
+
+```powershell
+.\bench\exp.ps1 awg -Waveform rcs10 -Background -Session $s
+```
+
+后台上传先按第 5.1 节查 `awg` 日志。确认 `AWG_TX_DONE`、`logs\result_awg_*.json` 中的目标数、电平和点数，再验包。连续重播同一帧时保持 `-DtSec 0`，33.2 ms 是播放周期，场景历元没有前进。
+
+```powershell
+.\bench\exp.ps1 dryrun -MaxFrames 3 -DtSec 0 -RvMatchGateM 500 -RvErrorInterval 1 -Session $s
+.\bench\exp.ps1 rv-error -Session $s
+```
+
+| 步骤 | 实际动作与判据 |
+|---|---|
+| `dryrun` | 实收 `.3` 的 RV 并检查打包，不向 `.1`、`.2` 转发。默认 3 帧。看 `Passed=True`、`frames=3` 和末条 `rv_frame_id`，`invalid`、`stale`、`skipped`、`hrrp_sent`、`lo_sent`、`lo_errors` 均应为 0。验包通过仍需看匹配数 |
+| `rv-error` | 仅读 CSV，不开套接字。优先读 `$s\rv_frames.csv`，没有才读最近修改的 `dryrun_*\rv_frames.csv`。摘要默认写 CSV 同级 `rv_error_summary.json`，重名则转存 `logs\rv_error_summary_时间戳.json`。`-JsonOut` 必须指向新文件 |
+
+自定义 1–10 个目标时，若 `init` 已归档对应真值，直接用上两行。需要显式指定时用下例，确保文件与发射波形一致。在已有正式采集的会话中，复算验包数据时用 `-RvCsv` 指定那一轮的文件。
+
+```powershell
+.\bench\exp.ps1 dryrun -TargetsJson .\motion.json -MaxFrames 3 -Session $s
+$check = Get-ChildItem -LiteralPath $s -Directory -Filter 'dryrun_*' | Sort-Object Name -Descending | Select-Object -First 1
+.\bench\exp.ps1 rv-error -RvCsv "$($check.FullName)\rv_frames.csv" -TargetsJson .\motion.json -Session $s
+```
+
+### 4.2 读懂 `RV_ERR_SUMMARY`
+
+在 `dryrun_*\relay.log` 和中继输出中，`RV_ERR` 是单帧，`RV_ERR_SUMMARY` 是汇总。默认距离门限 `-RvMatchGateM 500`（m，允许 0）。逐帧在门内按绝对距离差从小到大一对一匹配，所有匹配对等权，`std` 为总体标准差。验包和离线默认每帧打印，正式采集每 10 帧打印。在线可用 `-RvErrorInterval` 设正整数间隔，`-NoRvError` 关闭统计。
+
+| 输出 | 含义与判断 |
+|---|---|
+| `frames`、`matched`、`measured` | `matched` 为配对数 / 各帧真值总数。默认 10 目标、3 帧全匹配为 `30/30`。零匹配时无校准建议，先查场景与历元 |
+| `mean_dR` / `mean_dv` | 原始实测减 `t=0` 真值，单位 m / m/s。先看匹配覆盖和离散程度。时延补偿不改变测速值 |
+| `equiv_delay` | 双程等效时延，`2 × mean_dR / 3e8 × 1e6` µs，即 `mean_dR / 150`。正值表示测距偏远 |
+
+JSON 中对应的三个字段为 `mean_range_err_m`、`mean_vel_err_mps`、`equiv_delay_err_us`。先看 `matched_count`，无匹配时均值和校准建议为 `null`。
+
+> **只用固定初始历元定标。** 中继对比原始 RV，偏移参数不会改变这组误差。多帧运动会进入差值，不能把整段均值当链路时延，也不要反复累加建议值。
+
+### 4.3 同一误差只补一次
+
+[服务器配置](../bench/profiles/amd495_default.psd1)给 `exp.ps1` 的默认组合为 `-RangeOffsetM -90 -LoOffsetUs -0.095`。直接调用 Python 中继时，这两个偏移默认均为 0。按误差来源选一条路线。
+
+| 用途 | PowerShell / 中继参数 | 取值方法 |
+|---|---|---|
+| HRRP 与 LO 共同距偏 | `-RangeOffsetM` / `--range-offset-m` | 用 `suggest_range_offset_m`（即 `−mean_dR`）**直接替换旧距偏**，保留正负号。中继先修正预测距离，`.2` 参数与 `.1` LO 起点同时受影响。保留独立确认的 LO 微调 |
+| 仅改 LO 起点 | `-LoOffsetUs` / `--lo-offset-us` | 中继的 LO 单独校准建议以 **`-RangeOffsetM 0`** 为前提，`suggest_lo_offset_us` 为当前 LO 偏移减 `equiv_delay`。HRRP 距离不随此参数改变 |
+
+例如 `mean_dR=+90 m` 对应 `+0.6000 µs`。若当前 LO 偏移为 `-0.095 µs`，共同校准用 `-RangeOffsetM -90 -LoOffsetUs -0.095`，仅校 LO 才用 `-RangeOffsetM 0 -LoOffsetUs -0.695`。**禁止组合 `-90` 与 `-0.695` 重复扣除这 0.6 µs。**
+
+`rv-error` 只给建议，不回写配置。非默认偏移需在后续 `dryrun`、`capture start` 或 `run-preset` 上显式传入，离线复算也传当轮值。共同距偏确定后，仅用独立的拍频和图像残差微调 LO，见第 5.3 节。
+
+## 5. 场景一 · 单帧闭环与参考评估（P0-1 / P0-2）
+
+### 5.1 启动并监看实时特显点 ISAR
+
+沿用第 4 节验包通过的会话和连续波形。以下按默认偏移、`zxt4` 示范。手工 `capture start` 默认不限帧，这里限制为 20 个完整 CPI。
+
+```powershell
+.\bench\exp.ps1 capture start -DtSec 0 -MaxCpiFrames 20 -ComputeBackend auto -ViewerPhaseComp dominant -RangeOffsetM -90 -LoOffsetUs -0.095 -Session $s
+```
+
+先启动接收器（`READY HRRP`），再启动中继（`READY RV`）。首轮转发自动重新锁定 LO。接收器先写完整 `cpi_*.bin` 和 `hrrp_frames.jsonl`，独立进程读取已关闭的 BIN 成像。
+
+| `capture start` 选项 | 对应 viewer 行为 |
+|---|---|
+| `-Receiver viewer`（默认） | 脚本固定传 `--no-gui`。Python 的 `--isar-render` 默认开启，SSH 下默认输出成像指标，无弹窗 |
+| `-ViewerPhaseComp dominant` / `none` | `--phase-comp` 默认 `dominant` 做特显点补偿，`none` 保留成像并关闭该补偿 |
+| `-ComputeBackend auto` / `opencl` / `cpu` | `--compute-backend` 默认先试 OpenCL GPU，`auto` 遇 OpenCL 错误可回退 CPU。显式 `opencl` 失败会报错，`cpu` 强制走 CPU |
+| `-SavePng` | 额外用 Matplotlib 保存处理到的图像，默认关闭 |
+| `-NoIsarRender` | 传 `--no-isar-render`，高速纯落盘，不启动成像进程，与 `-SavePng` 互斥 |
+| `-MaxCpiFrames` / `-MaxRvFrames` | 分别限制 viewer 的完整 CPI 数和中继的 RV 帧数。手工启动时均默认 0，即不限。`-MaxCpiFrames` 达标不会停中继 |
+
+需要改变采集方式时，**在新会话中**用下列任一行替代上面的启动行。`-Receiver udp` 不接受 viewer 成像参数，也不能在手工启动时指定 `-MaxCpiFrames`。
+
+强制 OpenCL，做特显点补偿并存图。
+
+```powershell
+.\bench\exp.ps1 capture start -ComputeBackend opencl -ViewerPhaseComp dominant -SavePng -MaxCpiFrames 20 -Session $s
+```
+
+强制 CPU，并关闭实时相位补偿。
+
+```powershell
+.\bench\exp.ps1 capture start -ComputeBackend cpu -ViewerPhaseComp none -MaxCpiFrames 20 -Session $s
+```
+
+只写 BIN 和日志。
+
+```powershell
+.\bench\exp.ps1 capture start -NoIsarRender -MaxCpiFrames 20 -Session $s
+```
+
+按需查看状态和日志。`awg` 仅用于本会话托管的后台上传。`-Follow` 持续读取时按 Ctrl+C 结束查看。
+
+```powershell
+.\bench\exp.ps1 capture status -Session $s
+.\bench\exp.ps1 capture logs -Service receiver -Tail 50 -Session $s
+.\bench\exp.ps1 capture logs -Service receiver -Stream stderr -Tail 30 -Session $s
+.\bench\exp.ps1 capture logs -Service relay -Tail 30 -Session $s
+.\bench\exp.ps1 capture logs -Service awg -Tail 30 -Session $s
+```
+
+看 `complete_cpi` 增长、`rv_frame_id` 推进、`lo_error=0` 和 `invalid_rows=0`。在 receiver 日志核实 `ISAR backend=opencl`、设备名和 `phase_comp=dominant`。AMD 服务器 Radeon 8065S（`gfx1151`）的台架实测参考为 10 目标纯计算约 **22 ms < 33.2 ms**。实际后端和耗时以本轮 `ISAR_TIMING` 为准，见第 7 节。
+
+### 5.2 P0-1 · 保留中继抓 ILA / UXR，再做单帧评估
+
+等 `complete_cpi` 达到 20，优先让限帧 viewer 自行完成。若接收器仍在运行且已完成所需落盘，先仅停接收器。**保持 AWG 连续播放及 relay 运行**，直至两项采集完成。
+
+```powershell
+.\bench\exp.ps1 capture stop -Service receiver -Session $s
+.\bench\exp.ps1 capture status -Session $s
+.\bench\exp.ps1 ila -TimeoutSec 120 -Session $s
+.\bench\exp.ps1 uxr -Channels CH1,CH3 -Assess -Waveform zxt4 -Session $s
+.\bench\exp.ps1 capture stop -Service all -Session $s
+.\bench\exp.ps1 eval-single -BinIndex last -Waveform zxt4 -PhaseComp auto -Session $s
+```
+
+| 产物 | 查什么 |
+|---|---|
+| `ila\*_timing.csv` | `processing start to MAC complete` 必须有有效记录。脚本打印的余量为 33.2 ms 减该段用时 |
+| `uxr\*.mat`、`uxr\*.json` | 200 MSa/s 依次采 CH1 全帧 33.2 ms、CH3 RV 1.2 ms。`-Assess` 统计 CH1 的 32 段与 CH3 的 1 整段。`complete` 计 SNR ≥ 25 dB 的段数，同时看 `minSnrDb`、`peakHz` 和 `passed` |
+| `eval_single` 下 CSV、JSON、PNG | `EVAL_SINGLE_DONE` 后按 `truthId` 对照，`targetId` 为实测零基槽。全检按初距排序匹配，漏检按最近初距，缺描述符按配置顺序。用会话真值生成参考，基础 MATLAB 的 FFT 二维归一化循环互相关（2D NCC）无需图像处理工具箱 |
+| 单帧指标 | `ncc` 为相关峰值，`shiftRgBins`、`shiftAzBins` 为实测相对参考的有符号距离、方位偏移。`alignRgBins`、`alignAzBins` 才是对实测图施加的循环移位 |
+
+`-BinIndex last` 默认取按写入时间排序的最新完整帧，`-BinIndex 1` 取首个完整帧。离线 `-PhaseComp auto` 对 `zxt4` 使用 `VARIANCE_UNIT`，对 `rcs10` 使用 `MODEL_CA`。换成 RCS 波形时同步改 `uxr` 和 `eval-single` 的 `-Waveform`。可显式选 `-PhaseComp model_ca`，`-NoPlots` 跳过离线绘图。
+
+### 5.3 一键闭环与 P0-2 快速扫 LO
+
+先按第 3 节完成现场人工项并暂停 B12。下方两种预设任选一种。冷启动时加 `-ColdBoot`。不加时要求 `.2`、`.3` 已完成匹配模式的初始化。核对提示后输入 `YES`。
+
+```powershell
+.\bench\exp.ps1 run-preset -Preset single_zxt4 -Mode A -Tag p01 -MaxCpiFrames 20 -WithIla -WithUxr
+```
+
+使用 RCS 查表模型时改用下行。
+
+```powershell
+.\bench\exp.ps1 run-preset -Preset single_rcs10 -Mode A -Tag rcs -WithIla -WithUxr
+```
+
+单帧预设依次新建会话、预检、人工确认、可选烧录、`arm`、`dds`、上传单帧、实收 3 帧验包、启动接收器和中继。默认等 20 个完整 CPI，按选项抓 ILA、UXR，停采后评估最后一个完整帧。`-NoEval` 可跳过评估。若用 `-SkipAwg` 复用已核实的连续波形，须在 DDS 完成后自行恢复触发。
+
+**P0-2** 固定模式、目标、波形和已校准的距偏。每轮结束先停 AWG 输出，下一轮 DDS 前再次核对 B12。下例用相同距偏分别试两个 LO 偏移。
+
+```powershell
+.\bench\exp.ps1 run-preset -Preset single_zxt4 -Tag lo095 -RangeOffsetM -90 -LoOffsetUs -0.095 -WithUxr
+```
+
+记录上一轮结果，停 AWG 输出并确认 B12 已停后，再执行第二轮。
+
+```powershell
+.\bench\exp.ps1 run-preset -Preset single_zxt4 -Tag lo070 -RangeOffsetM -90 -LoOffsetUs -0.070 -WithUxr
+```
+
+按两个 `SESSION` 记录同一 `truthId` 的 `shiftRgBins`、`shiftAzBins` 和 `ncc`，结合 CH1 的 `peakHz` 与 20 / 45 MHz 拍频位置判断。优先比较距离偏移绝对值是否缩小，同时确认 NCC 和脉冲完整性未变差。
+
+## 6. 场景二 · 多帧采集与微动识别（P0-3）
+
+**先算段容量。** 64 GSa/s × 33.2 ms = **2.1248 GSa = 2,124,800,000 点/帧**。2 GiSa = 2,147,483,648 点，单段仅容一帧。连续存放 K 帧至少需要 K 倍单帧点数，另计间隙、段对齐等开销。先确认当前 AWG 模式的可用内存和波形长度。只能容纳一帧时走路径 B，或改用已备好的外部多帧循环源。
+
+路径 A / B 只区分播放方式，两者都可使用第 1 节的板卡模式。手工采集均从**新会话**开始，先完成第 2–3 节并沿用已确认的校准值。`0.2 s` 是相邻场景历元的物理步长，与 AWG 帧长、换批等待时间无关。
+
+### 6.1 路径 A · 多帧循环回放，自动识别首末帧
+
+**手工路线**
+
+1. DDS 成功后，在 AWG 或外部源上启动已备好的 K 帧循环。确认目标配置、历元顺序、物理步长及帧同步一致。`-CyclicPlayback` 只设置中继步长，不生成、上传或启动循环波形。
+2. 先验包，核对 `Passed`、RV 误差和匹配数。循环中只有与初始历元对应的帧适合复核固定真值。若需要校准，回到第 4 节单帧操作。
+
+```powershell
+.\bench\exp.ps1 dryrun -MaxFrames 3 -RvErrorInterval 1 -Session $s
+```
+
+3. 建议采集 **M ≥ 2K** 个完整 CPI，给任意起录相位留出至少一个完整周期的覆盖量。K = 11 时建议 M = 25，若有丢帧再增加。`-EpochStepSec` 默认 0.2，须为正，直接传给中继 `--dt-sec`。`-CyclicPlayback` 不能与 `-DtSec` 或 `-UseSchedule` 并用。
+
+```powershell
+.\bench\exp.ps1 capture start -CyclicPlayback -EpochStepSec 0.2 -MaxCpiFrames 25 -Session $s
+.\bench\exp.ps1 capture status -Session $s
+```
+
+4. 反复查 `capture status`。确认 `complete_cpi=25`、`lo_error=0` 且 viewer 已完成后，及时停中继并暂停循环源，避免继续追加无对应 BIN 的 RV。用与采集相同的步长评估。
+
+```powershell
+.\bench\exp.ps1 capture stop -Service all -Session $s
+.\bench\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.2 -CyclicStrategy best_cycle -TargetIds auto -Session $s
+```
+
+**一键路线**　外部循环波形先备好，启动预设前保持 B12 暂停。预设完成 DDS 并提示提供 RV 触发时，开始循环供 3 帧验包。确认仍在循环后输入 `YES`。默认采 25 个完整 CPI，停采后自动以 `force` 和同一步长评估。
+
+```powershell
+.\bench\exp.ps1 run-preset -Preset multiframe -CyclicPlayback -MaxCpiFrames 25 -EpochStepSec 0.2 -Tag loop25
+```
+
+已知 K 时可给循环预设或 `eval-md` 加 `-ExpectedCycleLength` 辅助选周期，例如 K = 11 时传 `-ExpectedCycleLength 11`。循环预设不传 `-Epochs`、`-TargetModel`，目标与循环源不同时须先按第 2 节指定匹配的目标配置。
+
+**怎样判断自动首末帧是否可信**
+
+| 环节 | MD_ZT 的行为与操作员复核项 |
+|---|---|
+| 恢复时间 | `eval-md` 的 `-CyclicMode` 默认 `off`。`auto` 检出回卷才应用，`force` 始终重建历元。无计划时显式给正的 `-CyclicEpochStepSec`。已有计划须等步长，步长优先取计划 |
+| 找边界 | 按采集顺序关联 RV 和 CPI，缺 RV 时可借锁存描述符。比较相邻有效帧的距离变化和速度预测位移，结合速度趋势、逐目标反向比例及估算步数识别回跳。回跳前是周期末，回跳后是周期首。丢帧可留下时间空洞 |
+| 排除错配 | RV(k) 驱动 HRRP(k+1)。周期末外推到下一周期首帧时会错配，排除**回卷后第一帧的 HRRP**，保留入选周期内的有效 RV 参与加速度拟合。缺完整 CPI 或 LO 报错的帧也不参与成像，无需手动删文件 |
+| 选周期 | 默认 `best_cycle` 按可用 CPI 数、有效距速帧数、是否符合预期长度、较新周期依次择优，选一个周期。无完整候选时按物理历元拼接两端并去重。`merge_cycles` 则跨周期逐历元择优 |
+| 核实结果 | 查 `eval_md\eval_md_*.json` 的 `cyclicInfo`。先看 `detected`、`applied`、`numWraps`、`cycleLength`，再看 `firstFrameId`、`lastFrameId`、`numCompleteCycles`、`selectedCycleIndex`。对照 `excludedWrapFrameIds`、`excludedWrapCpis` 与 `selectedCpis`。`force` 下仅有 `applied=true` 不能证明检测到了回卷 |
+
+### 6.2 路径 B · 2 GiSa 分批单次播放
+
+> **先确认验包已开始，再给 3 次触发。** 前台 `dryrun` 会等中继结束后才集中显示输出。不要等屏幕出现 `READY RV` 才触发。可在另一个远端 PowerShell 窗口用 `Get-NetUDPEndpoint -LocalPort 12002` 确认本次中继已绑定 RV 端口。
+
+**一键路线**　以下为 0 到 2.0 s、间隔 0.2 s，共 11 个历元。默认 `-TargetModel zxt4`，RCS 场景加 `-TargetModel rcs10`。
+
+```powershell
+.\bench\exp.ps1 run-preset -Preset multiframe -Epochs "0:0.2:2.0" -Tag md11
+```
+
+- DDS 完成后按提示为 `dryrun` **只供 3 次 RV 触发，第三次后立即暂停**。预设取最后的 `rv_frame_id` 加 1（按 2³² 回卷）作为 `FirstFrameId`。确认没有额外触发后输入 `YES`。预演使用 0 占位。
+- 预设生成 `epoch_schedule.json`，启动计划中继，自动每批上传并单播 1 帧，核对 RV 和转发记录。`-WaitTimeoutSec` 默认 180 s，分别用于每批回读与最终采满等待，不含 MATLAB 上传。`-SkipAwg` 仍生成计划，需按提示外部逐批触发。
+
+**手工路线**　使用已就绪的新会话。运行第一行后供 3 次触发并暂停。检查输出的 `Passed` 和末帧号。若多出触发，先重新验包，禁止沿用旧首帧号。
+
+```powershell
+$probe = .\bench\exp.ps1 dryrun -MaxFrames 3 -Session $s
+$probe
+$firstId = ([long]$probe.rv_frame_id + 1) % 4294967296L
+$firstId
+```
+
+确认 `Passed=True`、首帧号正确、没有额外触发后生成计划。手工 `awg -Waveform multiframe` 默认上限 `2e9` 点，小于完整单帧，确认硬件容量后在计划和每次上传时都显式传 `-MaxBatchSamples 2124800000`。预设自动传该上限。
+
+```powershell
+.\bench\exp.ps1 awg -Waveform multiframe -TargetModel zxt4 -Epochs "0:0.2:2.0" -FirstFrameId $firstId -FramesPerBatch 1 -MaxBatchSamples 2124800000 -ScheduleOnly -Session $s
+```
+
+看到 `AWG_SCHEDULE_DONE` 后核对 `$s\epoch_schedule.json` 的 `first_frame_id` 和 `epochs`，只启动一次采集。`-UseSchedule` 不能与 `-DtSec` 同用。
+
+```powershell
+.\bench\exp.ps1 capture start -UseSchedule -Session $s
+```
+
+以下先发第 1 批。每批等 `AWG_TX_DONE`，核对两份日志后，**只把 `-BatchIndex` 改为下一批号**，依次执行至 11。不要同时传 `-ScheduleOnly`，不要再运行 `capture start`。
+
+```powershell
+.\bench\exp.ps1 awg -Waveform multiframe -TargetModel zxt4 -Epochs "0:0.2:2.0" -FirstFrameId $firstId -FramesPerBatch 1 -MaxBatchSamples 2124800000 -BatchIndex 1 -Session $s
+.\bench\exp.ps1 capture status -Session $s
+Get-Content -LiteralPath "$s\rv_frames.jsonl" -Tail 1 -Encoding UTF8
+Get-Content -LiteralPath "$s\frame_manifest.jsonl" -Tail 1 -Encoding UTF8
+```
+
+第 i 批 `frame_id` 和 `rv_frame_id` 应等于 `(firstId + i − 1) mod 2³²`，`hrrp_frame_id` 再加 1 并回卷。前 10 条应为 `sent` 且 `hrrp_sent`、`lo_sent` 均为真。末条为 `no_next_epoch`，只记录 RV。11 帧计划等到 **至少 10 个完整 CPI**（一般为 N−1），无 LO 错误后停采并评估。
+
+```powershell
+.\bench\exp.ps1 capture stop -Service all -Session $s
+.\bench\exp.ps1 eval-md -TargetIds auto -Session $s
+```
+
+默认按计划和清单恢复时间。若 CPI 与线缆帧号独立计数，核实后用 `-HrrpFrameIds` 按 CPI 升序指定逐帧线缆号。`eval-md -Epochs` 表示按 CPI 升序的 **ISAR 首脉冲时刻**，与 AWG 的 RV 段起始历元有区别。
+
+### 6.3 两条路径的验收
+
+看 `EVAL_MD_DONE` 指向的 `eval_md` 目录内 JSON 和同名 CSV。`-TargetIds auto` 为默认值，按实际 BIN 描述符的零基编号并集评估。也可选择已出现的编号，如 `-TargetIds "0,2,5"`。不要把一基 `-TargetIndices` 或真值标签直接当作槽号。
+
+- 先看 `fittedAccelMps2`、`velSlopeAccelMps2`、`rangeFitRmsM`。有至少三个不同时刻时做距离二次拟合，两点时用速度斜率，一点时按匀速处理。
+- 再逐目标看 `numFrames` 和 `meetsMinEpochs`。**每目标须有 ≥ 9 个有效锥尖峰历元**才做识别。低于门槛显示 `INSUFFICIENT_FRAMES`，不可按 H0 记录。达标看 `selectedMode`，H0 静止锥尖、H1 纯进动、H2 纯摆动、H3 进动加摆动。
+
+## 7. 红线、排障与收尾
+
+> **硬件红线**　`.1` 只用 SD，`.2 COM23` 只手调，自动偏压只限 `.3 COM13`。`arm` 不重新烧录，禁止在底层追加 `-program`。严格遵守第 1 节 LVCMOS18 电平，每次 `dds` 前都要停 B12，包括预设和换轮扫描。
+
+| 现象或风险 | 先查什么，怎样处理 |
+|---|---|
+| 预演后没有日志或数据 | `-DryRun` 只预演命令和配置，不写文件、不收包、不等人工确认。`dryrun` 是实收 RV 的子命令，两者同时出现时只预演。`rv-error` 离线读 CSV |
+| UDP 端口被占、会话串用 | 核对 `-Session $s` 与 `procs.json`，查对应会话的 `capture status`。确认归属后停旧服务。**严禁复用 `session_live_fixg5` 或已有正式日志的目录**。保留原数据，重新 `init` |
+| 预检失败、VIO 不就绪或找不到探针 | 核对 `Preferred`、MTU、JTAG SN 和 UART 日志。用 `arm -StatusOnly` 查原始状态，确认 BIT 与 LTX 同模式。恢复链路后再正式 `arm` |
+| DDS 绑定失败、`lo_error` 增长或末脉冲缺失 | 查 12000 占用、`frame_manifest.jsonl`、中继 stderr、`.1` 装表结果及模式组合。核对 CH3/4 都为 `frame_sync`，停采、停 B12 后再配置 |
+| AWG 后台安静、UXR 无触发 | 峰值扫描期间可能无输出。查 `awg` 双流日志和 `AWG_TX_DONE`，进程退出不能证明上传成功。再查 CH3- 到 CH2、NEG 0.4 V 及中继是否仍运行 |
+| 自定义目标出现 `burst delay` 或 `burst concurrency conflict` | 核对单位和运动参数。有效 LO 起点须落在 0–900 µs，同一时刻重叠的描述符不得超过 5 个。先用 `dryrun` 检查本次打包 |
+| 无 `RV_ERR_SUMMARY` | `capture stop` 可能直接终止中继。查 `-NoRvError` 和 CSV，停采后用 `rv-error` 补算。`capture status` 只有在会话根目录有 `rv_error_summary.json` 时才显示摘要 |
+| GPU 未启用、图像刷新慢 | receiver 的 stderr 查 `ISAR CPU fallback`。`ISAR_TIMING` 的 `read_ms` 是读盘解码，`compute_ms` 是计算，`plot_ms` 是绘图和存图。约 22 ms 仅供计算耗时对照。无 GUI 且不存图时 `plot_ms` 为 0。Matplotlib 刷新可能慢于帧率 |
+| PNG 少于 BIN，或没有成像指标 | 成像队列只保留最新待处理帧。正常退出时 `display_replaced` 统计被替换的显示帧，以 `saved`、`discarded`、`complete_cpi` 核对接收。`-NoIsarRender` 下没有 `ISAR_TIMING` |
+| 循环边界异常或有效历元不足 | 核对物理步长、帧号映射、`cycleLength` 和剔除清单。回卷首帧的 RV 仍可拟合，错配 HRRP 不可计入。增加采集周期可改善覆盖。若单周期本身不足 9 个有效历元，需增加不同历元，重复同一帧无效 |
+| 分批帧号跳变或计划冲突 | 暂停上传，查第三次触发后是否多发、板上计数是否重置。重新建会话验包并生成计划，勿改写旧计划或删日志续采 |
+
+### 每轮结束清单
+
+1. 确认已保存所需 BIN、ILA、UXR 数据。若刚运行预设，在当前窗口把 `$s` 重新设为该轮 `SESSION=` 后的绝对路径。
+2. 停本会话所有托管进程并复查状态。若本轮启动了 `.3` 自动偏压，结束使用时执行 `bias stop`。
+
+```powershell
+.\bench\exp.ps1 capture stop -Service all -Session $s
+.\bench\exp.ps1 capture status -Session $s
+```
+
+```powershell
+.\bench\exp.ps1 bias stop
+```
+
+3. **在 AWG 或外部源上停止播放并关闭输出**，确认 CH1、CH3、CH4 及 B12 触发均已停。停止后台上传进程不会关闭仪器输出。
+4. 用 `Get-NetUDPEndpoint -LocalPort 12000,12001,12002 -ErrorAction SilentlyContinue` 复查端口，配合进程状态确认服务已退出。保留会话真值、日志、BIN、计划或循环参数、评估结果及本轮实际偏移值。

@@ -31,6 +31,69 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
     end
 
     methods (Test)
+        function test_target_truth_config(tc)
+            sim = rv_isar_default_config();
+            defaults = fullfile(fileparts(which('bench_apply_targets_config')),'..','profiles','targets_default10.json');
+            [standard,summary] = bench_apply_targets_config(sim,struct('targetsJson',defaults));
+            tc.verifyEqual(summary.targetCount,10);
+            tc.verifyEqual(standard.targets.R0,sim.targets.R0);
+            tc.verifyEqual(standard.targets.v_Mach,sim.targets.v_Mach,'AbsTol',1e-13);
+            tc.verifyEqual(standard.targets.a_g,sim.targets.a_g,'AbsTol',1e-13);
+            subset = bench_apply_targets_config(sim,struct('targetIndices',[5 1 3]));
+            selected = rv_isar_build_scene(subset);
+            tc.verifyEqual(selected.truth.R0,sim.targets.R0([5 1 3]));
+            rows = struct('R0_m',{10500,20500,40500},'v_radial_mps',{-135,245.25,330}, ...
+                'a_radial_mps2',{10,-7.25,0},'v_Mach',0,'a_g',1);
+            custom = bench_apply_targets_config(subset,struct('customTargets',rows));
+            tc.verifyEmpty(custom.targets.targetIndices);
+            scene = rv_isar_build_scene(custom);
+            tc.verifyEqual(scene.truth.R0,[10500;20500;40500]);
+            tc.verifyEqual(scene.truth.v_radial0,[-135;245.25;330],'AbsTol',1e-11);
+            tc.verifyEqual(scene.truth.a_radial,[10;-7.25;0],'AbsTol',1e-12);
+            file = fullfile(tc.folder,'motion.json');
+            relative = struct('R0_m',{7040,30500,62050},'v_Mach',{1.5,-0.2,0},'a_g',{-3,1.5,0.2});
+            write_text(file,jsonencode(relative));
+            custom = bench_apply_targets_config(sim,struct('targetsJson',file));
+            scene = rv_isar_build_scene(custom);
+            tc.verifyEqual(scene.truth.R0,[7040;30500;62050]);
+            tc.verifyEqual(scene.truth.v_radial0,[1.5;-0.2;0]*sim.constants.Mach*cosd(45),'AbsTol',1e-11);
+            tc.verifyEqual(scene.truth.a_radial,[-3;1.5;0.2]*sim.constants.g*cosd(45),'AbsTol',1e-12);
+            write_text(file,'{"targets":[{"R0_m":0,"v_Mach":1},{"R0_m":15000,"v_radial_mps":-1,"a_g":2}]}');
+            custom = bench_apply_targets_config(sim,struct('targetsJson',file));
+            tc.verifyEqual(custom.targets.a_g,[0;2]);
+            tc.verifySize(custom.targets.v_Mach,[2 1]);
+        end
+
+        function test_invalid_targets(tc)
+            sim = rv_isar_default_config();
+            row = struct('R0_m',10000,'v_Mach',1);
+            for n = [0 11]
+                cfg = struct('customTargets',repmat(row,n,1));
+                tc.verifyError(@() bench_apply_targets_config(sim,cfg),'bench:TargetCount');
+            end
+            file = fullfile(tc.folder,'empty.json');
+            write_text(file,'{"targets":[]}');
+            tc.verifyError(@() bench_apply_targets_config(sim,struct('targetsJson',file)),'bench:TargetCount');
+            tc.verifyError(@() bench_apply_targets_config(sim,struct('targetIndices',[2 2])),'bench:TargetIndices');
+            tc.verifyError(@() bench_apply_targets_config(sim,struct('targetsJson',file, ...
+                'targetIndices',2)),'bench:TargetSource');
+            tc.verifyError(@() bench_apply_targets_config(sim,struct('customTargets', ...
+                rmfield(row,'v_Mach'))),'bench:TargetField');
+            row.R0_m = -1;
+            tc.verifyError(@() bench_apply_targets_config(sim,struct('customTargets',row)),'bench:TargetRange');
+        end
+
+        function test_awg_custom_mock(tc)
+            file = fullfile(tc.folder,'targets_truth.json');
+            rows = struct('R0_m',{10000,20000},'v_radial_mps',{500,-100},'a_radial_mps2',{-5,4});
+            write_text(file,jsonencode(struct('targets',rows)));
+            out = bench_awg_tx(struct('useMock',true,'targetsJson',file));
+            tc.verifyEqual(out.targetCount,2);
+            tc.verifyEqual([out.targets.v_radial_mps],[500 -100],'AbsTol',1e-11);
+            tc.verifyTrue(out.awg.useMock);
+            tc.verifyGreaterThan(out.upload.totalBytesSent,0);
+        end
+
         function test_awg_single_mock(tc)
             cfg = struct('waveform','zxt4','useMock',true,'targetIndices',1, ...
                 'resultJsonPath',fullfile(tc.folder,'upload.json'));
@@ -110,6 +173,24 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyError(@() bench_eval_md_zt(cfg),'bench:FrameCount');
         end
 
+        function test_md_cyclic_auto(tc)
+            file = fullfile(tc.folder,'targets_truth.json');
+            write_text(file,'[{"R0_m":1000,"v_radial_mps":10},{"R0_m":2000,"v_Mach":2}]');
+            cfg = struct('sessionDir',tc.folder,'evalFcn',@mock_md,'targetIds','auto', ...
+                'cyclicMode','force','cyclicEpochStepSec',0.125,'expectedCycleLength',11, ...
+                'cyclicStrategy','best_cycle','targetsJson',file);
+            logText = evalc('out = bench_eval_md_zt(cfg);');
+            tc.verifyTrue(contains(logText,'Cyclic unwrap: applied=1 firstFrame=41 lastFrame=62 K=11 selectedCycle=2'));
+            saved = jsondecode(fileread(out.jsonPath));
+            tc.verifyEqual(saved.cyclicInfo.numCompleteCycles,2);
+            tc.verifyEqual(saved.cyclicInfo.excludedWrapCpis,[51;62]);
+            tc.verifyEmpty(saved.options.targetIds);
+            tc.verifyEqual(saved.options.cyclicMode,'force');
+            tc.verifyEqual([saved.targets.R0_m],[1000 2000]);
+            cfg.targetIds = [0 10];
+            tc.verifyError(@() bench_eval_md_zt(cfg),'bench:TargetIds');
+        end
+
         function test_dds_cycles(tc)
             for mode = ["A","B"]
                 [prepare,history] = mock_board(mode,"");
@@ -177,6 +258,29 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyError(@() bench_uxr_capture(cfg),'bench:Mock');
         end
 
+        function test_single_custom_targets(tc)
+            [iq,image] = sample_data();
+            file = fullfile(tc.folder,'targets_truth.json');
+            rows = struct('id',{4,7,8},'R0_m',{12100,23000,33000},'v_radial_mps',{250,400,-80});
+            write_text(file,jsonencode(struct('targets',rows)));
+            cfg = struct('sessionDir',tc.folder,'noPlots',true,'targetsJson',file, ...
+                'measuredIq',repmat(iq,1,1,3),'referenceImages',repmat(image,1,1,3), ...
+                'measuredMeta',struct('rangeQ27_5',32*[32990 12090 22990]));
+            out = bench_eval_single_frame(cfg);
+            tc.verifyEqual(out.targetCount,3);
+            tc.verifyEqual([out.targets.id],[8 4 7]);
+            tc.verifyEqual([out.metrics.targetId],0:2);
+            tc.verifyEqual([out.metrics.truthId],[8 4 7]);
+            tc.verifyEqual([out.metrics.ncc],ones(1,3),'AbsTol',1e-11);
+            cfg.measuredIq = iq;
+            cfg.referenceImages = image;
+            cfg.measuredMeta.rangeQ27_5 = 32*23005;
+            out = bench_eval_single_frame(cfg);
+            tc.verifyEqual(out.targets.id,7);
+            cfg.measuredIq = repmat(iq,1,1,4);
+            tc.verifyError(@() bench_eval_single_frame(cfg),'bench:TargetCount');
+        end
+
         function test_ncc_and_outputs(tc)
             [iq,image] = sample_data();
             cfg = struct('sessionDir',tc.folder,'measuredIq',cat(3,iq,iq), ...
@@ -229,8 +333,14 @@ end
 
 function output = mock_md(folder,opts)
 assert(isfolder(folder) && strcmp(opts.figureVisible,'off'));
-if opts.enablePlot
-    assert(isequal(opts.targetIds,0:9) && isequal(opts.tipGateSearchBoundsM,[-0.85 -0.36]));
+if opts.cyclicMode == "force"
+    assert(isempty(opts.targetIds) && opts.cyclicEpochStepSec == 0.125);
+    assert(opts.expectedCycleLength == 11 && opts.cyclicStrategy == "best_cycle" && isfile(opts.targetsJson));
+    output.cyclicInfo = struct('applied',true,'firstFrameId',41,'lastFrameId',62,'cycleLength',11, ...
+        'numCompleteCycles',2,'selectedCycleIndex',2,'excludedWrapCpis',[51 62]);
+elseif opts.enablePlot
+    assert(opts.cyclicMode == "off" && opts.cyclicStrategy == "best_cycle");
+    assert(isempty(opts.targetIds) && isequal(opts.tipGateSearchBoundsM,[-0.85 -0.36]));
     assert(opts.tipGateRangeOffsetM==0 && ~isfield(opts,'hrrpFrameIds') && ~isfield(opts,'frameEpochsSec'));
 else
     assert(isequal(opts.targetIds,[0 3]) && isequal(opts.tipGateSearchBoundsM,[-0.7 -0.2]));

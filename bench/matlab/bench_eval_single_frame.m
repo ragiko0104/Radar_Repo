@@ -3,7 +3,7 @@ function result = bench_eval_single_frame(cfg)
 %
 % 功能说明：
 %   复用工程的仿真和相位补偿链路，用去均值、全图归一化 FFT 互相关估计平移。
-%   理想场景假定目标槽序、姿态和注入历元与指南第 9 节一致。
+%   按 BIN 距离描述符将 t=0 真值排到实测槽序，缺少描述符时使用配置顺序。
 %
 % 输入参数：
 %   cfg - JSON 路径或标量 struct。sessionDir 为会话目录。binFile 指定
@@ -11,11 +11,14 @@ function result = bench_eval_single_frame(cfg)
 %         默认 last）。启动器按 fpgaRoot 加载 repo/script/read_hrrp.m。
 %         mode 默认 A，waveform 默认 zxt4，可选 rcs10。rcmcRadius 单位 bin，
 %         A 默认 250，B 默认 80。phaseComp 默认 auto，可选 model_ca。
-%         noPlots 默认 false。离线可注入 measuredIq (32×1024×N 复数)、
-%         measuredMeta (标量 struct) 和 referenceImages (256×1024×N 幅度图)。
+%         targetsJson 路径、customTargets 结构数组、targetIndices 一基向量
+%         三选一，默认全部 10 个目标。noPlots 默认 false。离线可注入
+%         measuredIq (32×1024×N 复数，N 为 1..10)、measuredMeta (标量 struct)
+%         和按实测槽序排列的 referenceImages (256×1024×N 幅度图)。
 %
 % 输出参数：
 %   result - 标量 struct，含 CSV、JSON、PNG 路径及逐目标 metrics。
+%            targetId 为零基实测槽号，truthId 为对应真值列表中的 id。
 %            shiftRgBins / shiftAzBins 为实测相对参考的有符号循环位移，
 %            alignRgBins / alignAzBins 为指南中对实测图施加的非负循环移位。
 
@@ -60,7 +63,14 @@ assert(ndims(iq) <= 3 && size(iq,1) == 32 && size(iq,2) == 1024, ...
 validateattributes(meta,{'struct'},{'scalar'});
 n = size(iq,3);
 
-simCfg = rv_isar_default_config();
+[simCfg,summary] = bench_apply_targets_config(rv_isar_default_config(),cfg);
+assert(n <= summary.targetCount && n <= 10,'bench:TargetCount','实测目标数超过参考场景或 10 个目标。');
+order = match_truth_slots(meta,summary.targets,n);
+base = simCfg.targets.targetIndices;
+if isempty(base), base = (1:summary.targetCount).'; end
+% 先重排再建场景，保证逐槽本振频偏、加速度先验与实测数据一致。
+simCfg.targets.targetIndices = base(order);
+targets = summary.targets(order);
 simCfg.switches.runMode = "isar";
 simCfg.isar.bodyRotationMode = "coneSpin";
 simCfg.isar.Na = 32;
@@ -92,14 +102,14 @@ else
     post = ref.isar.post;
     p = isarScene.sharedParameters;
     images = post.image;
-    assert(n <= numel(images),'bench:TargetCount','实测目标数超过参考场景。');
+    assert(n == numel(images),'bench:TargetCount','实测与参考图像数量不一致。');
 end
 
 outDir = fullfile(string(cfg.sessionDir),"eval_single");
 if ~isfolder(outDir), mkdir(outDir); end
 [~,key] = fileparts(tempname(outDir));
 stem = fullfile(outDir,"eval_" + string(datetime('now','Format','yyyyMMdd_HHmmss_SSS')) + "_" + key);
-metrics = repmat(struct('targetId',0,'ncc',0,'shiftRgBins',0,'shiftAzBins',0, ...
+metrics = repmat(struct('targetId',0,'truthId',0,'ncc',0,'shiftRgBins',0,'shiftAzBins',0, ...
     'alignRgBins',0,'alignAzBins',0),n,1);
 pngPaths = strings(0,1);
 for k = 1:n
@@ -114,7 +124,7 @@ for k = 1:n
     end
     measured = abs(isarpath_azimuth_fft(h,p));
     ideal = abs(double(images{k}));
-    m = image_metrics(ideal,measured,k-1);
+    m = image_metrics(ideal,measured,k-1,targets(k).id);
     metrics(k) = m;
     fprintf('Target %d NCC %.5f shiftRgBins %+d shiftAzBins %+d\n', ...
         m.targetId,m.ncc,m.shiftRgBins,m.shiftAzBins);
@@ -125,7 +135,8 @@ for k = 1:n
 end
 result = struct('mode',mode,'waveform',waveform,'phaseComp',p.phaseCompensationMode, ...
     'loTrackingMode',tracking,'cropWindowMode',crop,'rcmcRadius',radius, ...
-    'binFile',binFile,'measuredMeta',meta,'metrics',metrics,'csvPath',stem + ".csv", ...
+    'binFile',binFile,'measuredMeta',meta,'targetCount',n,'targets',targets, ...
+    'metrics',metrics,'csvPath',stem + ".csv", ...
     'jsonPath',stem + ".json",'pngPaths',pngPaths);
 writetable(struct2table(metrics),result.csvPath,'Encoding','UTF-8');
 [fid,msg] = fopen(result.jsonPath,'w','n','UTF-8');
@@ -133,6 +144,28 @@ assert(fid >= 0,'bench:Output','%s',msg);
 closeFile = onCleanup(@() fclose(fid));
 fprintf(fid,'%s\n',jsonencode(result));
 fprintf('EVAL_SINGLE_DONE %s\n',result.jsonPath);
+end
+
+function order = match_truth_slots(meta,targets,n)
+%MATCH_TRUTH_SLOTS 将参考目标按实测槽序排列。
+% 功能说明：全检时按初距排序以消除共同距离偏差，漏检时按最近初距匹配。
+% 输入参数：meta 为含可选 rangeQ27_5 的 1×1 struct，targets 为真值结构向量，
+%           n 为实测目标数，距离描述符单位为 1/32 m。
+% 输出参数：order 为 n×1 double 一基真值索引向量。
+order = (1:n).';
+if ~isfield(meta,'rangeQ27_5'), return; end
+validateattributes(meta.rangeQ27_5,{'numeric'},{'real','finite','vector','numel',n});
+measured = double(meta.rangeQ27_5(:))/32;
+ranges = [targets.R0_m];
+if n == numel(targets)
+    [~,slots] = sort(measured);
+    [~,byRange] = sort(ranges);
+    order(slots) = byRange;
+else
+    [~,order] = min(abs(measured-ranges),[],2);
+    assert(numel(unique(order)) == n,'bench:TargetMatch', ...
+        '实测距离无法唯一对应真值，请用 targetsJson 指定本帧目标。');
+end
 end
 
 function [iq,meta,file] = measured_frame(cfg)
@@ -156,7 +189,7 @@ if isfield(cfg,'binFile') && strlength(string(cfg.binFile)) > 0
     return
 end
 bins = dir(fullfile(cfg.sessionDir,'cpi_*.bin'));
-counts = 1:16;
+counts = 1:10;
 lengths = 8*ceil((16+12*counts)/8) + 32*1024*8*counts;
 bins = bins(ismember([bins.bytes],lengths));
 [~,order] = sort([bins.datenum]);
@@ -185,7 +218,11 @@ end
 error('bench:NoFrame','未找到指定的完整 CPI 帧。');
 end
 
-function m = image_metrics(ideal,measured,id)
+function m = image_metrics(ideal,measured,id,truthId)
+%IMAGE_METRICS 计算目标图像的相关系数及对齐偏移。
+% 功能说明：根据二维归一化循环互相关的峰值定位相对位移。
+% 输入参数：ideal、measured 为等尺寸二维幅度图，id、truthId 为标量编号。
+% 输出参数：m 为 1×1 struct，含相关系数、目标编号和双轴偏移量 (bin)。
 a = ideal-mean(ideal(:));
 b = measured-mean(measured(:));
 scale = norm(a(:))*norm(b(:));
@@ -195,7 +232,7 @@ xc = real(ifft2(fft2(a).*conj(fft2(b))))/scale;
 [row,col] = ind2sub(size(xc),idx);
 dims = size(xc);
 shift = mod([1-row,1-col]+floor(dims/2),dims)-floor(dims/2);
-m = struct('targetId',id,'ncc',min(1,score),'shiftRgBins',shift(2), ...
+m = struct('targetId',id,'truthId',truthId,'ncc',min(1,score),'shiftRgBins',shift(2), ...
     'shiftAzBins',shift(1),'alignRgBins',col-1,'alignAzBins',row-1);
 end
 

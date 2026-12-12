@@ -1,6 +1,7 @@
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 $utf8 = [System.Text.UTF8Encoding]::new($false)
+Import-Module "$PSScriptRoot\BenchParsers.psm1" -DisableNameChecking
 
 function Write-BenchText {
     param([string]$Path, [string]$Text)
@@ -93,15 +94,96 @@ function Save-BenchSessionMeta {
     Write-BenchText "$Session\session_meta.json" (ConvertTo-Json -InputObject $Meta -Depth 12)
 }
 
+function Get-TargetNumber {
+    param($Row, [string]$Field)
+    $value = $Row.$Field
+    if (($value -isnot [int] -and $value -isnot [long] -and $value -isnot [double] -and $value -isnot [decimal]) -or
+        [double]::IsInfinity($value) -or [double]::IsNaN($value)) { throw "Expected finite number for $Field" }
+    [double]$value
+}
+
+function Resolve-BenchTargetsConfig {
+    param([string]$TargetsJson, [string]$TargetIndices, [string]$Session, [switch]$DryRun)
+    if ($TargetsJson -and $TargetIndices) { throw 'TargetsJson conflicts with TargetIndices' }
+    if (!$TargetsJson) { $TargetsJson = "$PSScriptRoot\..\profiles\targets_default10.json" }
+    $path = Get-BenchPath $TargetsJson
+    if (![IO.File]::Exists($path)) { throw "Missing TargetsJson: $path" }
+    $json = [IO.File]::ReadAllText($path,$utf8).Trim()
+    # Keep singleton arrays intact in Windows PowerShell.
+    if ($json.StartsWith('[')) { $json = '{"targets":' + $json + '}' }
+    $doc = ConvertFrom-Json -InputObject $json
+    if (!$doc -or $doc.PSObject.Properties.Name -cnotcontains 'targets' -or
+        $doc.targets -isnot [array] -or $doc.targets.Count -notin 1..10) {
+        throw 'TargetsJson requires an array of 1..10 targets'
+    }
+    $rows = $doc.targets
+    if ($TargetIndices) {
+        $indices = @(ConvertTo-BenchIds $TargetIndices TargetIndices)
+        if ($indices.Count -notin 1..10 -or ($indices | Where-Object { $_ -lt 1 -or $_ -gt 10 } | Measure-Object).Count) {
+            throw 'TargetIndices must be in 1..10'
+        }
+        $rows = @($indices | ForEach-Object { $rows[$_-1] })
+    }
+    $velocityScale = 340 * [math]::Cos([math]::PI/4)
+    $accelScale = 10 * [math]::Cos([math]::PI/4)
+    $seen = @{}
+    $targets = for ($i=0; $i -lt $rows.Count; $i++) {
+        $row = $rows[$i]
+        if ($row -isnot [pscustomobject]) { throw "Invalid target at index $i" }
+        $fields = @($row.PSObject.Properties | ForEach-Object Name)
+        if ($fields -cnotcontains 'R0_m') { throw 'Missing R0_m' }
+        $range = Get-TargetNumber $row R0_m
+        if ($range -lt 0) { throw 'R0_m must be nonnegative' }
+        $id = [double]$i
+        if ($fields -ccontains 'id') { $id = Get-TargetNumber $row id }
+        if ($id -lt 0 -or $id -gt 9007199254740991L -or [math]::Floor($id) -ne $id -or $seen.ContainsKey($id)) {
+            throw 'Target id must be a unique nonnegative integer'
+        }
+        $seen[$id] = $true
+        if ($fields -ccontains 'v_radial_mps') {
+            $speed = Get-TargetNumber $row v_radial_mps
+            $mach = $speed / $velocityScale
+        } elseif ($fields -ccontains 'v_Mach') {
+            $mach = Get-TargetNumber $row v_Mach
+            $speed = $mach * $velocityScale
+        } else { throw 'Missing v_radial_mps or v_Mach' }
+        if ($fields -ccontains 'a_radial_mps2') {
+            $accel = Get-TargetNumber $row a_radial_mps2
+            $gravity = $accel / $accelScale
+        } else {
+            $gravity = 0.0
+            if ($fields -ccontains 'a_g') { $gravity = Get-TargetNumber $row a_g }
+            $accel = $gravity * $accelScale
+        }
+        if ([double]::IsInfinity($speed) -or [double]::IsInfinity($accel)) { throw 'Non-finite target motion' }
+        [pscustomobject][ordered]@{id=[long]$id; R0_m=$range; v_radial_mps=$speed; a_radial_mps2=$accel
+                                  v_Mach=$mach; a_g=$gravity}
+    }
+    $truth = [pscustomobject]@{targets=@($targets)}
+    if ($Session) {
+        Assert-BenchArchiveSafe $Session
+        $dest = "$Session\targets_truth.json"
+        Write-Host "targets_truth=$dest target_count=$($truth.targets.Count)"
+        if (!$DryRun) {
+            if ([IO.File]::Exists($dest)) { throw "Existing targets_truth.json: $dest" }
+            [void][IO.Directory]::CreateDirectory($Session)
+            Write-BenchText $dest (ConvertTo-Json -InputObject $truth -Depth 5)
+        }
+    }
+    $truth
+}
+
 function New-BenchSession {
     param([string]$SessionRoot, [ValidateSet('A','B')][string]$Mode = 'A',
-          [string]$Tag, [string]$Profile, [switch]$DryRun)
+          [string]$Tag, [string]$Profile, [switch]$DryRun, [string]$TargetsJson, [string]$TargetIndices)
     if ($Tag -and $Tag -notmatch '^[\p{L}\p{N}_-]{1,64}$') { throw 'Invalid session tag' }
     $root = Get-BenchPath $SessionRoot
     $dir = "$root\session_$(Get-Date -Format yyyyMMdd_HHmmssfff)_$([guid]::NewGuid().ToString('N').Substring(0,8))"
     if ($Tag) { $dir += "_$Tag" }
     Assert-BenchSessionWritable $dir
+    $truth = Resolve-BenchTargetsConfig -TargetsJson $TargetsJson -TargetIndices $TargetIndices -Session $dir -DryRun:$DryRun
     $meta = [ordered]@{session=$dir; mode=$Mode.ToUpperInvariant(); tag=$Tag; profile=$Profile
+                       targets_truth="$dir\targets_truth.json"; target_count=$truth.targets.Count
                        created_utc=[datetime]::UtcNow.ToString('o')}
     if (!$DryRun) {
         [void][IO.Directory]::CreateDirectory("$dir\logs")
@@ -174,6 +256,14 @@ function Get-BenchRelayArguments {
     if ($Options.UseSchedule) { $cmd += @('--epoch-schedule',"$OutputDir\epoch_schedule.json") }
     else { $cmd += @('--dt-sec',"$($Options.DtSec)") }
     if ($Options.MaxFrames) { $cmd += @('--max-frames',$Options.MaxFrames) }
+    if (!$Options['NoRvError']) {
+        $truth = $Options['TargetsJson']
+        if (!$truth -and [IO.File]::Exists("$OutputDir\targets_truth.json")) { $truth = "$OutputDir\targets_truth.json" }
+        if (!$truth) { $truth = 'default10' }
+        $cmd += @('--rv-truth',$truth,'--print-rv-error')
+        if ($Options.ContainsKey('RvMatchGateM')) { $cmd += @('--rv-match-gate-m',"$($Options.RvMatchGateM)") }
+        if ($Options['RvErrorInterval']) { $cmd += @('--rv-error-interval',$Options.RvErrorInterval) }
+    }
     $cmd + @('--output',$OutputDir)
 }
 
