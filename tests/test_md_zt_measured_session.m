@@ -154,6 +154,7 @@ check_batch_limits(tmp,rv_isar_path_root,t);
 check_step2x10_tip_gate(tmp,board);
 check_lo_fallbacks();
 check_signed_gate(board);
+check_empty_gate(board);
 check_cycle_boundaries();
 check_cyclic_fallbacks(tmp);
 check_cyclic_sessions(tmp,board);
@@ -178,6 +179,7 @@ end
 [u,c] = md_zt_unwrap_cyclic_frames(f,o);
 assert(~c.detected && ~c.isCyclicShifted && c.numWraps==0 && u.firstIdx==1 && u.lastIdx==11);
 assert(~any(u.wrapMismatched) && isequal(u.isarIndices,(1:11).'));
+check_cycle_gaps(f,o);
 overlap = f([8:11,1:9]);
 overlap(5).rangesM(3) = [];
 overlap(5).velsMps(3) = [];
@@ -206,6 +208,66 @@ for k = 1:11
 end
 [~,c] = md_zt_unwrap_cyclic_frames(f([8:11,1:7]),o);
 assert(c.numWraps==1 && c.wrapAfterIndices==4 && c.firstFrameId==0 && c.lastFrameId==10);
+% 两个目标的中位预测位移和实际位移在回卷处同号，但各目标都在反向跳变。
+for k = 1:11
+    t = (k-1)*o.epochStepSec;
+    f(k).rangesM = [2000-50*t-t^2,4000+53*t];
+    f(k).velsMps = [-50-2*t,53];
+end
+[u,c] = md_zt_unwrap_cyclic_frames(f([8:11,1:7]),o);
+assert(c.numWraps==1 && c.wrapAfterIndices==4 && c.cycleLength==11 && ...
+    isequal(c.selectedFrameIds,(0:10).') && isequal(find(u.wrapMismatched),5));
+end
+
+function check_cycle_gaps(f,o)
+%CHECK_CYCLE_GAPS 验证整帧丢失、回卷边界缺测和部分采集。
+% 功能说明：帧号标记真实零基相位，逐项核对解卷后的慢时间和可成像掩码。
+% 输入参数：f 为一个 11 帧的完整周期，o 为带 epochStepSec (s) 的选项。
+% 输出参数：无，失败时抛出断言。
+dt = o.epochStepSec;
+[u,c] = md_zt_unwrap_cyclic_frames(f([1:4,6:11]),o);
+assert(~c.detected && c.cycleLength==11 && c.numCompleteCycles==0 && ...
+    isequal(u.rvEpochsSec,[0:3,5:10].'*dt) && isequal(u.isarEpochsSec,u.rvEpochsSec));
+known = o;
+known.expectedCycleLength = 11;
+[u,c] = md_zt_unwrap_cyclic_frames(f(1:4),known);
+assert(~c.isCyclicShifted && c.cycleLength==11 && c.numCompleteCycles==0 && ...
+    isequal(u.rvEpochsSec,(0:3).'*dt));
+for missing = [0,10]
+    partial = setdiff(0:10,missing);
+    multi = f([8:11,1:11,partial+1,1:3]);
+    % 强制第二个内部周期胜出。两个跨度分别是 11 和 10，缺首和缺尾的相位不同。
+    [multi(6:7).loError] = deal(true);
+    for opts = {o,known}
+        [u,c] = md_zt_unwrap_cyclic_frames(multi,opts{1});
+        assert(c.cycleLength==11 && c.selectedCycleIndex==2 && ...
+            isequal(c.selectedFrameIds,partial.') && isequal(u.rvEpochsSec,partial.'*dt) && ...
+            isequal(u.isarEpochsSec,partial(2:end).'*dt));
+    end
+end
+% 第一段末帧的测距偏差让跨界步数接近 -9，两段完整周期仍都应从 E0 开始。
+noisy = f([8:11,1:11,1:11,1:3]);
+noisy(15).rangesM = noisy(15).rangesM-0.9*dt*noisy(15).velsMps;
+[u,c] = md_zt_unwrap_cyclic_frames(noisy,known);
+assert(c.cycleLength==11 && c.selectedCycleIndex==2 && isequal(u.rvEpochsSec,(0:10).'*dt));
+% 单次前向位移异常使第三个内部跨度虚增到 12，不能压过两个 11 的众数。
+outlier = f([8:11,1:11,1:11,1:11,1:3]);
+outlier(30).rangesM = outlier(30).rangesM+0.9*dt*outlier(30).velsMps;
+[u,c] = md_zt_unwrap_cyclic_frames(outlier,o);
+assert(c.cycleLength==11 && c.selectedCycleIndex==2 && isequal(u.rvEpochsSec,(0:10).'*dt));
+% 首段缺末帧，靠后续完整周期校准。只让首段 E9 可成像，验证没有错放到 E10。
+early = f([8:10,1:11,1:3]);
+early(13).loError = true;
+known.strategy = 'merge_cycles';
+[u,c] = md_zt_unwrap_cyclic_frames(early,known);
+assert(isequal(c.selectedFrameIds,(0:10).') && u.frameIndices(10)==3 && u.frameIndices(11)==14);
+% 回卷落在 E10 与 E1 之间，E0 无 RV，两个可能错配的 CPI 均不可用于成像。
+gap = f([8:11,1:7]);
+gap(5).rangesM = [];
+gap(5).velsMps = [];
+[u,c] = md_zt_unwrap_cyclic_frames(gap,o);
+assert(c.wrapAfterIndices==4 && c.cycleLength==11 && isequal(find(u.wrapMismatched),[5;6]) && ...
+    isequal(u.rvEpochsSec,(1:10).'*dt) && isequal(u.isarEpochsSec,(2:10).'*dt));
 end
 
 function check_cyclic_fallbacks(tmp)
@@ -227,10 +289,43 @@ assert(bare.cyclicInfo.applied && bare.cyclicInfo.cycleLength==5 && ...
     isequal(bare.perTarget.cpi,[4;5;1;2]) && ~any(bare.perTarget.fitRecord.isCount));
 frames = bare.sessionInfo.hrrpFrames(1:2);
 mem = struct('hrrpFrames',frames);
-automatic = md_zt_eval_measured_session(mem,o);
+logText = evalc('automatic = md_zt_eval_measured_session(mem,o);');
 legacy = md_zt_eval_measured_session(mem);
-assert(~automatic.cyclicInfo.applied && ~isfield(legacy,'cyclicInfo') && ...
+assert(~automatic.cyclicInfo.applied && ~contains(logText,'RV 循环') && ~isfield(legacy,'cyclicInfo') && ...
     isequaln(automatic.summaryTable,legacy.summaryTable));
+gap = rmfield(frames,'epochSec');
+gap(2).rangeM = gap(1).rangeM+2*gap(1).velocityMps*o.cyclicEpochStepSec;
+untimed = md_zt_eval_measured_session(struct('hrrpFrames',gap),o);
+assert(~untimed.cyclicInfo.applied && untimed.cyclicInfo.cycleLength==3 && ...
+    isequal(untimed.perTarget.tFrames,[0;0.4]));
+
+% 唯一出现槽 7 的帧被判为回卷错配，不应要求保留不存在的航迹。
+allFrames = repmat(frames(1),5,1);
+for k = 1:5
+    allFrames(k).cpi = k;
+    allFrames(k).rangeM = 9000+10*phase(k);
+end
+allFrames(3).targetId = 7;
+o.targetIds = 'auto';
+kept = md_zt_eval_measured_session(struct('hrrpFrames',allFrames),o);
+assert(isequal(kept.summaryTable.targetIndex,0) && isequal(kept.perTarget.cpi,[4;5;1;2]));
+% 旧目标消失，远处新目标复用同一槽号。自动选择必须包含关联后新分配的编号。
+mem.hrrpFrames(2).rangeM = 17000;
+for choice = {'auto',[]}
+    reused = md_zt_eval_measured_session(mem,struct('targetIds',choice{1}));
+    assert(isequal(reused.summaryTable.targetIndex,[0;1]) && ...
+        isequal([reused.perTarget.targetId],[0,0]) && isequal([reused.perTarget.cpi],[frames.cpi]));
+end
+for choice = {[0,0],2}
+    rejected = false;
+    try
+        md_zt_eval_measured_session(mem,struct('targetIds',choice{1}));
+    catch ex
+        if ~strcmp(ex.identifier,'MD_ZT:TargetIds'), rethrow(ex); end
+        rejected = true;
+    end
+    assert(rejected,'应拒绝重复或未关联的显式航迹号。');
+end
 
 % 两个完整周期。第二个周期缺一帧 BIN，故选第一个，即使它有一次 LO 失败。
 t = repmat((0:4).'*0.2,2,1);
@@ -440,6 +535,12 @@ for k = 1:numel(t)
     row = struct('rv_frame_id',mod(wireIds(k)-1,2^32),'hrrp_frame_id',wireIds(k), ...
         'dt_sec',0.25,'lo_init_ticks_10',[init(:);(360000:-40000:80000).'], ...
         'lo_step_ticks_10',[step(:);zeros(8,1)],'lo_active_targets',2,'lo_parked_slots',2:9);
+    % 独立参考信号不含硬件偏置。前 12 帧的清单初值含 -38 tick，其余沿用旧格式。
+    if k<=12
+        row.lo_offset_us = -0.095;
+        row.lo_init_ticks_10(1:2) = init(:)-38;
+        expectedStarts{k} = (init(s)-38+m*step(s))/clockHz;
+    end
     lines(k) = jsonencode(row);
 end
 % JSON 行倒序、CPI 与线缆号独立，且有效目的帧号跨 uint32 回卷。
@@ -454,6 +555,7 @@ assert(isequal(tr.targetId,slot) && isequal(meta.descriptorSlot,slot));
 assert(all(meta.loSource=="manifest_step2x10" & meta.loTrackingMode=="MOVING_QUANTIZED_400MHZ" & ...
     meta.cropWindowMode=="FIXED_FIRST_PULSE") && isequal(meta.loStartSecPerPulse,expectedStarts));
 assert(isequal(meta.loStartSec,g2) && all(abs(g2-cellfun(@(x)x(1),expectedStarts))>1e-10));
+assert(all(abs(meta.tauRefSec(1:12)-95e-9)<1e-20) && all(meta.tauRefSec(13:end)==0));
 for k = 1:numel(t)
     f = res.sessionInfo.hrrpFrames(k);
     assert(isequal(f.lo_parked_slots(:),(2:9).') && f.lo_active_targets==2 && ...
@@ -465,6 +567,9 @@ assert(any(tipBin+4>expectSearch(:,2)) && ...
 assert(abs(tr.aHat-a)<1e-8 && tr.identification.model=="H1");
 err = sqrt(mean((tr.tracksHz-tipHz).^2));
 assert(err<0.1,'模式 A 的锥尖轨迹 RMS 误差 %.4g Hz。',err);
+offsetErr = sqrt(mean((tr.tracksHz(1:12)-tipHz(1:12)).^2));
+assert(offsetErr<0.1);
+fprintf('step2x10 (-0.095 us): 12/12 gates hit, RMS %.4g Hz\n',offsetErr);
 
 wide = md_zt_eval_measured_session(folder,rmfield(opts,'tipGateSearchBoundsM'));
 assert(isequal(wide.perTarget.tipRangeBin,tailBin) && all(abs(wide.perTarget.tracksHz-140)<0.1) && ...
@@ -477,25 +582,43 @@ assert(all(fixed.perTarget.frameMetadata.loSource=="scalar_fallback") && ...
     isequal(fixed.perTarget.tipRangeBin,tipBin) && ...
     sqrt(mean((fixed.perTarget.tracksHz-tipHz).^2))>max(5,10*err));
 
-% 两帧的 CPI 直接等于清单目的帧号。即使 RV 源行数相等也不能按行错配。
+% CPI 直接等于清单目的帧号。即使 RV 源行数相等也不能按行错配。
 pairDir = fullfile(tmp,'step_pair'); mkdir(pairDir);
-pairLines = strings(2,1);
-for k = 1:2
+pairLines = strings(3,1);
+for k = 1:3
     copyfile(fullfile(folder,sprintf('cpi_%04d.bin',k)),pairDir);
     entry = jsondecode(lines(k));
     entry.rv_frame_id = 599+k;
     entry.hrrp_frame_id = 600+k;
     if k==1, entry.lo_parked_slots = [0;entry.lo_parked_slots(:)]; end
+    if k==3, entry.lo_error = 'write timeout'; end
     pairLines(k) = jsonencode(entry);
 end
 writelines(flipud(pairLines),fullfile(pairDir,'frame_manifest.jsonl'),'Encoding','UTF-8');
-pairOpts = struct('targetIds',0,'frameEpochsSec',t(1:2),'frequencyBiasHz',bias);
+pairOpts = struct('targetIds',0,'frameEpochsSec',t(1:3),'frequencyBiasHz',bias);
 pair = md_zt_eval_measured_session(pairDir,pairOpts);
 meta = pair.perTarget.frameMetadata;
 assert(~pair.sessionInfo.timing.pairedByIndex && ...
-    isequal(meta.loSource,["scalar_fallback";"manifest_step2x10"]) && ...
-    isequal(meta.cropWindowMode,["MOVING_VELOCITY";"FIXED_FIRST_PULSE"]) && ...
-    isempty(meta.loStartSecPerPulse{1}) && isequal(meta.loStartSecPerPulse{2},expectedStarts{2}));
+    isequal(meta.loSource,["scalar_fallback";"manifest_step2x10";"scalar_fallback"]) && ...
+    isequal(meta.cropWindowMode,["MOVING_VELOCITY";"FIXED_FIRST_PULSE";"MOVING_VELOCITY"]) && ...
+    isempty(meta.loStartSecPerPulse{1}) && isequal(meta.loStartSecPerPulse{2},expectedStarts{2}) && ...
+    pair.sessionInfo.hrrpFrames(3).loError && isempty(meta.loStartSecPerPulse{3}));
+pairOpts.cyclicMode = 'force';
+pairOpts.cyclicEpochStepSec = 0.25;
+filtered = md_zt_eval_measured_session(pairDir,pairOpts);
+assert(isequal(filtered.perTarget.cpi,[601;602]));
+% 仅含 burst 的清单同样应按目的帧号匹配，倒序写入排除偶然按行匹配。
+burstDir = fullfile(tmp,'burst_pair'); mkdir(burstDir);
+for k = 1:2
+    copyfile(fullfile(folder,sprintf('cpi_%04d.bin',k)),burstDir);
+    entry = struct('rv_frame_id',599+k,'hrrp_frame_id',600+k,'dt_sec',0.25,'lo_ticks_10',k+(1:10));
+    pairLines(k) = jsonencode(entry);
+end
+writelines(pairLines(2:-1:1),fullfile(burstDir,'frame_manifest.jsonl'),'Encoding','UTF-8');
+burst = md_zt_eval_measured_session(burstDir,struct('frameEpochsSec',t(1:2)));
+assert(~burst.sessionInfo.timing.pairedByIndex && isequal(burst.sessionInfo.timing.hrrpFrameIds,[601;602]) && ...
+    isequal(burst.sessionInfo.hrrpFrames(1).lo_ticks_10(:),(2:11).') && ...
+    isequal(burst.sessionInfo.hrrpFrames(2).lo_ticks_10(:),(3:12).'));
 end
 
 function check_lo_fallbacks()
@@ -518,15 +641,44 @@ assert(isequal(meta.loStartSecPerPulse{2},zeros(32,1)) && ...
 f = rmfield(f,{'lo_active_targets','lo_parked_slots'});
 f.lo_init_ticks_10(2) = 38;
 f.lo_step_ticks_10(2) = -1;
+f.velocityMps = [300;-240;10;40];
 o.loTrackingMode = "MOVING_CONTINUOUS";
 o.cropWindowMode = "MOVING_VELOCITY";
 result = md_zt_eval_measured_session(struct('hrrpFrames',f),o);
 meta = result.sessionInfo.hrrpFrames.slotMetadata;
-assert(isequal(meta.loStartSecPerPulse{1},(38-(0:31).')/320e6) && ...
-    meta.loSource(4)=="scalar_fallback" && all(meta.loTrackingMode=="MOVING_CONTINUOUS") && ...
+w = result.sessionInfo.waveform;
+starts = 2*f.rangeM(1)/w.propagationSpeed - 20e6/w.kr + ...
+    2*f.velocityMps(1)*(0:31).'*w.Ta/w.propagationSpeed;
+assert(max(abs(meta.loStartSecPerPulse{1}-starts))<1e-18 && ...
+    all(meta.loSource=="velocity_prior") && all(meta.loTrackingMode=="MOVING_CONTINUOUS") && ...
     all(meta.cropWindowMode=="MOVING_VELOCITY"));
 
+% 清单有效但本振写入失败。内存帧的三种标记在默认模式和循环选帧中均应生效。
+errors = repmat(f,4,1);
+for k = 1:4
+    errors(k).cpi = k;
+    errors(k).epochSec = (k-1)*0.2;
+end
+errors(1).lo_error = "link down";
+errors(2).status = 'lo_error';
+errors(3).loError = true;
+errors(4).lo_error = "";
+failed = md_zt_eval_measured_session(struct('hrrpFrames',errors),struct('targetIds',1));
+assert(isequal([failed.sessionInfo.hrrpFrames.loError],[true true true false]) && ...
+    isequal(failed.perTarget.frameMetadata.loSource, ...
+    ["scalar_fallback";"scalar_fallback";"scalar_fallback";"manifest_step2x10"]));
+filtered = md_zt_eval_measured_session(struct('hrrpFrames',errors), ...
+    struct('targetIds',1,'cyclicMode','force','cyclicEpochStepSec',0.2));
+assert(isequal(filtered.perTarget.cpi,4));
 f = rmfield(f,{'lo_init_ticks_10','lo_step_ticks_10'});
+for mode = ["MOVING_CONTINUOUS","MOVING_QUANTIZED_400MHZ"]
+    o.loTrackingMode = mode;
+    moving = md_zt_eval_measured_session(struct('hrrpFrames',f),o);
+    meta = moving.sessionInfo.hrrpFrames.slotMetadata;
+    expected = starts;
+    if mode=="MOVING_QUANTIZED_400MHZ", expected = round(starts*o.loClockHz)/o.loClockHz; end
+    assert(all(meta.loSource=="velocity_prior") && max(abs(meta.loStartSecPerPulse{1}-expected))<1e-18);
+end
 old = md_zt_eval_measured_session(struct('hrrpFrames',f));
 f.lo_ticks_10 = 1:10;
 burst = md_zt_eval_measured_session(struct('hrrpFrames',f));
@@ -582,6 +734,57 @@ for mode = ["MOVING_VELOCITY","FIXED_FIRST_PULSE"]
     result = md_zt_eval_measured_session(struct('hrrpFrames',f),opts);
     assert(~result.perTarget.frameMetadata.tipGateHit && isnan(result.perTarget.tracksHz));
 end
+% 原始 tick 给出正拍频，抵消 -38 tick 后应为 -3 MHz，搜索门方向也必须翻转。
+f.lo_init_ticks_10 = repmat(24020-38,10,1);
+f.lo_step_ticks_10 = zeros(10,1);
+f.iq = zeros(32,1024);
+f.iq(:,630) = 1;
+opts = struct('frequencyBiasHz',-3e6,'tipGateSearchBoundsM',[-8.4,-5.6]*p.rangeBinSpacingM);
+for k = 1:3
+    if k==1
+        f.lo_offset_us = -0.095;
+    elseif k==2
+        f.lo_offset_us = 0.1;
+        opts.loOffsetUs = -0.095;
+    else
+        opts.loOffsetUs = 0.1;
+        opts.tauRefSec = 95e-9;
+    end
+    result = md_zt_eval_measured_session(struct('hrrpFrames',f),opts);
+    meta = result.perTarget.frameMetadata;
+    assert(abs(meta.tauRefSec-95e-9)<1e-20 && meta.tipGateHit && meta.tipRangeBin==630 && ...
+        isequal(meta.tipGateSearchBins,[629 631]));
+end
+end
+
+function check_empty_gate(board)
+%CHECK_EMPTY_GATE 验证无交集距离门只跳过当前航迹的当前帧。
+% 功能说明：用半格位移令一个极窄距离门落在两列之间，保留另一目标及后续帧。
+% 输入参数：board 为板端配置结构。
+% 输出参数：无，失败时抛出断言。
+w = board.isar;
+w.kr = (w.fH-w.fL)/w.Tr;
+w.propagationSpeed = 3e8;
+p = isarpath_settings(w);
+iq = zeros(32,1024,2);
+iq(:,403,:) = 1;
+f = struct('rangeM',[9000;12000],'velocityMps',[0;0],'cpi',1,'epochSec',0,'iq',iq);
+frames = [f,f];
+frames(2).cpi = 2;
+frames(2).epochSec = 0.2;
+opts = struct('cropWindowMode','FIXED_FIRST_PULSE','frequencyBiasHz',18e6, ...
+    'tipGateSearchBoundsM',[-0.01,0.01]*p.rangeBinSpacingM,'rcmcShifts',zeros(32,2,2));
+opts.rcmcShifts(:,1,1) = 0.5;
+result = md_zt_eval_measured_session(struct('hrrpFrames',frames),opts);
+[warningText,warningId] = lastwarn;
+assert(strcmp(warningId,'MD_ZT:EmptyTipGate') && contains(warningText,'CPI 1'));
+tr = result.perTarget(1);
+meta = tr.frameMetadata;
+assert(isequal(isnan(tr.tracksHz),[true;false]) && isequal(meta.tipGateHit,[false;true]) && ...
+    all(isnan(meta.tipGateSearchBins(1,:))) && all(isnan(meta.tipGateIntegrationBins(1,:))) && ...
+    isnan(tr.tipRangeBin(1)) && ~isempty(tr.isarImages{1}));
+assert(all(isfinite(result.perTarget(2).tracksHz)) && all(result.perTarget(2).frameMetadata.tipGateHit) && ...
+    isequal(result.summaryTable.numFrames,[1;2]));
 end
 
 function write_viewer_log(folder,frames,names,udpFrames,stamps)

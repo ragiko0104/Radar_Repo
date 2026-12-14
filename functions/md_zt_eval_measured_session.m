@@ -12,8 +12,8 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     可选 rvMeasurements 含 epochSec、rangeM、
 %     velocityMps，可给逐历元结构数组或 K×N 数值记录。循环采集时两种帧均可
 %     附 frameId，缺省按 CPI 升序对应，内存帧的默认 ISAR 和 RV 时延均为零。
-%   options - 可选标量结构。targetIds 默认 []，与 'auto' 均按实际描述符
-%     零基编号并集升序评估。数值向量按首见的零基航迹编号筛选；
+%   options - 可选标量结构。targetIds 默认 []，与 'auto' 均按关联后的
+%     零基航迹编号升序评估。数值向量按首见的零基航迹编号筛选；
 %     cyclicMode 默认 'off'，'auto' 检出回卷才解卷，'force' 始终重建历元。
 %     cyclicEpochStepSec 默认 []，无等步长计划时指定物理步长 (s)。
 %     cyclicStrategy 默认 'best_cycle'，也可 'merge_cycles' 按历元择优。
@@ -25,6 +25,9 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     或按帧给 cell，每项 32×N，K 轴按 CPI 升序。gateHalfWidthBins 取 ca_chain 默认。
 %     loClockHz 默认 400e6 Hz。loTrackingMode、cropWindowMode 默认 "AUTO"，
 %     有效 step2x10 槽自动使用移动量化本振、固定首脉冲截窗。也可指定共享模式名。
+%     显式连续模式及缺少有效 tick 的显式移动模式按锁存速度生成逐脉冲起点。
+%     loOffsetUs 覆盖 step2x10 每帧的 lo_offset_us (µs，缺省 0)。
+%     tauRefSec (s) 显式给定时优先于 -loOffsetUs*1e-6，两项默认均为 []。
 %     tipGateSearchBoundsM 为相对先验中心的递增两元素距离窗 (m)，默认 [] 搜全幅。
 %     tipGateRangeOffsetM 为加到距离窗两端的物理偏心 (m)，正值向远距，默认 0。
 %     rcmcSearchRadiusBins 为可选的板端 VIO 搜索半径 (bin)，仅记录到 sessionInfo；
@@ -40,7 +43,8 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     perTarget 中 tracksHz、isarImages 与 tFrames 逐帧对应。rangeFitRmsM 仅在
 %     距离二次拟合可辨时有值；两点用速度斜率，单点按匀速成像并标注来源。
 %     sessionInfo.hrrpFrames(k).slotMetadata 按描述符列出清单来源、实际相位来源、
-%     两种模式、逐脉冲起点 (cell，每项 Na×1 s 或 [])。burst 仅归档，沿用标量。
+%     两种模式、逐脉冲起点 (cell，每项 Na×1 s 或 []) 和另加的 tauRefSec (s)。
+%     burst 仅归档，自动模式沿用标量。loError 为真时禁用清单步进表。
 %     perTarget.frameMetadata 为本航迹逐帧选中的行，另含 G2 标量起点 (s)、
 %     一基闭区间搜索门与积分门、选中 bin 及命中标志。无有效门内能量时峰值为 NaN。
 
@@ -76,6 +80,12 @@ validateattributes(rangeOffset,{'numeric'},{'scalar','real','finite'},mfilename,
 clockHz = opt(options,'loClockHz',400e6);
 validateattributes(clockHz,{'numeric'},{'scalar','real','positive','finite'},mfilename,'options.loClockHz');
 p.loQuantizationHz = double(clockHz);
+for name = ["loOffsetUs","tauRefSec"]
+    value = opt(options,name,[]);
+    if ~isempty(value)
+        validateattributes(value,{'numeric'},{'scalar','real','finite'},mfilename,"options."+name);
+    end
+end
 loMode = read_mode(options,'loTrackingMode', ...
     ["FIXED_FIRST_PULSE","MOVING_CONTINUOUS","MOVING_QUANTIZED_400MHZ"]);
 cropMode = read_mode(options,'cropWindowMode',["MOVING_VELOCITY","FIXED_FIRST_PULSE"]);
@@ -92,10 +102,6 @@ idCfg.dwellSec = w.Na*w.Ta;
 nf = w.Na*p.slowTimeZeroPaddingFactor;
 fd = ((0:nf-1).'-floor(nf/2))/(nf*w.Ta);
 [frames,rv,info,cyclicInfo] = load_session(sessionDirOrData,options,board);
-wanted = opt(options,'targetIds',[]);
-if isempty(wanted) || ((ischar(wanted) || isStringScalar(wanted)) && strcmpi(wanted,'auto'))
-    wanted = unique(vertcat(frames.targetId));
-end
 cycleApplied = ~isempty(cyclicInfo) && cyclicInfo.applied;
 if cycleApplied
     [~,keep] = ismember(cyclicInfo.selectedCpis,[frames.cpi]);
@@ -124,7 +130,7 @@ info.tipGateSearchBoundsM = double(gateBounds(:).');
 info.tipGateRangeOffsetM = double(rangeOffset);
 gateBounds = double(gateBounds(:)) + info.tipGateRangeOffsetM;
 for k = 1:numel(frames)
-    frames(k).slotMetadata = resolve_slot_lo(frames(k),p,w.Na,info.loClockHz,loMode,cropMode);
+    frames(k).slotMetadata = resolve_slot_lo(frames(k),p,w,bias,loMode,cropMode,options);
 end
 info.rcmcSearchRadiusBins = opt(options,'rcmcSearchRadiusBins',[]);
 if ~isempty(info.rcmcSearchRadiusBins)
@@ -132,6 +138,10 @@ if ~isempty(info.rcmcSearchRadiusBins)
         {'scalar','real','finite','integer','nonnegative'},mfilename,'options.rcmcSearchRadiusBins');
 end
 [slots, ids] = associate_frames(frames,gateM);
+wanted = opt(options,'targetIds',[]);
+if isempty(wanted) || ((ischar(wanted) || isStringScalar(wanted)) && strcmpi(wanted,'auto'))
+    wanted = sort(ids);
+end
 measurements = associate_rv(frames,slots,rv,gateM,cycleApplied);
 validateattributes(wanted,{'numeric'},{'vector','integer','nonnegative','finite'});
 [found,indices] = ismember(wanted(:),ids);
@@ -150,6 +160,8 @@ result = struct('summaryTable',struct2table(rows(:)), 'perTarget',perTarget, ...
     'sessionInfo',info,'figureHandles',gobjects(0));
 if ~isempty(cyclicInfo)
     result.cyclicInfo = cyclicInfo;
+end
+if cycleApplied
     fprintf('RV 循环  首帧 %d  末帧 %d  K=%d  入选周期 %s  剔除错配 HRRP %s\n', ...
         cyclicInfo.firstFrameId,cyclicInfo.lastFrameId,cyclicInfo.cycleLength, ...
         mat2str(cyclicInfo.selectedCycleIndex),mat2str(cyclicInfo.excludedWrapFrameIds.'));
@@ -245,7 +257,9 @@ else
         if cyclicInfo.applied
             rv = selectedRv;
         elseif all(isnan(epochs))
-            epochs = (0:numel(cpi)-1).'*o.cyclicEpochStepSec+opt(o,'isarDelaySec',0);
+            % 与磁盘回放一致，缺显式时钟时保留 RV 步数推断出的整帧空洞。
+            [~,pos] = ismember(wire(:),cyclicInfo.selectedFrameIds);
+            epochs = cyclicInfo.rvEpochsSec(pos)-opt(o,'rvRefOffsetSec',0)+opt(o,'isarDelaySec',0);
             info.epochSource = "options.cyclicEpochStepSec";
         end
     end
@@ -401,10 +415,6 @@ if isfile(manifestPath)
     for k = 1:numel(lines)
         row = jsondecode(char(lines(k)));
         manifest{k} = copy_lo_fields(struct(),row);
-        if o.cyclicMode~="off"
-            manifest{k}.loError = strcmpi(opt(row,'status',""),'lo_error') || ...
-                opt(row,'loError',opt(row,'lo_error',false));
-        end
         a = row.rv_frame_id;
         b = row.hrrp_frame_id;
         validateattributes(a,{'numeric'},{'scalar','integer','>=',0,'<',2^32});
@@ -440,12 +450,10 @@ assert(numel(unique(wireIds))==numel(cpi),'MD_ZT:WireIds','hrrpFrameIds 必须�
 loggedIds = unique(csvIds,'stable');
 if isempty(loggedIds), loggedIds = edges(:,1); end
 if isempty(loggedIds), loggedIds = planIds; end
-% step2x10 清单可能恰好从首个 CPI 的前一 RV 开始，此时目的帧号已完整匹配。
-hasStepRows = any(cellfun(@(entry) valid_ticks(entry.lo_init_ticks_10) && ...
-    valid_ticks(entry.lo_step_ticks_10),manifest));
+% 各版清单都可能从首个 CPI 的前一 RV 开始，优先保留已完整匹配的目的帧号。
 indexed = ~isfield(o,'hrrpFrameIds') && (~isempty(explicit) || ...
     (o.cyclicMode~="off" && ~isempty(csvIds) && ~any(ismember(cpi,loggedIds)))) && ...
-    ~(hasStepRows && all(ismember(cpi,edges(:,2)))) && ...
+    (isempty(edges) || ~all(ismember(cpi,edges(:,2)))) && ...
     numel(loggedIds)==numel(cpi) && ~all(ismember(cpi,loggedIds));
 if indexed, wireIds = loggedIds(:); end
 [matched,rowIndex] = ismember(wireIds,edges(:,2));
@@ -562,7 +570,7 @@ for k = 1:numel(ids)
         meta = metadata{bin(k)};
         input(k).cpi = f.cpi;
         input(k).hasCompleteCpi = opt(meta,'hasCompleteCpi',true);
-        input(k).loError = opt(meta,'loError',false);
+        input(k).loError = lo_error_flag(meta);
         input(k).rangesM = f.rangeM;
         input(k).velsMps = f.velocityMps;
     end
@@ -586,9 +594,26 @@ function frame = copy_lo_fields(frame,source)
 %COPY_LO_FIELDS 将 relay 原始本振字段挂接到帧。
 % 功能说明：缺失字段统一填 []，保留输入 tick 类型。
 % 输入参数：frame、source 为标量结构，source 为清单行或内存帧。
-% 输出参数：frame 为附有五项清单字段的标量结构。
-for name = ["lo_init_ticks_10","lo_step_ticks_10","lo_ticks_10","lo_active_targets","lo_parked_slots"]
+% 输出参数：frame 为附有清单字段和标量错误标志的结构。
+for name = ["lo_init_ticks_10","lo_step_ticks_10","lo_ticks_10","lo_active_targets","lo_parked_slots","lo_offset_us"]
     frame.(name) = opt(source,name,[]);
+end
+frame.loError = lo_error_flag(source);
+end
+
+function failed = lo_error_flag(source)
+%LO_ERROR_FLAG 统一读取 relay 清单和内存帧的本振错误。
+% 功能说明：状态、布尔标志与非空错误文本中任一项指示错误即为失败。
+% 输入参数：source 为标量结构或缺少清单时的 []。
+% 输出参数：failed 为标量 logical。
+failed = strcmpi(opt(source,'status',""),'lo_error');
+for name = ["loError","lo_error"]
+    value = opt(source,name,false);
+    if ischar(value) || isStringScalar(value)
+        value = strlength(string(value))>0;
+    end
+    validateattributes(value,{'numeric','logical'},{'scalar','binary'});
+    failed = failed || logical(value);
 end
 end
 
@@ -604,14 +629,15 @@ if mode == "", mode = "AUTO"; end
 assert(ismember(mode,["AUTO",allowed]),'MD_ZT:Mode','无效的 %s。',name);
 end
 
-function metadata = resolve_slot_lo(frame,p,na,clockHz,loMode,cropMode)
+function metadata = resolve_slot_lo(frame,p,w,bias,loMode,cropMode,o)
 %RESOLVE_SLOT_LO 按每帧描述符槽解析本振与截窗设置。
-% 功能说明：仅对有效 step2x10 槽按整数表递推，分开记录清单与相位所用来源。
-% 输入参数：frame、p 为帧和共享设置，na 为脉冲数，clockHz 为 tick 频率 (Hz)，
-%   loMode、cropMode 为已校验的模式字符串。
-% 输出参数：metadata 为逐槽 table，起点 cell 的非空项均为 na×1 double (s)。
+% 功能说明：量化模式优先按整数表递推，连续模式按锁存速度计算。
+% 输入参数：frame、p、w 为帧、共享设置和波形，bias 为逐槽频偏向量 (Hz)，
+%   loMode、cropMode 为已校验的模式字符串，o 为会话选项。
+% 输出参数：metadata 为逐槽 table，起点为 Na×1 double (s)，不含 tauRefSec。
 descriptorSlot = frame.targetId;
 n = numel(descriptorSlot);
+clockHz = p.loQuantizationHz;
 eligible = descriptorSlot<10;
 active = frame.lo_active_targets;
 parked = frame.lo_parked_slots;
@@ -629,17 +655,8 @@ if valid_ticks(frame.lo_ticks_10) && all(frame.lo_ticks_10>=0)
 end
 hasStepTable = valid_ticks(frame.lo_init_ticks_10) && all(frame.lo_init_ticks_10>=0) && ...
     valid_ticks(frame.lo_step_ticks_10);
-hasStep = eligible & hasStepTable;
+hasStep = eligible & hasStepTable & ~frame.loError;
 loManifestSource(hasStep) = "manifest_step2x10";
-loStartSecPerPulse = cell(n,1);
-if any(hasStep)
-    idx = descriptorSlot(hasStep)+1;
-    init = double(frame.lo_init_ticks_10(idx));
-    step = double(frame.lo_step_ticks_10(idx));
-    starts = (init(:).' + (0:na-1).' .* step(:).') ./ clockHz;
-    assert(all(isfinite(starts),'all'),'MD_ZT:LoStarts','逐脉冲本振起点超出有限秒数范围。');
-    loStartSecPerPulse(hasStep) = num2cell(starts,1).';
-end
 loTrackingMode = repmat(loMode,n,1);
 if loMode=="AUTO"
     loTrackingMode(:) = p.loTrackingMode;
@@ -651,8 +668,38 @@ if cropMode=="AUTO"
     cropWindowMode(hasStep) = "FIXED_FIRST_PULSE";
 end
 loSource = repmat("scalar_fallback",n,1);
-loSource(hasStep & loTrackingMode~="FIXED_FIRST_PULSE") = "manifest_step2x10";
-metadata = table(descriptorSlot,loManifestSource,loSource,loStartSecPerPulse,loTrackingMode,cropWindowMode);
+loStartSecPerPulse = cell(n,1);
+tauRefSec = zeros(n,1);
+pulse = (0:w.Na-1).';
+useStep = hasStep & loTrackingMode=="MOVING_QUANTIZED_400MHZ";
+if any(useStep)
+    idx = descriptorSlot(useStep)+1;
+    init = double(frame.lo_init_ticks_10(idx));
+    step = double(frame.lo_step_ticks_10(idx));
+    starts = (init(:).' + pulse .* step(:).') ./ clockHz;
+    assert(all(isfinite(starts),'all'),'MD_ZT:LoStarts','逐脉冲本振起点超出有限秒数范围。');
+    loStartSecPerPulse(useStep) = num2cell(starts,1).';
+    loSource(useStep) = "manifest_step2x10";
+    % 起点表已含硬件偏置，另加参考延时，保留初值量化误差和逐脉冲整数步进。
+    delay = opt(o,'tauRefSec',[]);
+    if isempty(delay)
+        offsetUs = opt(o,'loOffsetUs',opt(frame,'lo_offset_us',0));
+        validateattributes(offsetUs,{'numeric'},{'scalar','real','finite'},mfilename,'lo_offset_us');
+        delay = -double(offsetUs)*1e-6;
+    end
+    tauRefSec(useStep) = double(delay);
+end
+analytic = ~useStep & loTrackingMode~="FIXED_FIRST_PULSE";
+if any(analytic)
+    hz = double(bias(mod(descriptorSlot(analytic),numel(bias))+1));
+    first = 2*frame.rangeM(analytic)/w.propagationSpeed - hz(:)/w.kr;
+    starts = first.' + (pulse*w.Ta) .* (2*frame.velocityMps(analytic).')/w.propagationSpeed;
+    quantized = loTrackingMode(analytic)=="MOVING_QUANTIZED_400MHZ";
+    starts(:,quantized) = round(starts(:,quantized)*clockHz)/clockHz;
+    loStartSecPerPulse(analytic) = num2cell(starts,1).';
+    loSource(analytic) = "velocity_prior";
+end
+metadata = table(descriptorSlot,loManifestSource,loSource,loStartSecPerPulse,tauRefSec,loTrackingMode,cropWindowMode);
 end
 
 function ok = valid_ticks(x)
@@ -787,6 +834,7 @@ for j = 1:n
     % G2 截窗以描述符的未量化参考起点定位；硬件 tick 只描述去斜用的 LO。
     loStartSec(j) = prior.loStartSec;
     prior.loStartSecPerPulse = meta.loStartSecPerPulse{1};
+    prior.tauRefSec = meta.tauRefSec;
     pFrame = p;
     pFrame.loTrackingMode = meta.loTrackingMode;
     pFrame.cropWindowMode = meta.cropWindowMode;
@@ -799,7 +847,9 @@ for j = 1:n
     H = double(frames(k).iq(:,:,s));
     total = isarpath_phase_compensate(H,pFrame,ref);
     [images{j},valid] = isarpath_azimuth_fft(total,pFrame);
-    if valid
+    if isnan(searchBins(j,1))
+        warning('MD_ZT:EmptyTipGate','航迹 %d 的 CPI %d 距离窗内无 HRRP 单元，跳过该帧峰值提取。',id,frames(k).cpi);
+    elseif valid
         [tracks(j),gateBins(j),integrationBins(j,:)] = extract_peak(total,fd,half,searchBins(j,:));
     end
     if doVariance
@@ -879,7 +929,7 @@ function bins = tip_search_bins(boundsM,w,prior,p,ref)
 % 功能说明：从首脉冲裁剪坐标恢复正频谱距离轴，裁掉 1024 列以外的部分。
 % 输入参数：boundsM 为含系统偏心的 2×1 距离窗 (m)，w、prior、p、ref
 %   分别为当前实测波形、运动先验、处理设置和 MODEL_CA 相位参考结构。
-% 输出参数：bins 为 1×2 double，一基闭区间 [首列 末列]。
+% 输出参数：bins 为 1×2 double，一基闭区间 [首列 末列]，无交集时为 [NaN NaN]。
 % RCMC 对齐到首脉冲。两个 G5 模式的裁剪中心都映射到一基列 floor(Nr/2)+1。
 % fixedGateOffsetHz 已扣除该脉冲的实际裁剪中心、色散及传入的 RCMC 位移。
 centre = floor(p.hrrfBins/2)+1 + ref.fixedGateOffsetHz/p.frequencyBinSpacingHz;
@@ -891,7 +941,7 @@ lo = prior.loStartSec;
 if p.loTrackingMode=="FIXED_FIRST_PULSE"
     lo = round(lo*w.fs)/w.fs;
 elseif ~isempty(prior.loStartSecPerPulse)
-    lo = prior.loStartSecPerPulse(1);
+    lo = prior.loStartSecPerPulse(1) + prior.tauRefSec;
 end
 signedHz = w.kr*(arrival-lo) + 2*velocity/w.propagationSpeed*(w.fL+w.kr*(mid-arrival));
 if p.loTrackingMode=="FIXED_FIRST_PULSE" && p.cropWindowMode=="MOVING_VELOCITY"
@@ -910,8 +960,11 @@ else
 end
 relativeM = ((1:p.hrrfBins) - centre)*p.rangeBinSpacingM;
 keep = find(relativeM>=displacementM(1) & relativeM<=displacementM(2));
-assert(~isempty(keep),'MD_ZT:EmptyTipGate','指定锥尖距离窗与本帧 HRRP 无共同距离单元。');
-bins = keep([1 end]);
+if isempty(keep)
+    bins = [NaN NaN];
+else
+    bins = keep([1 end]);
+end
 end
 
 function [hz,b,limits] = extract_peak(total,fd,half,searchBins)

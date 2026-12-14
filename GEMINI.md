@@ -14,7 +14,7 @@
 ## 2. 下发前准备
 
 1. 阅读相关代码与 `README.md`，确定涉及的文件、函数接口与上下游调用关系。
-2. **判断改动归属**：共享的 RV + ISAR 主链路（`multiuav_iasr_fullpath.m`、`multiuav_rvpath.m`、`multiuav_isarpath.m`、`isarpath_*.m`、`isar_apply_micro_motion.m` 等）位于 `D:\MatlabProj\RV_ISAR_Path`，**本仓库不保留副本**。
+2. **判断改动归属**：共享的 RV + ISAR 主链路（`multiuav_iasr_fullpath.m`、`multiuav_rvpath.m`、`multiuav_isarpath.m`、`isarpath_*.m`、`isar_apply_micro_motion.m` 等）位于同级 `RV_ISAR_Path`（`<RV_ISAR_PATH_ROOT>`），**本仓库不保留副本**。
    - 需要修改共享链路时，改动应落在 RV_ISAR_Path（按该仓库的 `GEMINI.md` 下发和验收），不要复制到 MD_ZT。
    - MD_ZT 只放锥体微动测量、轨迹提取、模式识别、CA 成像等本分支特有的逻辑。
 3. **记录基线**：运行 `git status -sb` 和 `git diff --stat`，验收时把 Codex 新增的改动与用户原有改动区分开。
@@ -22,16 +22,17 @@
 
 ## 3. 调用 Codex
 
-- 可执行文件：`%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`（若当前会话未在 PATH，前置 `$env:Path = "$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin;$env:Path"`）。
+- **跨机路径约定**：本文件不写死单机绝对路径（用 `<MD_ZT_ROOT>`、`<RV_ISAR_PATH_ROOT>` 表示本机实际根目录）；单机工具与跨仓目录路径统一维护在各电脑自己的全局 `~/.gemini/config/GEMINI.md`（不进 Git），**严禁把单机绝对路径提交进本文件**。
+- 可执行文件：默认使用 `PATH` 中的 `codex`（若当前会话未在 `PATH`，按全局 `~/.gemini/config/GEMINI.md` 前置对应目录）。
 - 调用需要联网，`run_command` 需使用 `BypassSandbox: true`；任务通常较久，请用后台任务等待完成通知。
 - 任务说明较长时，先写入对话 scratch 目录下的 `codex_task.md`，再通过 stdin 传入，避免 PowerShell 引号转义问题：
 
 ```powershell
-$OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Content <scratch>\codex_task.md -Raw -Encoding UTF8 | codex exec -C D:\MatlabProj\MD_ZT -s workspace-write -o <scratch>\codex_last.md -
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Content <scratch>\codex_task.md -Raw -Encoding UTF8 | codex exec -C <MD_ZT_ROOT> -s workspace-write -o <scratch>\codex_last.md -
 ```
 
 - 返工时续接同一会话（保留上下文）：`codex exec resume --last "<返工意见>"`，或用会话 ID 替换 `--last`。
-- 只有在同一任务确实要同时改 RV_ISAR_Path 时才加 `--add-dir D:\MatlabProj\RV_ISAR_Path`，并在任务说明中写明原因。
+- 只有在同一任务确实要同时改 RV_ISAR_Path 时才加 `--add-dir <RV_ISAR_PATH_ROOT>`，并在任务说明中写明原因。
 - **不要**使用 `--dangerously-bypass-approvals-and-sandbox`。
 
 ### 任务说明模板
@@ -62,10 +63,10 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Content <scratch>
 
 1. **范围审查**：`git status -sb`、`git diff --stat` 与基线对比，确认没有越界修改、没有误删或覆盖用户已有改动，也没有把共享函数复制进本仓库。
 2. **代码审查**：逐文件阅读 `git diff`，检查逻辑正确性、物理量与单位、矩阵维度、接口契约，以及是否违反项目规范。
-3. **运行测试**（MATLAB 位于 `D:\Software\Matlab\bin\matlab.exe`；`startup_project` 会自动加载 matlab_research_lib 和 RV_ISAR_Path），优先只跑与改动相关的测试：
+3. **运行测试**（使用 `PATH` 或全局 `~/.gemini/config/GEMINI.md` 指定的 `matlab`；`startup_project` 会自动加载 `matlab_research_lib` 和 `RV_ISAR_Path`），优先只跑与改动相关的测试：
 
 ```powershell
-matlab -batch "cd('D:\MatlabProj\MD_ZT'); startup_project; r = runtests('tests/test_isar_ca_run_contract.m'); disp(table(r)); assert(all([r.Passed]))"
+matlab -batch "cd('<MD_ZT_ROOT>'); startup_project; r = runtests('tests/test_isar_ca_run_contract.m'); disp(table(r)); assert(all([r.Passed]))"
 ```
 
    - 共享 ISARpath 对接：`test_isar_micro_motion`、`test_isar_fractional_alignment`、`test_isarpath_full_chain`、`test_isarpath_native_frontend`、`test_isarpath_script_integration`。

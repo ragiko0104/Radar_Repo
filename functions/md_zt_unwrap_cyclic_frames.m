@@ -2,7 +2,7 @@ function [unwrapped, cyclicInfo] = md_zt_unwrap_cyclic_frames(rvFrames, options)
 %MD_ZT_UNWRAP_CYCLIC_FRAMES 从采集顺序的 RV 观测恢复循环播放的物理历元。
 %
 % 功能说明：
-%   仅用距速判断回卷。回卷后的第一条 count 仍有效，只有对应的 HRRP 错配。
+%   仅用距速判断回卷。回卷后的第一条 count 仍有效，对应的 HRRP 及跨界空帧标错配。
 %   两端不足一周期时按物理历元拼接，重叠历元只取一帧。多周期默认择优，
 %   merge_cycles 则在每个历元优先选可成像、RV 有效且较新的帧。
 %
@@ -81,29 +81,32 @@ motion = zeros(numel(seen),5);
 for k = 1:numel(seen)
     motion(k,:) = pair_motion(observations{seen(k)},observations{next(k)},dt,double(gate));
 end
-dr = motion(:,1);
-pred = motion(:,2);
 dv = motion(:,3);
 steps = motion(:,4);
 trend = median(dv(1:end-1));
-nearZero = abs(pred)<1/32;  % 低于板端距离 Q5 的一格
-reverse = dr.*pred<0 & abs(dr)>1.5*abs(pred);
-% 正负目标抵消时用逐目标的方向投票。过零或接近静止时另查速度趋势。
+% 正负速度混合时，中位位移与中位速度可能来自不同目标。仅全体近静止才看速度重置。
+reverse = motion(:,5)>0.5;
+nearZero = motion(:,2)==0 | motion(:,1)<1/32;  % 全部静止或预测位移均低于板端 Q5 的一格
 velocityReset = dv*trend<0 & abs(dv)>1.5*abs(trend);
-reverse(nearZero) = motion(nearZero,5)>0.5 | velocityReset(nearZero);
+reverse(nearZero) = reverse(nearZero) | velocityReset(nearZero);
 if abs(trend)>1e-9
     steps(~isfinite(steps)) = dv(~isfinite(steps))/trend;
 end
 % 匀加速过零可能使位移与起始速度反向，但梯形积分仍对应正向的一步。
 reverse(abs(steps-1)<0.25) = false;
-wraps = next(reverse(1:end-1))-1;
+crossing = find(reverse(1:end-1));
+wraps = seen(crossing);
+following = seen(crossing+1);
 mismatch = false(n,1);
-mismatch(wraps+1) = true;
+for j = 1:numel(wraps)
+    % 空观测位于哪一侧无法确定，以前一有效帧为锚，直到下一有效帧均不成像。
+    mismatch(wraps(j)+1:following(j)) = true;
+end
 usable = complete & ~mismatch;
 
 % 整帧丢失时保留物理时间空洞。已有空记录占据的步数不重复计算。
 ticks = (0:n-1).';
-if ~isempty(wraps)
+if numel(seen)>=2
     gap = steps(1:end-1);
     extra = zeros(n,1);
     elapsed = diff(seen);
@@ -111,39 +114,23 @@ if ~isempty(wraps)
     extra(next(missing)) = round(gap(missing))-elapsed(missing);
     ticks = ticks+cumsum(extra);
 end
-starts = [1;wraps+1];
+starts = [1;following];
 stops = [wraps;n];
 spans = ticks(stops)-ticks(starts)+1;
-if isempty(wraps)
-    period = n;
-elseif isscalar(wraps)
-    % E(M) -> E(1) 为 +1 表示正好衔接，非正数表示有重复历元。
-    seam = steps(end);
-    if ~isfinite(seam) || abs(seam-round(seam))>0.35
-        period = expected;
-        if isempty(period)
-            % 接缝观测不足时用末帧至首帧的反向跨度交叉检查。
-            back = steps(next==wraps+1);
-            period = sum(spans);
-            if isfinite(back) && abs(back-round(back))<=0.35 && 1-round(back)>=max(spans)
-                period = 1-round(back);
-            end
-        end
-    else
-        period = max(max(spans),sum(spans)-1+round(seam));
-    end
-else
-    period = mode(spans(2:end-1));
-end
-if isempty(expected), expected = period; end
+seam = steps(end) - (seen(1)-1) - (n-seen(end));
+[period,offsets] = cycle_offsets(spans,steps(crossing),following-wraps,seam,expected);
 
 % 只有两端片段覆盖整个周期才进入整周期比较。内部周期由两次回卷界定。
-segment = 1+cumsum(mismatch);
-phase = ticks-ticks(starts(segment));
-phase(1:stops(1)) = phase(1:stops(1))+period-spans(1);
+phase = nan(n,1);
+for j = 1:numel(starts)
+    if spans(j)>period, continue; end  % 异常长段无法放入一个周期
+    idx = starts(j):stops(j);
+    phase(idx) = ticks(idx)-ticks(starts(j))+offsets(j);
+end
 candidates = find(spans==period);
 if numel(wraps)>1
-    candidates = union(candidates,(2:numel(wraps)).');
+    inner = (2:numel(wraps)).';
+    candidates = union(candidates,inner(spans(inner)<=period));
 end
 if isempty(candidates) || strategy=="merge_cycles"
     % 同一物理历元只保留一份，避免重复的慢时间进入拟合和识别。
@@ -151,7 +138,6 @@ if isempty(candidates) || strategy=="merge_cycles"
     [~,order] = sortrows([phase(pool),usable(pool),valid(pool),pool],[1 -2 -3 -4]);
     pool = pool(order);
     chosen = pool([true;diff(phase(pool))~=0]);
-    numCycles = max(1,numel(candidates));
     selected = 1;
     if strategy=="merge_cycles", selected = []; end
 else
@@ -159,21 +145,23 @@ else
     for j = 1:numel(candidates)
         c = candidates(j);
         idx = starts(c):stops(c);
-        scores(j,:) = [nnz(usable(idx)),nnz(valid(idx)),spans(c)==expected,j];
+        scores(j,:) = [nnz(usable(idx)),nnz(valid(idx)),spans(c)==period,j];
     end
     sorted = sortrows(scores,[-1 -2 -3 -4]);
     selected = sorted(1,4);
     c = candidates(selected);
     chosen = (starts(c):stops(c)).';
-    period = spans(c);
-    numCycles = numel(candidates);
+end
+numCycles = numel(candidates);
+if numel(wraps)<=1 && numCycles<2
+    numCycles = double(numel(chosen)==period);
 end
 rvIdx = chosen(valid(chosen));
 isarIdx = chosen(usable(chosen));
 unwrapped = struct('firstIdx',chosen(1),'lastIdx',chosen(end),'frameIndices',chosen, ...
     'rvIndices',rvIdx,'isarIndices',isarIdx,'wrapMismatched',mismatch, ...
     'rvEpochsSec',phase(rvIdx)*dt,'isarEpochsSec',phase(isarIdx)*dt);
-cyclicInfo = struct('detected',~isempty(wraps),'isCyclicShifted',spans(1)<period, ...
+cyclicInfo = struct('detected',~isempty(wraps),'isCyclicShifted',offsets(1)>0, ...
     'strategy',strategy,'numWraps',numel(wraps),'wrapAfterIndices',wraps, ...
     'cycleLength',period,'numCompleteCycles',numCycles,'selectedCycleIndex',selected, ...
     'firstFrameId',ids(chosen(1)),'lastFrameId',ids(chosen(end)), ...
@@ -182,11 +170,61 @@ cyclicInfo = struct('detected',~isempty(wraps),'isCyclicShifted',spans(1)<period
     'rvEpochsSec',unwrapped.rvEpochsSec,'isarEpochsSec',unwrapped.isarEpochsSec);
 end
 
+function [period,offsets] = cycle_offsets(spans,back,elapsed,seam,expected)
+%CYCLE_OFFSETS 根据回卷前后的有效观测恢复各段首帧相位。
+% 功能说明：相邻段起点之差等于前段跨度减一再加回跳步数，完整段提供零相位锚点。
+% 输入参数：spans 为分段跨度列向量，back、elapsed 为跨界有符号步数及采集间隔，
+%   seam 为末至首步数，expected 为预期周期或 []，单位均为历元。
+% 输出参数：period 为周期长度，offsets 为各段起点在周期内的零基相位列向量。
+reliable = isfinite(back) & back<0 & abs(back-round(back))<=0.35;
+if ~isempty(expected) && all(spans<=expected)
+    period = expected;
+elseif isempty(back)
+    period = spans(1);
+elseif numel(back)>1
+    % 内部跨度的众数平局时取大值。跨回卷至少经过 elapsed 步，可补足边界缺帧。
+    [~,~,modes] = mode(spans(2:end-1));
+    period = max(modes{1});
+    if any(reliable)
+        [~,~,bounds] = mode(elapsed(reliable)-round(back(reliable)));
+        period = max(period,max(bounds{1}));
+    end
+else
+    % 只有一次回卷，由采集首尾的接缝检查重复历元，接缝不可靠时采用反跳跨度。
+    total = sum(spans)+elapsed-1;
+    if isfinite(seam) && abs(seam-round(seam))<=0.35
+        period = total-1+round(seam);
+    elseif reliable
+        period = elapsed-round(back);
+    else
+        period = total;
+    end
+    period = max(period,max(spans));
+end
+offsets = 0;
+if isempty(back), return; end
+% 回跳不可辨时假设首段结束于周期末，后续段从零开始。
+latest = max(0,period-spans);
+delta = zeros(size(back));
+delta(1) = -latest(1);
+previousSpans = spans(1:end-1);
+delta(reliable) = previousSpans(reliable)-1+round(back(reliable));
+% 起点不能早于 E0 或晚于 K-spans。双向传播约束，整段自动锚定到 E0，
+% 单次回跳估计的误差不会累积到下一完整段，也不会改变已确定的周期。
+offsets = latest;
+for j = 1:numel(back)
+    offsets(j+1) = min(offsets(j+1),max(0,offsets(j)+delta(j)));
+end
+for j = numel(back):-1:1
+    offsets(j) = min(offsets(j),max(0,offsets(j+1)-delta(j)));
+end
+end
+
 function stats = pair_motion(a,b,dt,gate)
 %PAIR_MOTION 计算两帧公共目标的中位距速变化与有符号历元差。
 % 功能说明：等数时按距离排序配对，漏检时优先匹配距离门内的预测位置。
 % 输入参数：a、b 为 N×2 和 P×2 距速矩阵 (m、m/s)，dt 为秒，gate 为米。
-% 输出参数：stats 为 [位移 预测位移 速度差 步数 反向比例]。
+% 输出参数：stats 为 [最大预测位移幅度 非零预测数 速度差 步数 反向比例]。
 if size(a,1)~=size(b,1)
     d = abs(a(:,1)+a(:,2)*dt-b(:,1).');
     cost = d/max(1,gate);
@@ -206,8 +244,9 @@ moving = abs(meanStep)>1e-6;
 step = NaN;
 if any(moving), step = median(dr(moving)./meanStep(moving)); end
 reverse = dr.*pred<0 & abs(dr)>1.5*abs(pred);
-vote = nnz(reverse)/max(1,nnz(pred~=0));
-stats = [median(dr),median(pred),median(b(:,2)-a(:,2)),step,vote];
+count = nnz(pred~=0);
+vote = nnz(reverse)/max(1,count);
+stats = [max(abs(pred)),count,median(b(:,2)-a(:,2)),step,vote];
 end
 
 function value = field_value(s,name,fallback)
