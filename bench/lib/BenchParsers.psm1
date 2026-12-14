@@ -230,4 +230,149 @@ function Get-BenchCaptureStats {
                        invalid_rows=($rv.bad+$manifest.bad)}
 }
 
+function Get-LatencyStats {
+    param([double[]]$Values)
+    $stats = [ordered]@{count=0; min=$null; mean=$null; p95=$null; max=$null}
+    if ($null -ne $Values -and $Values.Length -gt 0) {
+        [array]::Sort($Values)
+        $stats.count = $Values.Length
+        $stats.min = $Values[0]
+        $stats.mean = [Linq.Enumerable]::Average($Values)
+        # Match statistics.quantiles(..., n=100, method="inclusive")[94] in the relay.
+        $rank = 95L * ($Values.Length-1)
+        $i = [int][math]::Floor($rank/100)
+        $weight = $rank % 100
+        $stats.p95 = $Values[$i]
+        if ($weight) { $stats.p95 = ($Values[$i]*(100-$weight) + $Values[$i+1]*$weight)/100 }
+        $stats.max = $Values[-1]
+    }
+    [pscustomobject]$stats
+}
+
+function Get-LogTimestamp {
+    param($Row,[string]$Name)
+    $prop = $Row.PSObject.Properties[$Name]
+    if ($prop -and $null -ne $prop.Value) {
+        if ("$($prop.Value)" -notmatch '^\d+$') { throw "Invalid timestamp: $Name" }
+        # Keep epoch nanoseconds in Int64 until after subtraction.
+        [long]$prop.Value
+    }
+}
+
+function Get-BenchLatencySummary {
+    param([string]$Session)
+    # Do not combine smoke-test measurements with a later live capture.
+    $dir = $Session
+    if (![IO.File]::Exists("$Session\rv_error_summary.json") -and ![IO.File]::Exists("$Session\rv_frames.jsonl") -and
+        ![IO.File]::Exists("$Session\frame_manifest.jsonl") -and ![IO.File]::Exists("$Session\hrrp_frames.jsonl")) {
+        $latest = Get-ChildItem -LiteralPath $Session -Directory -Filter 'dryrun_*' |
+            Where-Object { [IO.File]::Exists("$($_.FullName)\rv_error_summary.json") -or [IO.File]::Exists("$($_.FullName)\rv_frames.jsonl") } |
+            Sort-Object LastWriteTimeUtc,FullName -Descending | Select-Object -First 1
+        if ($latest) { $dir = $latest.FullName }
+    }
+    # Support the manual filenames and the CLI's timestamped ILA exports.
+    $timings = @($Session,"$Session\ila") | Where-Object { [IO.Directory]::Exists($_) } |
+        ForEach-Object { Get-ChildItem -LiteralPath $_ -File -Filter '*timing*' } |
+        Sort-Object LastWriteTimeUtc,FullName -Descending
+    $sources = [ordered]@{
+        rv_error_summary = "$dir\rv_error_summary.json"
+        rv_frames = "$dir\rv_frames.jsonl"
+        frame_manifest = "$dir\frame_manifest.jsonl"
+        hrrp_frames = "$Session\hrrp_frames.jsonl"
+        ila_timing = $timings | Where-Object Name -Like 'ila*timing*.csv' | Select-Object -First 1 -ExpandProperty FullName
+        count_ila_timing = $timings | Where-Object Name -Like 'count*timing*.json' | Select-Object -First 1 -ExpandProperty FullName
+    }
+    foreach ($key in @($sources.Keys)) {
+        if (![IO.File]::Exists($sources[$key])) { $sources[$key] = $null }
+    }
+    if (!($sources.Values -ne $null)) { throw "No latency inputs in $Session" }
+
+    $proc = $null
+    if ($sources.rv_error_summary) {
+        $summary = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($sources.rv_error_summary))
+        if ($summary.PSObject.Properties['proc_latency_us']) { $proc = $summary.proc_latency_us }
+    }
+    $sources.proc_latency_us = $sources.rv_error_summary
+    # Forced process termination can leave flushed JSONL rows but no final summary.
+    $useRows = !$proc -or !$proc.count
+    $samples = @{}
+    foreach ($metric in 'proc','rx_to_hrrp_tx_us','rx_to_lo_tx_us','lo_tx_to_ack_us','rx_to_lo_ack_us','arrival') {
+        $samples[$metric] = [Collections.Generic.List[double]]::new()
+    }
+    $first = $last = $null
+    $arrivals = $invalid = 0
+    foreach ($log in 'rv_frames','frame_manifest','hrrp_frames') {
+        if (!$sources[$log] -or ($log -eq 'rv_frames' -and !$useRows)) { continue }
+        foreach ($line in [IO.File]::ReadLines($sources[$log])) {
+            try {
+                $row = ConvertFrom-Json -InputObject $line
+                if ($log -eq 'rv_frames') {
+                    if ($row.PSObject.Properties['proc_latency_us'] -and $null -ne $row.proc_latency_us) {
+                        $latency = [double]$row.proc_latency_us
+                        if ($latency -ge 0 -and ![double]::IsInfinity($latency)) { $samples.proc.Add($latency) }
+                        else { $invalid++ }
+                    }
+                    continue
+                }
+                $rx = Get-LogTimestamp $row rx_unix_ns
+                if ($log -eq 'hrrp_frames') {
+                    if ($null -eq $rx -or $rx -lt $last) { $invalid++; continue }
+                    if ($null -eq $first) { $first = $rx }
+                    else { $samples.arrival.Add(($rx-$last)/1e6) }
+                    $last = $rx
+                    $arrivals++
+                    continue
+                }
+                $tx = Get-LogTimestamp $row hrrp_tx_unix_ns
+                $lo = Get-LogTimestamp $row lo_tx_unix_ns
+                $ack = Get-LogTimestamp $row lo_ack_unix_ns
+            } catch { $invalid++; continue }
+            if (($null -ne $tx -and $tx -lt $rx) -or ($null -ne $lo -and $lo -lt $rx) -or
+                ($null -ne $ack -and ($ack -lt $lo -or $ack -lt $rx))) { $invalid++; continue }
+            if ($null -ne $rx) {
+                if ($null -ne $tx) { $samples.rx_to_hrrp_tx_us.Add(($tx-$rx)/1000) }
+                if ($null -ne $lo) { $samples.rx_to_lo_tx_us.Add(($lo-$rx)/1000) }
+                if ($null -ne $ack) { $samples.rx_to_lo_ack_us.Add(($ack-$rx)/1000) }
+            }
+            if ($null -ne $lo -and $null -ne $ack) { $samples.lo_tx_to_ack_us.Add(($ack-$lo)/1000) }
+        }
+    }
+    if ($useRows) {
+        $proc = Get-LatencyStats $samples.proc
+        $sources.proc_latency_us = $sources.rv_frames
+    }
+
+    $hrrpMs = [ordered]@{}
+    if ($sources.ila_timing) {
+        $groups = Import-Csv -LiteralPath $sources.ila_timing -Encoding UTF8 |
+            Where-Object status -eq 'ok' | Group-Object measurement
+        foreach ($group in $groups) {
+            $values = foreach ($row in $group.Group) {
+                [double]::Parse($row.ms_at_200MHz,[cultureinfo]::InvariantCulture)
+            }
+            $hrrpMs[$group.Name] = Get-LatencyStats $values
+        }
+    }
+    $countIla = if ($sources.count_ila_timing) {
+        ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($sources.count_ila_timing))
+    }
+    $hostStats = [ordered]@{}
+    $missing = @(
+        if (!$proc.count) { 'proc_latency_us' }
+        foreach ($metric in 'rx_to_hrrp_tx_us','rx_to_lo_tx_us','lo_tx_to_ack_us','rx_to_lo_ack_us') {
+            $hostStats[$metric] = Get-LatencyStats $samples[$metric]
+            if (!$hostStats[$metric].count) { "host.$metric" }
+        }
+        if (!$arrivals) { 'hrrp_frames' }
+        if (!$hrrpMs.Count) { 'ila_timing' }
+        if (!$countIla) { 'count_ila_timing' }
+    )
+    [pscustomobject]@{
+        proc_latency_us=$proc; host=$hostStats; invalid_rows=$invalid; sources=$sources; missing=$missing
+        hrrp=[ordered]@{count=$arrivals; first_rx_unix_ns=$first; last_rx_unix_ns=$last
+            arrival_dt_ms=(Get-LatencyStats $samples.arrival)}
+        ila=[ordered]@{hrrp_ms=$hrrpMs; count=$countIla}
+    }
+}
+
 Export-ModuleMember -Function *-Bench*

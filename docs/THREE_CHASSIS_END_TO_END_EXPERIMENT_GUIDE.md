@@ -137,6 +137,94 @@ AMD 服务器上各机箱内置 USB Hub 与串口号已通过硬件序列号/端
 
 ---
 
+## 三机箱分步自测流程
+
+按 **1. 运动参数测量机箱 `selftest_count` → 2. 波形产生机箱 `selftest_dds` → 3. 匹配滤波机箱 `selftest_hrrp`** 的顺序逐项验收。先按第 0.2 节核对共参考、触发电平与负载。**换线前暂停触发并关闭相关射频输出**。三项均用 AWG CH3− 接 UXR CH2，下降沿 0.4 V 触发。
+
+在服务器工程根目录运行 Windows PowerShell 5.1。以下采用模式 A 和默认 10 目标。每项任选一键或分步，先加 `-DryRun` 预演。去掉该开关后，`dryrun` 子命令**实际收取** `.3` 的 RV 包，但不转发。一键预设自动新建会话，记录打印的 `SESSION=` 目录。只有预设生成对应的 `selftest_*_result.json`，分步执行时按各项原始记录验收。
+
+### 1. 运动参数测量机箱 `.3`（`selftest_count`）
+
+AWG CH1 经前端送 RV 支路，RV 中频抽头接 **UXR CH3**，AWG CH4 经功分触发 `.3`。本项仅播放 1.2 ms 的 `rv_rf`，保持 `.1` 的 B12 触发暂停。AWG CH3、CH4 均为帧同步，沿用第 0.2 节规定的电平。
+
+一键执行 `.\bench\exp.ps1 run-preset -Preset selftest_count -Mode A -WithIla`。按需加 `-ColdBoot` 仅烧录 `.3`。外部已提供同一短波形与同步时可加 `-SkipAwg`。无需板内测时可省略 `-WithIla`，手动时也省略最后的 ILA 命令。
+
+分步执行时，各项用独立的 `init`，后续命令固定该会话。
+
+```powershell
+$count = (.\bench\exp.ps1 init -Mode A -Tag count) -replace '^SESSION=', ''
+.\bench\exp.ps1 preflight -Preset selftest_count -WithIla
+# 如需冷启动，先执行 .\bench\exp.ps1 boot -Target count -Session $count
+.\bench\exp.ps1 arm -Target count -Session $count
+.\bench\exp.ps1 awg -Waveform rv_rf -Session $count
+.\bench\exp.ps1 uxr -Channels CH3 -Process rv -AllowWithoutRelay -Session $count
+.\bench\exp.ps1 dryrun -MaxFrames 10 -Session $count
+.\bench\exp.ps1 ila -Target count -Session $count
+```
+
+**验收**　`uxr\uxr_*.json` 的 `processing.rv` 中 10 个真值全部匹配，复核距速误差均值及 RMS。`dryrun_*\rv_error_summary.json` 应有 10 帧，每帧检出 10 个目标，`full_detect_rate=1`，无跳号，`frame_dt_ms.count=9`，`proc_latency_us.count=10`。选用 ILA 时检查 `COUNT_ILA_TIMING_PASS` 和 `ila\count_ila_timing.json`。一键结果见 `selftest_count_result.json`。
+
+### 2. 波形产生机箱 `.1`（`selftest_dds`）
+
+**断开去斜拍频抽头，将 `.1` 合路射频输出经衰减器直连 UXR CH1。** 按仪器输入限值核对衰减与量程。此处要采 12–18 GHz 本振，UXR CH4 的 DAC0 包络不能代替这路信号。确认 SD 启动完成，暂停 B12，使用默认 `chassis18_H.mat` 标定。时延表下发成功后再恢复 AWG CH3+ 至 B12 的帧触发，周期为 33.2 ms（1.2 ms 静默窗加 32 个 1 ms PRI），勿沿用第 1 项的 1.2 ms 短帧触发。本项无需 `.3` 提供 RV。
+
+一键执行 `.\bench\exp.ps1 run-preset -Preset selftest_dds -Mode A`，按两次提示分别确认接线与 SD 启动、时延表下发后的外部触发。分步时在 `dds-push` 后停下确认。
+
+```powershell
+$dds = (.\bench\exp.ps1 init -Mode A -Tag dds) -replace '^SESSION=', ''
+.\bench\exp.ps1 preflight -Preset selftest_dds
+.\bench\exp.ps1 dds -Session $dds
+.\bench\exp.ps1 dds-push -Session $dds
+if ((Read-Host '确认 LO_PUSH_PASS 并恢复与 B12 同步的外部帧触发后输入 YES') -ne 'YES') { throw '暂停采集' }
+.\bench\exp.ps1 lo-eval -Session $dds -SampleRateGSa 40 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson "$dds\lo_pushed_table.json"
+```
+
+**验收**　核对 `LO_PUSH_PASS`、`lo_pushed_table.json` 中 10 个活动槽和 `LO_EVAL_PASS`。UXR 跳过静默窗，从 PRI 0 采 4000 万点。以已下发的 `lo_quantized_delays_us` 为准，`lo_eval_*.json` 应有 `matchedCount=10`、缺峰和多峰均为 0，最大绝对误差 ≤ 0.5 µs，扣除公共偏置后的最大相对误差 ≤ 0.05 µs，`passed=true`。一键结果见 `selftest_dds_result.json`。
+
+已有 MAT 可在 `lo-eval` 命令后追加 `-CaptureMat` 和文件路径离线重算。无静默窗的单次突发另开 `init -Mode B` 会话，使用 `dds -CycleMode single`、`dds-push` 和 `lo-eval -TimebaseDelayMs 0`，按第 0.2 节同步调整触发。
+
+### 3. 匹配滤波机箱 `.2` 与三机箱联调（`selftest_hrrp`）
+
+**恢复 `.1` 合路 RF 到前端 LO 口，UXR CH1 接回去斜拍频的 −20 dB 耦合抽头。** 核对 AWG CH4 两路功分至 `.3`、`.2`，手动确认 `.2` 的 COM23 偏压。配置 DDS 前暂停 B12。本项改用 33.2 ms 完整 `zxt4` 帧。
+
+一键执行时输入前两项**预设会话目录**，脚本检查两份结果均为 `passed=true`。省略目录时按提示人工确认，`-SkipPrereqCheck` 显式跳过前置检查。需要重烧两块接收板时加 `-ColdBoot`。
+
+```powershell
+$countSession = Read-Host 'selftest_count 会话目录'
+$ddsSession = Read-Host 'selftest_dds 会话目录'
+.\bench\exp.ps1 run-preset -Preset selftest_hrrp -Mode A -MaxCpiFrames 20 -CountSelfTestSession $countSession -DdsSelfTestSession $ddsSession
+```
+
+分步时先按前两项判据核验。接收器采满 20 个完整 CPI 后，保持中继运行至 CH1 处理和 ILA 导出完成。
+
+```powershell
+$hrrp = (.\bench\exp.ps1 init -Mode A -Tag hrrp) -replace '^SESSION=', ''
+.\bench\exp.ps1 preflight -Preset selftest_hrrp
+# 如需冷启动，先执行 .\bench\exp.ps1 boot -Target all -Session $hrrp
+.\bench\exp.ps1 arm -Target all -Session $hrrp
+.\bench\exp.ps1 dds -Session $hrrp
+.\bench\exp.ps1 awg -Waveform zxt4 -Session $hrrp
+.\bench\exp.ps1 dryrun -MaxFrames 3 -Session $hrrp
+.\bench\exp.ps1 capture start -MaxCpiFrames 20 -Session $hrrp
+try {
+    do {
+        .\bench\exp.ps1 capture status -Session $hrrp
+        $answer = Read-Host 'complete_cpi >= 20、lo_error = 0 且 relay 运行中输入 YES，等待按回车，异常输入 STOP'
+        if ($answer -eq 'STOP') { throw '停止本次采集' }
+    } until ($answer -eq 'YES')
+    .\bench\exp.ps1 uxr -Channels CH1 -Process isar -Session $hrrp
+    .\bench\exp.ps1 ila -Target hrrp -Session $hrrp
+} finally {
+    .\bench\exp.ps1 capture stop -Session $hrrp
+}
+.\bench\exp.ps1 eval-single -Waveform zxt4 -Session $hrrp
+.\bench\exp.ps1 eval-latency -Session $hrrp
+```
+
+**验收**　完整 CPI 数达到指定值且无 LO 错误。CH1 的 `processing.isar` 有效成像，`eval-single` 的二维归一化互相关（NCC）覆盖全部真值，逐目标复核分值及位移，不设统一分值门槛。确认 `.2` 的 ILA 从处理开始到 MAC 完成的最大耗时 ≤ 33.2 ms。`latency_summary.json` 应同时有 RV 处理、主机收发与 LO 应答、`.2` ILA 和 HRRP 到包记录，`.3` ILA 可选。一键结果见 `selftest_hrrp_result.json`。
+
+---
+
 ## 第 1 节：通过 SSH 连接 AMD 服务器并控制 PowerShell
 
 ### 1.1 本机 SSH 配置与两大网络排坑

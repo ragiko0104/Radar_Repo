@@ -124,6 +124,34 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyError(@() bench_awg_tx(cfg),'bench:AwgConfig');
         end
 
+        function test_awg_rv_rf_mock(tc)
+            cfg = struct('waveform','rv_rf','useMock',true, ...
+                'resultJsonPath',fullfile(tc.folder,'rv_upload.json'));
+            out = bench_awg_tx(cfg);
+            tc.verifyEqual(out.waveform,"rv_rf");
+            tc.verifyEqual(out.targetModel,"zxt4");
+            tc.verifyEqual(out.targetCount,10);
+            tc.verifyFalse(out.applyMicroMotion);
+            tc.verifyEqual(out.upload.totalSamples,76800000);
+            tc.verifyEqual(out.upload.totalBytesSent,153600000);
+            tc.verifyEqual(out.awg.markerMode,"ch3_ch4");
+            tc.verifyEqual([out.awg.ch3MarkerType,out.awg.ch4MarkerType],["frame_sync","frame_sync"]);
+            tc.verifyEqual(out.awg.amplitudeVpp,[0.5 0.8 1.0]);
+            tc.verifyEqual(out.awg.offsetV,[0 0.4 0.5]);
+
+            cfg.targetsJson = fullfile(tc.folder,'targets_truth.json');
+            write_text(cfg.targetsJson,'[{"id":8,"R0_m":10050,"v_radial_mps":555}]');
+            cfg.applyMicroMotion = true;
+            bench_awg_tx(cfg);
+            saved = jsondecode(fileread(cfg.resultJsonPath));
+            tc.verifyTrue(saved.applyMicroMotion);
+            tc.verifyEqual(saved.targetCount,1);
+            tc.verifyEqual(saved.targets.id,8);
+            tc.verifyEqual(saved.upload.totalSamples,out.upload.totalSamples);
+            cfg.offsetV = [0 0 0];
+            tc.verifyError(@() bench_awg_tx(cfg),'bench:AwgConfig');
+        end
+
         function test_awg_multiframe_mock(tc)
             cfg = struct('sessionDir',tc.folder,'waveform','multiframe','targetIndices',1, ...
                 'useMock',true,'frameEpochsSec',[0 0.2 0.4],'scheduleOnly',true, ...
@@ -232,6 +260,35 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             end
         end
 
+        function test_dds_cycle_override(tc)
+            for cycleMode = ["single","burst","motion"]
+                mode = "A";
+                if cycleMode == "motion", mode = "B"; end
+                [prepare,history] = mock_board(cycleMode,"");
+                cfg = struct('mode',mode,'cycleMode',cycleMode,'modelFile','unity','prepareFcn',prepare);
+                if cycleMode == "single", cfg.silenceMs = 0; end
+                result = bench_config_dds(cfg);
+                tc.verifyEqual(result.cycleMode,cycleMode);
+                tc.verifyEqual(result.burstStatus.motion,cycleMode == "motion");
+                tc.verifyEqual(result.burstStatus.cyclic,cycleMode ~= "single");
+                if cycleMode == "single"
+                    tc.verifyEqual(result.burstStatus.silenceMs,0);
+                    tc.verifyEqual(result.cycleMethod,"setBurstMode");
+                end
+                calls = history();
+                tc.verifyEqual(calls(5),result.cycleMethod);
+                tc.verifyEqual(calls(end),"delete");
+            end
+            cfg.cycleMethod = 'setBurstCycle';
+            tc.verifyError(@() bench_config_dds(cfg),'bench:Cycle');
+            [cfg.prepareFcn,history] = mock_board("single","cycle");
+            cfg.cycleMode = "single";
+            cfg.cycleMethod = "setBurstMode";
+            tc.verifyError(@() bench_config_dds(cfg),'bench:DdsCycle');
+            calls = history();
+            tc.verifyEqual(calls(end),"delete");
+        end
+
         function test_dds_failure_cleanup(tc)
             for fault = ["rf","cycle","arm"]
                 [prepare,history] = mock_board("A",fault);
@@ -257,6 +314,8 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             jsonPath = fullfile(tc.folder,'cfg.json');
             write_text(jsonPath,jsonencode(cfg));
             first = bench_uxr_capture(jsonPath);
+            tc.verifyEqual(first.processMode,"none");
+            tc.verifyEmpty(fieldnames(first.processing));
             tc.verifyEqual([first.channels.channel],["CH1","CH3"]);
             tc.verifyEqual(first.channels(1).assessment.complete,32);
             tc.verifyGreaterThan(first.channels(1).assessment.minSnrDb,25);
@@ -276,6 +335,75 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             summary = jsondecode(fileread(first.jsonPath));
             tc.verifyEqual(summary.channels(1).assessment.complete,32);
             tc.verifyTrue(all(isfile([first.channels.matPath])));
+        end
+
+        function test_uxr_process_rv(tc)
+            scene = rv_isar_build_scene(rv_isar_default_config());
+            wf = rvpath_derive_waveform(scene.cfgRV);
+            [~,bb] = rvpath_generate_echo(scene.targets,scene.radarState,wf,scene.constants.c);
+            volts = real(bb(:));
+            mock.CH3 = struct('voltageV',volts,'yinc',max(abs(volts))/30000);
+            cfg = struct('sessionDir',tc.folder,'channels','CH3','processMode','rv', ...
+                'waveform','rv_rf','mockWaveforms',mock);
+            out = bench_uxr_capture(cfg);
+            rv = out.processing.rv;
+            tc.verifyFalse(isfield(out.processing,'isar'));
+            tc.verifyEqual([rv.expectedCount rv.detectedCount rv.matchedCount],[10 10 10]);
+            tc.verifyEqual([rv.matchRate rv.paddedSamples],[1 0]);
+            tc.verifyTrue(all(isfinite([rv.rangeMeanErrM rv.velocityMeanErrMps])));
+            tc.verifyGreaterThanOrEqual(rv.rangeRmsErrM,abs(rv.rangeMeanErrM));
+            tc.verifyGreaterThanOrEqual(rv.velocityRmsErrMps,abs(rv.velocityMeanErrMps));
+            saved = jsondecode(fileread(out.jsonPath));
+            tc.verifyEqual(saved.processing.rv.rangeRmsErrM,rv.rangeRmsErrM,'AbsTol',1e-12);
+            cfg.processMode = "isar";
+            other = bench_uxr_capture(cfg);
+            tc.verifyEmpty(fieldnames(other.processing));
+        end
+
+        function test_uxr_process_isar_and_both(tc)
+            file = fullfile(tc.folder,'targets_truth.json');
+            rows = struct('id',{4,8},'R0_m',{10050,30050},'v_radial_mps',{17,25});
+            write_text(file,jsonencode(struct('targets',rows)));
+            % 用两个已知拍频填满 32 个 PRI，帧首保留完整 1.2 ms 静默窗。
+            t = (0:199999)'/200e6;
+            beat = single(0.2*sin(2*pi*20e6*t) + 0.1*sin(2*pi*45e6*t));
+            mock.CH1 = [zeros(240000,1,'single');repmat(beat,32,1)];
+            mock.CH3 = zeros(240000,1,'single');
+            cfg = struct('sessionDir',tc.folder,'channels','CH1','processMode','isar', ...
+                'targetsJson',file,'mockWaveforms',mock,'noPlots',true);
+            out = bench_uxr_capture(cfg);
+            s = out.processing.isar;
+            tc.verifyEqual(s.segmentOffsetSec,1.2e-3,'AbsTol',1e-15);
+            tc.verifyEqual([s.targetCount s.validCount s.paddedSamples],[2 2 0]);
+            tc.verifyEqual([s.metrics.targetId],[4 8]);
+            tc.verifyTrue(all(isfinite([s.metrics.normalizedEntropy])));
+            tc.verifyEqual(s.loTrackingMode,"MOVING_QUANTIZED_400MHZ");
+            tc.verifyEqual(s.rcmcRadius,250);
+            tc.verifyEmpty(s.pngPaths);
+            tc.verifyFalse(isfield(out.processing,'rv'));
+            cfg.mode = 'B';
+            cfg.processMode = 'both';
+            cfg.channels = ["CH3","CH1"];
+            cfg.noPlots = false;
+            both = bench_uxr_capture(cfg);
+            saved = jsondecode(fileread(both.jsonPath));
+            tc.verifyEqual(saved.processing.isar.cropWindowMode,'MOVING_VELOCITY');
+            tc.verifyEqual(saved.processing.isar.rcmcRadius,80);
+            tc.verifyEqual([saved.processing.isar.metrics.targetId],[4 8]);
+            tc.verifyTrue(isfile(both.processing.isar.pngPaths));
+            tc.verifyEqual(saved.processing.rv.expectedCount,2);
+            tc.verifyEqual(saved.processing.rv.matchRate,0);
+            tc.verifyTrue(isnan(both.processing.rv.rangeRmsErrM));
+        end
+
+        function test_uxr_process_isar_no_signal(tc)
+            cfg = struct('sessionDir',tc.folder,'channels','CH1','processMode','isar', ...
+                'mockWaveforms',struct('CH1',zeros(6640000,1,'single')),'noPlots',true);
+            out = bench_uxr_capture(cfg);
+            s = out.processing.isar;
+            tc.verifyEqual([s.targetCount s.validCount],[10 0]);
+            tc.verifyFalse(any([s.metrics.valid]));
+            tc.verifyEqual([s.metrics.targetId],0:9);
         end
 
         function test_uxr_trigger_jitter(tc)
@@ -436,6 +564,7 @@ count = 0;
         board = struct('status',@state,'stop',@() note("stop"),'clearQueue',@() note("clearQueue"), ...
             'setMotionCycle',@(a,b) cycle("setMotionCycle",a,b), ...
             'setBurstCycle',@(a,b) cycle("setBurstCycle",a,b), ...
+            'setBurstMode',@single_burst, ...
             'arm',@() note("arm"),'burstStatus',@burst,'delete',@() note("delete"));
     end
     function st = state()
@@ -448,10 +577,14 @@ count = 0;
         silence = a;
         count = b;
     end
+    function single_burst(enabled)
+        assert(isequal(enabled,true));
+        cycle("setBurstMode",0,32);
+    end
     function bst = burst()
         note("burstStatus");
-        bst = struct('enabled',true,'cyclic',true,'silenceMs',silence, ...
-            'subframes',count,'motion',xor(mode == "A",fault == "cycle"));
+        bst = struct('enabled',true,'cyclic',mode ~= "single",'silenceMs',silence, ...
+            'subframes',count,'motion',xor(ismember(mode,["A","motion"]),fault == "cycle"));
     end
 end
 

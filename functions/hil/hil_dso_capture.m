@@ -9,6 +9,8 @@ function capture = hil_dso_capture(dsoConn, hilCfg, options)
 %   dsoConn - 1×1 struct，hil_dso_connect 的返回值。
 %   hilCfg  - 1×1 struct，dso 含通道、采样率 (Hz)、采集时长 (s)、触发
 %             和读块点数。空时长默认一帧（含复合段间隙）加 10% 余量。
+%             可选 timebasePositionSec 指定左边界相对触发沿的时刻 (s)。
+%             默认 [] 在自动时长时设为 0，显式时长时保留面板位置。
 %   options - 可选标量结构。configureInstrument 默认 true；false 时停止并
 %             读取面板记录。saveMatPath 默认空，仅显式给定时保存 capture。
 %
@@ -114,15 +116,22 @@ if autoRange
     duration = duration*1.1;
 end
 validateattributes(duration,{'numeric'},{'scalar','real','positive','finite'});
+positionSec = [];
+if isfield(cfg,'timebasePositionSec') && ~isempty(cfg.timebasePositionSec)
+    positionSec = cfg.timebasePositionSec;
+    validateattributes(positionSec,{'numeric'},{'scalar','real','finite'});
+elseif autoRange
+    positionSec = 0;
+end
 points = ceil(duration*cfg.sampleRateHz);
 validateattributes(points,{'numeric'},{'scalar','positive','<=',flintmax});
 conn.writeLine(sprintf(':CHANnel%d:DISPlay ON',cfg.channel));
 conn.writeLine(':ACQuire:SRATe:ANALog:AUTO OFF');
 conn.writeLine(sprintf(':ACQuire:SRATe:ANALog %d',cfg.sampleRateHz));
 conn.writeLine(sprintf(':TIMebase:RANGe %.15g',duration));
-if autoRange
+if ~isempty(positionSec)
     conn.writeLine(':TIMebase:REFerence LEFT');
-    conn.writeLine(':TIMebase:POSition 0');
+    conn.writeLine(sprintf(':TIMebase:POSition %.15g',positionSec));
 end
 check_error(conn);
 conn.writeLine(':ACQuire:POINts:ANALog:AUTO OFF');

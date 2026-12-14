@@ -33,7 +33,7 @@
 ```
 
 - 也可直接提供顶层数组。数量为 1–10，初距为非负有限值。速度必填，加速度默认零。径向字段优先，正速度表示远离。换算采用工程常量 340 m/s、10 m/s² 和 45° 投影。真值 `id` 为唯一非负整数，缺省按行从 0 编号。子集保留原标签。
-- 正式初始化将两种单位补齐，写入 `SESSION\targets_truth.json`，并在 `session_meta.json` 记录 `targets_truth` 和 `target_count`。`awg`、`dryrun`、`rv-error`、`capture start`、`eval-single` 和 `eval-md` 自动继承。单条命令的 `-TargetsJson` 只覆盖本次调用。旧会话无真值文件时使用默认场景，中继使用 `default10`。
+- 正式初始化将两种单位补齐，写入 `SESSION\targets_truth.json`，并在 `session_meta.json` 记录 `targets_truth` 和 `target_count`。`awg`、`dds-push`、`lo-eval`、启用处理的 `uxr`、`dryrun`、`rv-error`、`capture start`、`eval-single` 和 `eval-md` 自动继承。单条命令的 `-TargetsJson` 只覆盖本次调用。旧会话无真值文件时使用默认场景，中继使用 `default10`。
 - MATLAB 可直接给 AWG、单帧封装传 `cfg.targetsJson`、`cfg.customTargets` 或 `cfg.targetIndices`。单帧评估按 BIN 距离描述符匹配初距，缺少描述符时沿用配置顺序。CSV 中的 `targetId` 表示实测槽号，`truthId` 表示真值标签，JSON 中的 `targets` 按实测槽序记录对应真值。漏检且最近初距匹配冲突时，请按实际槽位提供本帧目标列表。
 
 ```powershell
@@ -85,6 +85,80 @@
 1. .1 只用 SD 卡 BOOT.BIN。确认 .2 的 COM23 已手动调偏。脚本只允许在 COM13 控制 .3 偏压。`-ColdBoot` 才会在预设内烧录 .3、.2。`-Yes` 跳过确认，仍须事先完成手工步骤。
 2. 配置 DDS 前暂停 AWG B12 触发。CH1 固定 0.5 Vpp / 0 V，CH3、CH4 均为 `frame_sync`，分别固定 0.8 Vpp / +0.4 V、1.0 Vpp / +0.5 V。请勿改写电平。
 3. 检查 12000–12002 端口与旧进程。禁止向 `session_live_fixg5` 或已有采集日志的目录复采。查看未使能状态可在新会话执行 `.\bench\exp.ps1 arm -StatusOnly`，原始 VIO 日志在 `logs`。
+
+## 三机箱分步自测流程
+
+按 **1. 运动参数测量机箱 `selftest_count` → 2. 波形产生机箱 `selftest_dds` → 3. 匹配滤波机箱 `selftest_hrrp`** 逐项执行。每次换线先停触发和相关 RF 输出。三项均用 10 MHz 共参考，AWG CH3− 接 UXR CH2，下降沿 0.4 V 触发。
+
+| 步骤 | 接线与触发差异 | 默认 10 目标的验收判据 |
+|---|---|---|
+| 1 · `.3` | RV 中频抽头接 UXR CH3，AWG CH4 经功分至 `.3`。隔离 B12，连续播放 1.2 ms 短帧 | CH3 检出并匹配 10/10。UDP 连收 10 帧全部全检、无跳号，有 9 个帧间隔、10 个处理时延。选抓 ILA 时还须 `COUNT_ILA_TIMING_PASS` |
+| 2 · `.1` | **将 `.1` 合路射频经衰减器直连 UXR CH1**，按输入限值核对衰减。SD 启动，B12 暂停至推表完成，再提供 33.2 ms 帧同步 | `LO_PUSH_PASS` 和 `LO_EVAL_PASS`，10 峰全匹配，无多峰，最大绝对误差 ≤ 0.5 µs、去公共偏置后最大相对误差 ≤ 0.05 µs |
+| 3 · `.2` 联调 | 恢复 `.1` 合路 RF 至混频器 LO 口，UXR CH1 接回拍频 −20 dB 抽头，CH4 功分至两块接收板。手动核对 COM23，DDS 配置前停 B12 | 默认 ≥ 20 个完整 CPI，无 LO 错误。CH1 有效成像与逐目标 2D NCC 均齐全。RV、主机、HRRP 到达和 `.2` ILA 均有测时，处理至 MAC 最大值 ≤ 33.2 ms |
+
+### 一键自测
+
+先加 `-DryRun` 核对。以下每条分别执行，切换接线后再运行下一项。保存前两轮打印的 `SESSION=` 目录，用于第三项校验。
+
+```powershell
+.\bench\exp.ps1 run-preset -Preset selftest_count -WithIla
+.\bench\exp.ps1 run-preset -Preset selftest_dds
+$countDir = Read-Host 'selftest_count 会话目录'
+$ddsDir = Read-Host 'selftest_dds 会话目录'
+.\bench\exp.ps1 run-preset -Preset selftest_hrrp -CountSelfTestSession $countDir -DdsSelfTestSession $ddsDir
+```
+
+预设在会话根写同名 `selftest_*_result.json`，通过时 `passed=true`。提供的前置目录必须含对应通过记录，缺省目录会提示人工确认。`-SkipPrereqCheck` 跳过前置检查。`-ColdBoot` 在第一项只烧 `.3`，第三项烧 `.3`、`.2`。第一项已有外部短帧时可加 `-SkipAwg`，`-WithIla` 可省略。
+
+### 分步手动命令
+
+单窗口下每组 `init` 后沿用当前会话。人工按表验收，单条命令不生成预设结果文件。
+
+```powershell
+.\bench\exp.ps1 init -Tag count
+.\bench\exp.ps1 preflight -Preset selftest_count -WithIla
+.\bench\exp.ps1 arm -Target count
+.\bench\exp.ps1 awg -Waveform rv_rf
+.\bench\exp.ps1 uxr -Channels CH3 -Process rv -AllowWithoutRelay
+.\bench\exp.ps1 dryrun -MaxFrames 10
+.\bench\exp.ps1 ila -Target count
+```
+
+```powershell
+$s = (.\bench\exp.ps1 init -Tag dds) -replace '^SESSION=', ''
+.\bench\exp.ps1 preflight -Preset selftest_dds
+.\bench\exp.ps1 dds -Session $s
+.\bench\exp.ps1 dds-push -Session $s
+# 看到 LO_PUSH_PASS 后恢复外部帧触发
+.\bench\exp.ps1 lo-eval -Session $s -SampleRateGSa 40 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson "$s\lo_pushed_table.json"
+```
+
+```powershell
+.\bench\exp.ps1 init -Tag hrrp
+.\bench\exp.ps1 preflight -Preset selftest_hrrp
+.\bench\exp.ps1 arm
+.\bench\exp.ps1 dds
+.\bench\exp.ps1 awg -Waveform zxt4
+.\bench\exp.ps1 dryrun -MaxFrames 3
+.\bench\exp.ps1 capture start -MaxCpiFrames 20
+try {
+    do {
+        .\bench\exp.ps1 capture status
+        $answer = Read-Host '满 20 个 CPI、lo_error=0 且 relay 运行后输入 YES，回车刷新，异常输入 STOP'
+        if ($answer -eq 'STOP') { throw '暂停' }
+    } until ($answer -eq 'YES')
+    .\bench\exp.ps1 uxr -Channels CH1 -Process isar
+    .\bench\exp.ps1 ila -Target hrrp
+} finally {
+    .\bench\exp.ps1 capture stop
+}
+.\bench\exp.ps1 eval-single
+.\bench\exp.ps1 eval-latency
+```
+
+`uxr -Process none` 保留原采集速度，`rv` 处理 CH3，`isar` 处理 CH1，`both` 处理所选通道。`uxr\uxr_*.json` 记录 `processing.rv`、`processing.isar`。逐目标查看图像质量和 NCC，脚本不设统一 NCC 分值门槛。
+
+`lo-eval` 支持 40、50、64、80、128 GSa/s。`-CaptureMat` 离线读取，`-NoPlots` 关闭预览。无静默窗的单次突发可在模式 B 用 `dds -CycleMode single`，配合稀疏触发和 `lo-eval -TimebaseDelayMs 0`。`eval-latency` 输出 `latency_summary.json`，详见[分步流程与时延口径](../docs/THREE_CHASSIS_SCRIPTED_EXPERIMENT_WORKFLOW.md#三机箱分步自测流程)。
 
 ## P0-1 · UXR
 
@@ -146,4 +220,10 @@ SSH 下后台 AWG 通过本机 CIM 脱离登录会话，需具备创建本机进
 powershell -NoProfile -ExecutionPolicy Bypass -File .\bench\tests\test_bench_exp_cli.ps1
 ```
 
-同时给测试脚本传 `-OfflinePython`（Python 可执行文件）和 `-OfflineFpgaRoot`（47DR_ISAR_HRRP_UDP 工程根目录），可追加合成 CSV 的离线中继校验。MATLAB 在仓库根目录运行 `assertSuccess(runtests('tests/test_bench_matlab_wrappers.m'))`，使用模拟仪器和临时会话。
+同时给测试脚本传 `-OfflinePython`（Python 可执行文件）和 `-OfflineFpgaRoot`（47DR_ISAR_HRRP_UDP 工程根目录），可追加合成 CSV、A/B 离线推表和 count ILA 解码校验。MATLAB 在仓库根目录运行以下回归，使用模拟仪器和临时会话。
+
+```matlab
+startup_project
+assertSuccess(runtests({'tests/test_hil_instrument_drivers_mock.m', ...
+    'tests/test_bench_matlab_wrappers.m','tests/test_hil_rcs_streaming.m'}))
+```

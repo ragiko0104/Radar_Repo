@@ -27,6 +27,7 @@
     Count = @{
         Ip = '192.168.10.3'; Mac = '02:00:00:00:00:03'; BoardId = 3
         Port = 5000; HostPort = 12002; JtagSn = '47DRCOUNT001'; Uart = 'COM11'
+        IlaClockMHz = 200.0
     }
     ForbiddenBiasCom = 'COM23' # .2 manual only
     BiasCom = 'COM13'          # .3
@@ -70,6 +71,9 @@
     LoOffsetUs = -0.095
     LoPriSec = 0.001
     LoAckTimeoutMs = 200
+    LoSampleRateGSa = 40
+    LoCaptureDurationMs = 1.0
+    LoTimebaseDelayMs = 1.2
     DefaultModelFile = 'build\compress_20261207_232359\chassis18_H.mat'
     SilenceMs = 1.2
     Subframes = 32

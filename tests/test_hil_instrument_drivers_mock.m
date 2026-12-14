@@ -3,19 +3,24 @@ function tests = test_hil_instrument_drivers_mock
 %
 % 功能说明：
 %   用独立的期望字节、完整命令序列和故障响应校验 AWG 三种输出模式
-%   及 UXR 两档采样率，覆盖块边界、复用连接、面板读取和异常退出。
+%   及 UXR 多档采样率，覆盖分块、面板读取、时基定位和单 PRI 本振评估。
 %
 % 输入参数：
 %   无。在仓库根目录运行 runtests('tests/test_hil_instrument_drivers_mock.m')。
 %
 % 输出参数：
-%   tests - matlab.unittest.FunctionTest 数组。各测试仅使用内存连接。
+%   tests - matlab.unittest.FunctionTest 数组。仅使用内存连接和临时文件。
 
 tests = functiontests(localfunctions);
 end
 
 function setupOnce(tc)
 root = fileparts(fileparts(mfilename('fullpath')));
+if isempty(which('signal.LFM_wave'))
+    tc.addTeardown(@path,path);
+    run(fullfile(root,'startup_project.m'));
+end
+tc.applyFixture(matlab.unittest.fixtures.PathFixture(fullfile(root,'bench','matlab')));
 tc.applyFixture(matlab.unittest.fixtures.PathFixture(fullfile(root,'functions','hil')));
 tc.applyFixture(matlab.unittest.fixtures.PathFixture(fullfile(root,'config')));
 cfg = hil_default_config();
@@ -223,6 +228,112 @@ end
 
 function test_scope_200m(tc)
 verify_scope(tc,200e6,"CHAN2","hislip0");
+end
+
+function test_scope_timebase_position(tc)
+cfg = tc.TestData.cfg;
+tc.verifyEmpty(cfg.dso.timebasePositionSec);
+cfg.dso.sampleRateHz = 40e9;
+cfg.dso.captureDurationSec = 1e-3;
+conn = hil_dso_connect(cfg,scope_wave(40e9));
+for sec = [1.2e-3 0 -1e-6]
+    cfg.dso.timebasePositionSec = sec;
+    c = hil_dso_capture(conn,cfg);
+    tc.verifyEqual(c.scpiLog(startsWith(c.scpiLog,":TIMebase:")), ...
+        [":TIMebase:RANGe 0.001";":TIMebase:REFerence LEFT";compose(":TIMebase:POSition %.15g",sec)]);
+    tc.verifyTrue(any(c.scpiLog == ":ACQuire:POINts:ANALog 40000000"));
+end
+c = hil_dso_capture(conn,cfg,struct('configureInstrument',false));
+tc.verifyFalse(any(startsWith(c.scpiLog,":TIMebase:")));
+cfg.dso.timebasePositionSec = Inf;
+tc.verifyError(@()hil_dso_capture(conn,cfg),'MATLAB:expectedFinite');
+tc.verifyError(@()hil_default_config(struct('dso',cfg.dso)),'MATLAB:expectedFinite');
+cfg.dso = rmfield(cfg.dso,'timebasePositionSec');
+c = hil_dso_capture(conn,cfg);
+tc.verifyFalse(any(startsWith(c.scpiLog,":TIMebase:POSition")));
+cfg.dso.captureDurationSec = [];
+c = hil_dso_capture(conn,cfg);
+tc.verifyTrue(any(c.scpiLog == ":TIMebase:POSition 0"));
+cfg.dso.timebasePositionSec = 1.2e-3;
+c = hil_dso_capture(conn,cfg);
+tc.verifyEqual(c.scpiLog(startsWith(c.scpiLog,":TIMebase:POSition")),":TIMebase:POSition 0.0012");
+end
+
+function test_lo_eval_mock_40g_ten_peaks(tc)
+tmp = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+fs = 40e9;
+delaysUs = [66.5725 132.8225 199.905 266.155 333.2375 432.8225 499.905 566.155 666.5725 799.4875];
+file = fullfile(tmp.Folder,'lo_pushed_table.json');
+writelines(jsonencode(struct('lo_quantized_delays_us',delaysUs)),file);
+pulse = single(signal.LFM_wave(12e9,18e9,100e-6,0,fs));
+v = zeros(40e6,1,'single');
+for delayUs = delaysUs
+    idx = round(delayUs*1e-6*fs)+(1:numel(pulse));
+    v(idx) = v(idx)+pulse;
+end
+% 模拟示波器位置与设定值相差 37.5 ns，绝对误差应保留该偏差。
+wave = struct('voltageV',v,'xorg',1.2e-3+37.5e-9,'xinc',1/fs);
+opts = struct('sessionDir',tmp.Folder,'pushedTableJson',file,'noPlots',true, ...
+    'useMock',true,'mockWaveform',wave,'targetsJson',fullfile(tmp.Folder,'unused.json'));
+log = evalc('r = bench_lo_eval(opts);');
+tc.verifySubstring(log,'LO_EVAL_PASS');
+tc.verifyTrue(r.passed);
+tc.verifyEqual([r.expectedCount r.matchedCount r.missingCount r.extraCount],[10 10 0 0]);
+tc.verifyEqual(r.expectedDelaysUs,delaysUs.','AbsTol',1e-10);
+tc.verifyEqual(r.maxAbsErrUs,0.0375,'AbsTol',1e-4);
+tc.verifyLessThan(r.maxRelErrUs,1e-4);
+tc.verifyLessThanOrEqual(r.rmsRelErrUs,r.maxRelErrUs);
+tc.verifyEqual(r.samples,40e6);
+tc.verifyEqual(r.pngPath,"");
+saved = jsondecode(fileread(r.jsonPath));
+tc.verifyTrue(saved.passed);
+tc.verifyEqual(saved.matchedCount,10);
+end
+
+function test_lo_eval_default_no_peaks(tc)
+tmp = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+cfg = struct('sessionDir',tmp.Folder,'useMock',true,'noPlots',true);
+log = evalc('r = bench_lo_eval(cfg);');
+tc.verifySubstring(log,'LO_EVAL_FAIL');
+tc.verifyEqual([r.expectedCount r.matchedCount r.missingCount r.extraCount],[10 0 10 0]);
+tc.verifyEqual(r.expectedDelaysUs(1:2),[67-1/3;401/3-0.75],'AbsTol',1e-9);
+tc.verifyFalse(r.passed);
+tc.verifyTrue(all(r.status == "MISSING"));
+tc.verifyTrue(isnan(r.maxAbsErrUs));
+tc.verifyTrue(isfile(r.jsonPath));
+end
+
+function test_lo_eval_offline_priors_and_verdict(tc)
+tmp = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+fs = 40e9;
+pulse = single(signal.LFM_wave(12e9,18e9,100e-6,0,fs));
+capture = struct('voltageV',[zeros(200000,1,'single');pulse;zeros(200000,1,'single')], ...
+    'sampleRateHz',fs,'timeOriginSec',0);
+matFile = fullfile(tmp.Folder,'scope.mat');
+save(matFile,'capture','-v6');
+truth = fullfile(tmp.Folder,'targets_truth.json');
+writelines('{"targets":[{"R0_m":800,"v_radial_mps":10}]}',truth);
+cfg = struct('sessionDir',tmp.Folder,'captureMatPath',matFile,'targetsJson',truth, ...
+    'timebasePositionSec',0,'noPlots',false);
+path = fullfile(tmp.Folder,'input.json');
+writelines(jsonencode(cfg),path);
+r = bench_lo_eval(path);
+tc.verifyTrue(r.passed);
+tc.verifyEqual(r.expectedDelaysUs,5,'AbsTol',1e-10);
+tc.verifyTrue(isfile(r.pngPath));
+cfg.noPlots = true;
+cfg.pushedTableJson = fullfile(tmp.Folder,'lo_pushed_table.json');
+writelines(jsonencode(struct('lo_active_targets',1,'lo_quantized_delays_us',[5.1 900*ones(1,9)])), ...
+    cfg.pushedTableJson);
+cfg.absToleranceUs = 0.01;
+log = evalc('r = bench_lo_eval(cfg);');
+tc.verifySubstring(log,'LO_EVAL_FAIL');
+tc.verifyFalse(r.passed);
+tc.verifyEqual([r.expectedCount r.matchedCount],[1 1]);
+tc.verifyEqual(r.maxAbsErrUs,0.1,'AbsTol',1e-4);
+tc.verifyEqual(r.status,"FAIL_ABS");
+writelines('{"lo_active_targets":2,"lo_quantized_delays_us":[5]}',cfg.pushedTableJson);
+tc.verifyError(@() bench_lo_eval(cfg),'bench:LoTable');
 end
 
 function wave = scope_wave(rate)

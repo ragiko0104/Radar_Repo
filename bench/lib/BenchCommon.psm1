@@ -225,8 +225,9 @@ function Get-BenchBoardArguments {
     $cmd = @('-mode','batch','-nolog','-nojournal','-source')
     $device = "*/$sn/xczu47dr*"
     if ($Command -eq 'ila') {
-        $cmd += @("$scriptDir\hrrp_ila_export.tcl",'-tclargs',$Options.Csv,'-device',$device,
-                  '-ltx',$Config.Ltx,'-timeout_sec',$Options.TimeoutSec)
+        $cmd += @("$scriptDir\$($Target)_ila_export.tcl",'-tclargs',$Options.Csv,'-device',$device)
+        if ($Target -eq 'hrrp') { $cmd += @('-ltx',$Config.Ltx,'-timeout_sec',$Options.TimeoutSec) }
+        else { $cmd += @('-timeout_ms',($Options.TimeoutSec*1000)) }
         if ($Options.Immediate) { $cmd += '-immediate' }
         return $cmd
     }
@@ -239,6 +240,19 @@ function Get-BenchBoardArguments {
     $cmd += @('-delay_us',$Options.DelayUs,'-host_params',1,'-mode','continuous','-clear_sticky',1)
     if ($Config.PassRcmcRadius) { $cmd += @('-rcmc_radius',$Options.RcmcRadius) }
     $cmd
+}
+
+function Get-BenchLoPushArguments {
+    param([hashtable]$Profile, [hashtable]$Config, [string]$Session, [string]$TargetsJson,
+          [double]$LoOffsetUs = $Profile.LoOffsetUs)
+    if (!$TargetsJson) { $TargetsJson = 'default10' }
+    $dds = $Profile.Dds
+    @("$($Profile.FpgaRoot)\repo\script\rv_hrrp_host_relay.py",
+      '--push-lo-truth',$TargetsJson,'--lo-push-out',"$Session\lo_pushed_table.json",
+      '--lo-host',$dds.Ip,'--lo-port',$dds.Port,'--lo-board',$dds.BoardId,
+      '--lo-bind',$Profile.HostIp,'--lo-local-port',$dds.HostPort,'--lo-mode',$Config.RelayLoMode,
+      '--lo-pri-sec',"$($Profile.LoPriSec)",'--lo-offset-us',"$LoOffsetUs",
+      '--lo-sync-status','--lo-relock-first','--lo-ack-timeout-ms',$Profile.LoAckTimeoutMs)
 }
 
 function Get-BenchRelayArguments {
@@ -269,10 +283,10 @@ function Get-BenchRelayArguments {
 
 function Get-BenchMatlabArguments {
     param([hashtable]$Profile, [string]$Session,
-          [ValidateSet('bench_config_dds','bench_uxr_capture','bench_eval_single_frame','bench_awg_tx','bench_eval_md_zt')][string]$Entry,
+          [ValidateSet('bench_config_dds','bench_uxr_capture','bench_eval_single_frame','bench_awg_tx','bench_eval_md_zt','bench_lo_eval')][string]$Entry,
           [hashtable]$Config, [switch]$DryRun)
     $names = @{bench_config_dds='dds'; bench_uxr_capture='uxr'; bench_eval_single_frame='eval-single'
-               bench_awg_tx='awg'; bench_eval_md_zt='eval-md'}
+               bench_awg_tx='awg'; bench_eval_md_zt='eval-md'; bench_lo_eval='lo-eval'}
     $suffix = $names[$Entry] + '_' + (Get-Date -Format yyyyMMdd_HHmmssfff) + '_' + [guid]::NewGuid().ToString('N').Substring(0,8)
     $path = "$Session\logs\matlab_cfg_$suffix.json"
     $paths = @([IO.Path]::GetFullPath("$PSScriptRoot\..\matlab"))

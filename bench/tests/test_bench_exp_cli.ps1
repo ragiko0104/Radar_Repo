@@ -44,6 +44,124 @@ function Assert-PresetOrder {
     $text
 }
 
+function Test-SelfTestPreviews {
+    foreach ($cmd in 'lo-eval','dds-push','eval-latency') { Assert-Preview help $cmd @{} @($cmd) }
+    Assert-Preview help run-preset @{} @('selftest_count','selftest_dds','selftest_hrrp','SkipPrereqCheck')
+    Assert-Preview awg '' @{Waveform='rv_rf'; ApplyMicroMotion=$true} @('"waveform":"rv_rf"','"applyMicroMotion":true')
+    Assert-Preview dds '' @{Mode='B'; CycleMode='single'} @('"cycleMode":"single"','"silenceMs":0') @('setBurstCycle')
+    Assert-Preview dds-push '' @{} @('--push-lo-truth default10','--lo-push-out','lo_pushed_table.json',
+        '--lo-host 192.168.10.1 --lo-port 5000 --lo-board 1','--lo-bind 192.168.10.100 --lo-local-port 12000',
+        '--lo-mode step2x10 --lo-pri-sec 0.001 --lo-offset-us -0.095','--lo-sync-status --lo-relock-first --lo-ack-timeout-ms 200'
+    ) @('--rv-','--hrrp-','--dry-run')
+    Assert-Preview dds-push '' @{Mode='B'; LoOffsetUs=0} @('--lo-mode burst','--lo-offset-us 0')
+    Assert-Preview lo-eval '' @{SampleRateGSa=128; CaptureDurationMs=1.25; TimebaseDelayMs=0; NoPlots=$true
+        CaptureMat='input data.mat'; PushedTableJson='table.json'} @('bench_lo_eval','"sampleRateHz":128000000000',
+        '"captureDurationSec":0.00125','"timebasePositionSec":0','"captureMatPath"','input data.mat','"pushedTableJson"','"noPlots":true')
+    Assert-Preview uxr '' @{Process='both'; NoPlots=$true} @('"processMode":"both"','"noPlots":true','Require running managed relay')
+    Assert-Preview ila '' @{Target='count'; Immediate=$true; TimeoutSec=7} @('47DRCOUNT001A','count_ila_export.tcl',
+        '-timeout_ms 7000 -immediate','count_stage_timing.py','--clock-mhz 200.0 --out','--json-out','count_ila_timing.json'
+    ) @('47DRHRRP','-ltx','-program','-timeout_sec')
+    Assert-Preview eval-latency '' @{} @('latency_summary.json') @('Start-Process','vivado.bat')
+    Assert-Rejected { & $cli ila -Target all -DryRun } 'Target'
+    Assert-Rejected { & $cli lo-eval -SampleRateGSa 32 -DryRun } 'SampleRateGSa'
+    Assert-Rejected { & $cli lo-eval -CaptureDurationMs 0 -DryRun } 'CaptureDurationMs'
+    Assert-Rejected { & $cli dds-push -RangeOffsetM 1 -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli dds -CycleMode single -SilenceMs 1.2 -DryRun } 'Single burst'
+    Assert-Rejected { & $cli eval-single -Waveform rv_rf -DryRun } 'only with awg'
+    Assert-Rejected { & $cli awg -ApplyMicroMotion -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli run-preset -Preset selftest_dds -ColdBoot -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli run-preset -Preset selftest_count -NoRvError -DryRun } 'Invalid option'
+    $null = Assert-PresetOrder @{Preset='selftest_count'; ColdBoot=$true; WithIla=$true} @(
+        'init','preflight','boot','arm','awg','uxr','dryrun','ila') @('47DRCOUNT001A','"waveform":"rv_rf"',
+        '"applyMicroMotion":false','"channels":["CH3"]','"processMode":"rv"','-AllowWithoutRelay',
+        '--max-frames 10','count_stage_timing.py','selftest_count_result.json') @('47DRHRRP','STEP dds','Require running managed relay')
+    $null = Assert-PresetOrder @{Preset='selftest_count'; SkipAwg=$true} @(
+        'init','preflight','arm','uxr','dryrun') @('targets_truth.json') @('192.168.1.102','STEP awg','STEP boot','STEP ila')
+    $trace = Assert-PresetOrder @{Preset='selftest_dds'} @('init','preflight','dds','dds-push','lo-eval') @(
+        'chassis18_H.mat','--push-lo-truth','targets_truth.json','"sampleRateHz":40000000000',
+        '"captureDurationSec":0.001','"timebasePositionSec":0.0012','"pushedTableJson"','selftest_dds_result.json'
+    ) @('xsct.bat','COM23','STEP arm','--rv-port','--hrrp-host')
+    Assert-Result ($trace -match '(?s)CONFIRM .*SD .*attenuator.*STEP dds .*STEP dds-push .*CONFIRM .*B12.*STEP lo-eval') 'DDS manual checks'
+    $steps = @('init','preflight','boot','arm','dds','awg','dryrun','capture start','uxr','ila','capture stop','eval-single','eval-latency')
+    $trace = Assert-PresetOrder @{Preset='selftest_hrrp'; ColdBoot=$true; Mode='B'} $steps @(
+        'CONFIRM selftest_count','CONFIRM selftest_dds','"waveform":"zxt4"','"channels":["CH1"]','"processMode":"isar"',
+        'hrrp_stage_timing.py','selftest_hrrp_result.json','--lo-mode burst') @('-rcmc_radius')
+    Assert-Result ($trace -match '(?s)CONFIRM selftest_dds.*STEP init.*WAIT complete_cpi >= 20.*STEP uxr .*?"targetsJson".*?targets_truth.json') 'HRRP wait and truth'
+    $null = Assert-PresetOrder @{Preset='selftest_hrrp'; ColdBoot=$true; SkipPrereqCheck=$true} $steps @(
+        'SKIP selftest_count','CONFIRM .1 SD') @('CONFIRM selftest_count','CONFIRM selftest_dds')
+}
+
+function Test-SelfTestOffline {
+    # Run the real orchestration and acceptance checks with local stage doubles.
+    . "$bench\lib\BenchPreset.ps1"
+    $cfg = Resolve-BenchModeConfig $p A
+    $sessionRoot = $root; $tag = ''; $targetIndices = '1'; $targetsJson = ''
+    $dryRun = $false; $yes = $true; $coldBoot = $false; $skipAwg = $false; $withIla = $false; $noPlots = $true
+    $rvMatchGateM = 500; $loOffsetUs = -0.095; $rangeOffsetM = -90; $delayUs = 1200; $rcmcRadius = 250
+    $sampleRateGSa = 40; $captureDurationMs = 1; $timebaseDelayMs = 1.2
+    $waitTimeoutSec = 1; $maxCpiFrames = 1; $skipPrereqCheck = $false; $receiver = 'viewer'
+    $state = @{stopped=$false; loOk=$true; failIla=$false; full=10}
+    function Get-BenchManagedProcesses { [pscustomobject]@{service='relay'; state='running'} }
+    function Get-BenchCaptureStats { [pscustomobject]@{complete_cpi=1; lo_error=0} }
+    function Invoke-OfflineSelfTestStage {
+        param($Command,$SubCommand,$Session,$MaxFrames)
+        switch ($Command) {
+            init { "SESSION=$folder" }
+            dryrun {
+                if ($MaxFrames -eq 10) {
+                    [void][IO.Directory]::CreateDirectory("$Session\dryrun_01")
+                    $rv = @{frame_count=10; full_detect_frames=$state.full; expected_targets_per_frame=1; full_detect_rate=1
+                            skipped_frame_ids=0; frame_dt_ms=@{count=9}; proc_latency_us=@{count=10}}
+                    Write-BenchText "$Session\dryrun_01\rv_error_summary.json" (ConvertTo-Json $rv)
+                }
+                [pscustomobject]@{Passed=$true}
+            }
+            uxr {
+                [void][IO.Directory]::CreateDirectory("$Session\uxr")
+                Write-BenchText "$Session\uxr\uxr_1.json" '{"processing":{"rv":{"expectedCount":1,"detectedCount":1,"matchedCount":1},"isar":{"targetCount":1,"validCount":1}}}'
+            }
+            dds-push { Write-BenchText "$Session\lo_pushed_table.json" '{"lo_active_targets":1}' }
+            lo-eval {
+                $lo = @{passed=$state.loOk; expectedCount=1; matchedCount=1; missingCount=0; extraCount=0}
+                Write-BenchText "$Session\lo_eval_1.json" (ConvertTo-Json $lo)
+            }
+            capture { $state.stopped = $SubCommand -eq 'stop' }
+            ila { if ($state.failIla) { throw 'Offline ILA failure' } }
+            eval-single {
+                [void][IO.Directory]::CreateDirectory("$Session\eval_single")
+                Write-BenchText "$Session\eval_single\eval_1.json" '{"targetCount":1,"metrics":{"ncc":0.95}}'
+            }
+            eval-latency {
+                [pscustomobject]@{proc_latency_us=@{count=1}; hrrp=@{count=1}
+                    host=@{rx_to_hrrp_tx_us=@{count=1}; rx_to_lo_tx_us=@{count=1}; lo_tx_to_ack_us=@{count=1}; rx_to_lo_ack_us=@{count=1}}
+                    ila=@{hrrp_ms=@{'processing start to MAC complete'=@{max=20}}}}
+            }
+        }
+    }
+    foreach ($preset in 'selftest_count','selftest_dds','selftest_hrrp') {
+        $folder = New-BenchSession $root -TargetIndices '1'
+        Invoke-BenchPreset 'Invoke-OfflineSelfTestStage'
+        $result = Read-SelfTestReport $folder "$($preset)_result.json"
+        Assert-Result ($result.passed -and $result.expectedCount -eq 1) "$preset accepted"
+        if ($preset -eq 'selftest_count') { $countSelfTestSession = $folder; $state.full = 9 }
+        if ($preset -eq 'selftest_dds') { $ddsSelfTestSession = $folder; $state.loOk = $false }
+        if ($preset -eq 'selftest_hrrp') {
+            Assert-Result $state.stopped 'stop after ILA'
+            $state.failIla = $true
+        }
+        $folder = New-BenchSession $root -TargetIndices '1'
+        Assert-Rejected { Invoke-BenchPreset 'Invoke-OfflineSelfTestStage' } 'Incomplete RV|Incomplete LO|Offline ILA failure'
+        $result = Read-SelfTestReport $folder "$($preset)_result.json"
+        Assert-Result (!$result.passed -and $result.error) "$preset archived failure"
+    }
+    Assert-Result $state.stopped 'stop after ILA failure'
+    Assert-Rejected { & $cli run-preset -Preset selftest_hrrp -CountSelfTestSession $folder -DryRun } 'Missing prerequisite'
+    foreach ($invalid in 'false','"false"','"true"','null','1') {
+        Write-BenchText "$folder\selftest_dds_result.json" ('{"passed":'+$invalid+'}')
+        Assert-Rejected { & $cli run-preset -Preset selftest_hrrp -CountSelfTestSession $countSelfTestSession -DdsSelfTestSession $folder -DryRun } 'Prerequisite failed'
+    }
+}
+
 function Test-PresetTimeoutOffline {
     param([string]$Folder)
     # Use the real preset and wait functions. All stages and process state
@@ -140,6 +258,60 @@ function Test-DetachedAwgOffline {
     Assert-Result ($observed.Count -eq 2 -and $observed[0] -and $observed[1]) 'AWG waits for log or early exit'
 }
 
+function Test-LatencyOffline {
+    $dir = New-BenchSession $root
+    Assert-Rejected { & $cli eval-latency -Session $dir } 'No latency inputs'
+    [void][IO.Directory]::CreateDirectory("$dir\dryrun_01")
+    $rv = '{"proc_latency_us":{"count":10,"min":1,"mean":2,"p95":3,"max":4}}'
+    Write-BenchText "$dir\dryrun_01\rv_error_summary.json" $rv
+    $summary = & $cli eval-latency -Session $dir
+    Assert-Result ($summary.proc_latency_us.count -eq 10 -and !$summary.hrrp.count -and
+        $summary.missing -contains 'hrrp_frames') 'count-only timing summary'
+    Write-BenchText "$dir\rv_frames.jsonl" (@('{"proc_latency_us":100}','{"proc_latency_us":200}') -join [Environment]::NewLine)
+    $summary = Get-BenchLatencySummary $dir
+    Assert-Result ($summary.proc_latency_us.mean -eq 150 -and $summary.proc_latency_us.p95 -eq 195 -and
+        $summary.sources.proc_latency_us -eq "$dir\rv_frames.jsonl") 'live fallback excludes dryrun'
+    Write-BenchText "$dir\rv_error_summary.json" $rv
+    $rows = @('{"rx_unix_ns":1700000000000000000,"hrrp_tx_unix_ns":1700000000000001001,"lo_tx_unix_ns":1700000000000002000,"lo_ack_unix_ns":1700000000000005000}',
+        '{"rx_unix_ns":1700000000000010000,"lo_ack_unix_ns":null}', '{"rx_unix_ns":12000,"lo_tx_unix_ns":11999}', '{')
+    Write-BenchText "$dir\frame_manifest.jsonl" ($rows -join [Environment]::NewLine)
+    $frames = @('{"rx_unix_ns":1700000000000100000,"frame":1}','{"rx_unix_ns":1700000000033300000,"frame":2}')
+    Write-BenchText "$dir\hrrp_frames.jsonl" ($frames -join [Environment]::NewLine)
+    [void][IO.Directory]::CreateDirectory("$dir\ila")
+    $csv = @('cpi,target,measurement,cycles,ms_at_200MHz,status','1,,processing start to MAC complete,3600000,18,ok',
+             '2,,processing start to MAC complete,0,,missing')
+    Write-BenchText "$dir\ila\ila_01_timing.csv" ($csv -join [Environment]::NewLine)
+    Write-BenchText "$dir\ila\count_ila_timing.json" '{"samples":2,"mean_us":50}'
+    $null = & $cli eval-latency -Session $dir
+    $summary = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText("$dir\latency_summary.json"))
+    Assert-Result ($summary.proc_latency_us.mean -eq 2 -and $summary.hrrp.arrival_dt_ms.mean -eq 33.2 -and
+        $summary.ila.hrrp_ms.'processing start to MAC complete'.max -eq 18 -and $summary.ila.count.mean_us -eq 50) 'ILA and arrival timing'
+    Assert-Result ($summary.host.rx_to_hrrp_tx_us.mean -eq 1.001 -and $summary.host.rx_to_lo_tx_us.mean -eq 2 -and
+        $summary.host.lo_tx_to_ack_us.mean -eq 3 -and $summary.host.rx_to_lo_ack_us.mean -eq 5 -and
+        $summary.invalid_rows -eq 2 -and !$summary.missing.Count) 'integer ns subtraction, missing and invalid rows'
+}
+
+function Test-PushAndIlaOffline {
+    $dir = New-BenchSession $root -TargetIndices '1'
+    $fake = "$root\offline_tools.cmd"
+    $stubProfile = "$root\mock_push.psd1"
+    Write-BenchText $stubProfile ($profileText.Replace($p.Python,$fake).Replace($p.Vivado,$fake).Replace($p.Matlab,$fake))
+    # No traffic. The stubs write to the output arguments supplied by the real CLI.
+    $cmd = @('@echo off','if "%1"=="-mode" exit /b 0','if "%1"=="-batch" (echo LO_EVAL_FAIL & exit /b 0)',
+        'if "%~2"=="--push-lo-truth" (',
+        '  >%5 echo {"lo_mode":"step2x10","lo_result":0,"lo_active_targets":1,"lo_quantized_delays_us":[67.25]}',
+        '  echo LO_PUSH_PASS','  exit /b 0',')',
+        'if not "%3"=="--clock-mhz" exit /b 9','>%6 echo samples,mean_us','>%8 echo {"samples":1,"mean_us":12}',
+        'echo COUNT_ILA_TIMING_PASS')
+    Write-BenchText $fake ($cmd -join [Environment]::NewLine)
+    $null = & $cli dds-push -Session $dir -Profile $stubProfile
+    Assert-Result ([IO.File]::Exists("$dir\lo_pushed_table.json")) 'standalone table created'
+    Assert-Rejected { & $cli dds-push -Session $dir -Profile $stubProfile } 'Existing LO table'
+    Assert-Rejected { & $cli lo-eval -Session $dir -Profile $stubProfile -PushedTableJson "$dir\lo_pushed_table.json" } 'LO evaluation failed'
+    $null = & $cli ila -Target count -Session $dir -Profile $stubProfile
+    Assert-Result ((Get-BenchLatencySummary $dir).ila.count.mean_us -eq 12) 'count timing output consumed'
+}
+
 function Test-EmptySerialOffline {
     # Local interface stubs let preflight reach the serial check without devices.
     $stubProfile = "$root\preflight.psd1"
@@ -164,6 +336,7 @@ $child = $null
 $awgChild = $null
 try {
     $p = Import-BenchProfile
+    Test-SelfTestPreviews
     Assert-Result ($p.DefaultMode -eq 'A' -and $p.Dds.HostPort -eq 12000 -and $p.ForbiddenBiasCom -eq 'COM23') 'profile'
     foreach ($name in 'A','B') {
         $cfg = Resolve-BenchModeConfig $p $name
@@ -445,6 +618,9 @@ try {
     }
     $profileText = [IO.File]::ReadAllText("$bench\profiles\amd495_default.psd1")
     Test-EmptySerialOffline
+    Test-LatencyOffline
+    Test-PushAndIlaOffline
+    Test-SelfTestOffline
     # Optional cross-repository check. The offline relay exits before any socket setup.
     if ($OfflinePython -or $OfflineFpgaRoot) {
         if (!$OfflinePython -or !$OfflineFpgaRoot) { throw 'Set both OfflinePython and OfflineFpgaRoot' }
@@ -455,13 +631,39 @@ try {
         $report = & $cli rv-error -Profile $relayProfile -Session $subset 6>&1 | Out-String -Width 8192
         $summary = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText("$subset\rv_error_summary.json"))
         Assert-Result ($report.Contains('RV_ERR_SUMMARY') -and $report.Contains('equiv_delay=') -and
-            $report.Contains('rec --range-offset-m') -and $report.Contains('or --lo-offset-us')) 'offline calibration output'
+            $report -match '(rec|replace) --range-offset-m' -and $report.Contains('or --lo-offset-us')) 'offline calibration output'
         Assert-Result ($summary.mean_range_err_m -eq 4 -and $summary.mean_vel_err_mps -eq 1 -and
             $summary.matched_count -eq 4 -and $summary.suggest_range_offset_m -eq -4) 'offline error means'
         $null = & $cli rv-error -Profile $relayProfile -Session $subset -RvMatchGateM 0
         $latest = Get-ChildItem -LiteralPath "$subset\logs" -Filter 'rv_error_summary_*.json'
         $empty = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($latest.FullName))
         Assert-Result ($empty.matched_count -eq 0 -and $null -eq $empty.mean_range_err_m) 'offline unmatched summary'
+        $offline = Import-BenchProfile $relayProfile
+        foreach ($mode in 'A','B') {
+            $loSession = New-BenchSession $root -Mode $mode
+            $loArgs = Get-BenchLoPushArguments $offline (Resolve-BenchModeConfig $offline $mode) $loSession "$loSession\targets_truth.json"
+            $push = & $OfflinePython @loArgs --dry-run
+            Assert-Result ($LASTEXITCODE -eq 0 -and $push -match 'LO_PUSH_PASS') "offline $mode push"
+            $table = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText("$loSession\lo_pushed_table.json"))
+            Assert-Result (!$table.lo_sent -and $table.lo_active_targets -eq 10 -and
+                $table.lo_quantized_delays_us.Count -eq 10 -and $table.lo_step_ticks_10.Count -eq 10) "offline $mode table"
+        }
+        $rows = @(
+            'frame_id,rx_unix_ns,proc_latency_us,range_m,vel_mps'
+            foreach ($id in 1..10) {
+                $ns = 1700000000000000000L + 1200000L*$id
+                foreach ($t in $table.targets) { "$id,$ns,150,$($t.range_m),$($t.v_radial_mps)" }
+            }
+        )
+        Write-BenchText "$loSession\rv_frames.csv" ($rows -join [Environment]::NewLine)
+        $null = & $cli rv-error -Profile $relayProfile -Session $loSession
+        $rv = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText("$loSession\rv_error_summary.json"))
+        Assert-Result ($rv.full_detect_frames -eq 10 -and $rv.full_detect_rate -eq 1 -and $rv.expected_targets_per_frame -eq 10 -and
+            $rv.skipped_frame_ids -eq 0 -and $rv.frame_dt_ms.count -eq 9 -and $rv.frame_dt_ms.median -eq 1.2 -and
+            $rv.proc_latency_us.count -eq 10 -and $rv.proc_latency_us.p95 -eq 150) 'real relay full detections and timing'
+        Write-BenchText "$root\count.csv" (@('Proc_latency_valid,Proc_latency_cycles','1,C8','0,04','1,190') -join [Environment]::NewLine)
+        $timing = & $OfflinePython "$OfflineFpgaRoot\repo\script\count_stage_timing.py" "$root\count.csv" --clock-mhz 200.0 --out "$root\count_timing.csv" --json-out "$root\count_timing.json"
+        Assert-Result ($LASTEXITCODE -eq 0 -and $timing -match 'COUNT_ILA_TIMING_PASS.*mean_us=1.5') 'real count decoder'
     }
     # Run the non-preview read-only path against a local stub with no Ethernet or VIO.
     $fake = "$root\offline_vivado.cmd"

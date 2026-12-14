@@ -8,6 +8,8 @@ function result = bench_config_dds(cfg)
 % 输入参数：
 %   cfg - JSON 路径或标量 struct。modelFile 为标定路径或 'unity'，
 %         mode 默认 A，silenceMs 默认 1.2 ms，subframes 默认 32。
+%         cycleMode 默认由 A/B 映射到 motion/burst，显式指定 single 时
+%         采用无静默单次突发，板卡使用固定的子帧数。
 %         localAddress / boardAddress 默认 192.168.10.100 / 192.168.10.1。
 %         可选 prepareFcn 为同 prepare_chassis18 签名的函数句柄。
 %         可选 resultJsonPath 为摘要保存路径。
@@ -29,14 +31,22 @@ if ~isfield(cfg,'prepareFcn'), cfg.prepareFcn = @prepare_chassis18; end
 mustBeTextScalar(cfg.mode);
 mode = upper(string(cfg.mode));
 mustBeMember(mode,["A","B"]);
+if ~isfield(cfg,'cycleMode')
+    cfg.cycleMode = "motion";
+    if mode == "B", cfg.cycleMode = "burst"; end
+end
+mustBeTextScalar(cfg.cycleMode);
+cycleMode = lower(string(cfg.cycleMode));
+methods = struct('motion',"setMotionCycle",'burst',"setBurstCycle",'single',"setBurstMode");
+mustBeMember(cycleMode,string(fieldnames(methods)));
+method = methods.(cycleMode);
 mustBeNonzeroLengthText(cfg.modelFile);
-validateattributes(cfg.silenceMs,{'numeric'},{'real','scalar','positive','finite'});
+validateattributes(cfg.silenceMs,{'numeric'},{'real','scalar','nonnegative','finite'});
 validateattributes(cfg.subframes,{'numeric'},{'scalar','integer','>=',1,'<=',32});
 ticks = round(cfg.silenceMs*400000);
-assert(ticks >= 1 && ticks < 2^24,'bench:Silence','静默窗超出硬件范围。');
+assert(cycleMode == "single" || (ticks >= 1 && ticks < 2^24), ...
+    'bench:Silence','静默窗超出硬件范围。');
 assert(isa(cfg.prepareFcn,'function_handle'),'bench:Prepare','prepareFcn 必须是函数句柄。');
-method = "setMotionCycle";
-if mode == "B", method = "setBurstCycle"; end
 if isfield(cfg,'cycleMethod')
     assert(strcmp(cfg.cycleMethod,method),'bench:Cycle','模式与周期方法不一致。');
 end
@@ -46,10 +56,13 @@ release = onCleanup(@() release_board(board));
 check_rf(board.status());
 board.stop();
 board.clearQueue();
-if mode == "A"
-    board.setMotionCycle(cfg.silenceMs,cfg.subframes);
-else
-    board.setBurstCycle(cfg.silenceMs,cfg.subframes);
+switch cycleMode
+    case "motion"
+        board.setMotionCycle(cfg.silenceMs,cfg.subframes);
+    case "burst"
+        board.setBurstCycle(cfg.silenceMs,cfg.subframes);
+    case "single"
+        board.setBurstMode(true);
 end
 board.arm();
 st = board.status();
@@ -57,10 +70,14 @@ bst = board.burstStatus();
 check_rf(st);
 assert(st.configured && (~isfield(st,'armed') || st.armed), ...
     'bench:DdsStatus','DDS 未配置或未使能。');
-assert(bst.enabled && bst.cyclic && bst.motion == (mode == "A") && ...
-    bst.subframes == cfg.subframes && round(bst.silenceMs*400000) == ticks, ...
-    'bench:DdsCycle','DDS 周期参数回读不匹配。');
-result = struct('mode',mode,'cycleMethod',method,'modelFile',cfg.modelFile, ...
+if cycleMode == "single"
+    correct = bst.enabled && ~bst.cyclic && ~bst.motion && bst.silenceMs == 0;
+else
+    correct = bst.enabled && bst.cyclic && bst.motion == (cycleMode == "motion") && ...
+        bst.subframes == cfg.subframes && round(bst.silenceMs*400000) == ticks;
+end
+assert(correct,'bench:DdsCycle','DDS 周期参数回读不匹配。');
+result = struct('mode',mode,'cycleMode',cycleMode,'cycleMethod',method,'modelFile',cfg.modelFile, ...
     'status',st,'burstStatus',bst);
 if isfield(cfg,'resultJsonPath') && strlength(string(cfg.resultJsonPath)) > 0
     [fid,msg] = fopen(cfg.resultJsonPath,'w','n','UTF-8');

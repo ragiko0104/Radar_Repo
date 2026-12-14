@@ -6,11 +6,12 @@
 
 | 本轮目的 | 手工路线 | 预设入口 |
 |---|---|---|
+| 分机定位故障，再三机联调 | [三机箱分步自测流程](#三机箱分步自测流程) | `selftest_count` → `selftest_dds` → `selftest_hrrp` |
 | P0-1 单帧闭环、P0-2 拍频居中 | 第 2–5 节 | 第 5.3 节，单帧连续回放 |
 | P0-3 已有多帧循环源 | 第 2–3 节，按第 4 节校准后走第 6.1 节 | 第 6.1 节，外部循环播放 |
 | P0-3 台架一次只能装一帧 | 第 2–3 节，按第 4 节校准后走第 6.2 节 | 第 6.2 节，按计划分批单播 |
 
-**手工和预设二选一。** 预设会自行新建会话、预检、执行 `arm` 和 `dds`。两条路线都要完成人工确认和第 7 节收尾。下文没有 `-DryRun` 的命令按实操执行，分步核对后再继续。
+**手工和预设二选一。** 预设自行新建会话、预检并配置参与本轮的设备。两条路线都要完成人工确认和第 7 节收尾。下文没有 `-DryRun` 的命令按实操执行，分步核对后再继续。
 
 ## 1. 系统速查
 
@@ -141,9 +142,104 @@ Get-Content -LiteralPath "$s\session_meta.json" -Encoding UTF8
 Get-Content -LiteralPath "$s\targets_truth.json" -Encoding UTF8
 ```
 
-下文 `$s` 始终指本轮目录。`awg`、`dryrun`、`rv-error`、`capture start`、`eval-single`、`eval-md` 自动继承该文件，单条命令的 `-TargetsJson` 只覆盖本次。`eval-md` 用真值归档，识别依据实测数据。旧会话缺省按默认场景处理。
+下文 `$s` 始终指本轮目录。`awg`、`dds-push`、`lo-eval`、启用处理的 `uxr`、`dryrun`、`rv-error`、`capture start`、`eval-single`、`eval-md` 自动继承该文件，单条命令的 `-TargetsJson` 只覆盖本次。`eval-md` 用真值归档，识别依据实测数据。旧会话缺省按默认场景处理。
 
 > 默认根目录为服务器 RV 工程的 `results`。`-SessionRoot` 可另设根目录。每次新建都会更新该根目录的 `.current_session`。不要给 `init` 或 `run-preset` 传 `-Session`。多窗口操作用 `-Session $s` 防止跟到别人的会话。
+
+## 三机箱分步自测流程
+
+按 **1. 运动参数测量机箱 `selftest_count` → 2. 波形产生机箱 `selftest_dds` → 3. 匹配滤波机箱 `selftest_hrrp`** 逐项验收。每项可独立预演，例如 `.\bench\exp.ps1 run-preset -Preset selftest_dds -DryRun`。预设只需运行该项的一键命令，手动排查时改用相应代码块。独立自测从第 2.1 节完成登录后用下列分项预检，避免要求无关机箱在线。
+
+**换线前暂停触发、关闭相关 RF 输出。** 保持第 1.1 节的共参考、负载和电平，AWG CH3− 始终接 UXR CH2，触发为 NEG、0.4 V。每轮保留 `SESSION=` 目录。预设在该目录生成 `selftest_count_result.json`、`selftest_dds_result.json` 或 `selftest_hrrp_result.json`。只在 `passed=true` 时进入下一步。失败时查看 `error` 与 `logs`。手动路线按相同判据检查分步产物。
+
+### 1. 运动参数测量机箱 `.3`
+
+AWG CH1 经前端至 RV 支路，UXR CH3 取 RV 中频，AWG CH4 经功分触发 `.3`。隔离 `.1` 的 B12，短帧期间避免给它连续触发。`rv_rf` 默认 4 散射点、10 目标，每帧 1.2 ms，共 76,800,000 点，双 `frame_sync`。仅手动 `awg -Waveform rv_rf -ApplyMicroMotion` 时开启该短帧微动。
+
+一键执行 `.\bench\exp.ps1 run-preset -Preset selftest_count -WithIla`。需要烧录时加 `-ColdBoot`，仅作用于 `.3`。有等效外部短帧源时可用 `-SkipAwg`。不抓 ILA 时去掉 `-WithIla`，并省略手动流程中的 `ila`。
+
+```powershell
+$s = (.\bench\exp.ps1 init -Mode A -Tag count) -replace '^SESSION=', ''
+.\bench\exp.ps1 preflight -Preset selftest_count -WithIla
+# 冷启动时先执行 .\bench\exp.ps1 boot -Target count -Session $s
+.\bench\exp.ps1 arm -Target count -Session $s
+.\bench\exp.ps1 awg -Waveform rv_rf -Session $s
+.\bench\exp.ps1 uxr -Channels CH3 -Process rv -AllowWithoutRelay -Session $s
+.\bench\exp.ps1 dryrun -MaxFrames 10 -Session $s
+.\bench\exp.ps1 ila -Target count -Session $s
+```
+
+**验收**　先看 `uxr\uxr_*.json` 的 `processing.rv`，默认检出数、匹配数均为 10，匹配率为 1。复核距离和速度的有符号均值与 RMS。再看 `dryrun_*\rv_error_summary.json`，要求 `frame_count=full_detect_frames=10`、`expected_targets_per_frame=10`、`full_detect_rate=1`、`skipped_frame_ids=0`、`frame_dt_ms.count=9`、`proc_latency_us.count=10`。`dryrun` 实收 UDP 12002，不向其他板发包。选抓 ILA 时需 `COUNT_ILA_TIMING_PASS`，对照 `ila\count_ila_timing.json` 的 200 MHz 计时和 UDP 时延分布。
+
+### 2. 波形产生机箱 `.1`
+
+**断开 UXR CH1 上的拍频抽头，将 `.1` 合路射频经衰减器直连 UXR CH1。** 确认衰减量、输入量程和 12–18 GHz 通带。保持 B12 暂停，用 SD 启动并载入 `chassis18_H.mat`。`dds-push` 只用 UDP 12000 向 `.1` 下发表，模式 A 用 `step2x10`，模式 B 用 `burst`。同一会话不会覆盖已下发的表。
+
+一键执行 `.\bench\exp.ps1 run-preset -Preset selftest_dds`。第一次确认接线与启动，第二次在 `LO_PUSH_PASS` 后确认外部 B12 / AWG CH3+ 帧同步就绪。恢复 33.2 ms 帧周期，切勿沿用前一步的 1.2 ms 短帧触发。
+
+```powershell
+$s = (.\bench\exp.ps1 init -Mode A -Tag dds) -replace '^SESSION=', ''
+.\bench\exp.ps1 preflight -Preset selftest_dds
+.\bench\exp.ps1 dds -Session $s
+.\bench\exp.ps1 dds-push -Session $s
+if ((Read-Host '确认推表成功且外部帧同步就绪后输入 YES') -ne 'YES') { throw '暂停' }
+.\bench\exp.ps1 lo-eval -Session $s -SampleRateGSa 40 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson "$s\lo_pushed_table.json"
+```
+
+**验收**　表内 `lo_result=0`，默认 10 个活动槽。示波器左边界置于触发后 1.2 ms，单独采集 PRI 0 的 4000 万点。`lo_eval_*.json` 中 `matchedCount=expectedCount=10`、`missingCount=extraCount=0`，`maxAbsErrUs≤0.5`、`maxRelErrUs≤0.05`，控制台打印 `LO_EVAL_PASS`。相对误差已去除公共偏置，同时查看 `rmsRelErrUs`。
+
+`-PushedTableJson` 优先使用活动槽的量化起点，已含偏置。省略时按初距、交替频偏与调频斜率推算。`-CaptureMat` 读取离线波形，首点时间为 0 的离线记录按已截到 PRI 0 处理。无静默窗需另开模式 B 会话，使用 `dds -CycleMode single`、`dds-push`、稀疏外触发及 `lo-eval -TimebaseDelayMs 0`。`-SampleRateGSa` 可取 40、50、64、80、128。
+
+### 3. 匹配滤波机箱 `.2` 与三机箱联调
+
+**将 `.1` 合路 RF 接回混频器 LO 口，UXR CH1 改回拍频 −20 dB 抽头。** 恢复 AWG CH4 功分至 `.3` 和 `.2`，手动确认 COM23 偏压，DDS 配置完成前暂停 B12。此轮用 33.2 ms 的完整 `zxt4`。
+
+一键执行时传入前两项预设的目录。已传目录中的结果须有布尔值 `passed=true`，缺文件或失败会在新建会话前停止。未传目录时按提示人工确认，`-SkipPrereqCheck` 显式跳过前置检查。`-ColdBoot` 可重烧 `.3` 和 `.2`。
+
+```powershell
+$countDir = Read-Host 'selftest_count 会话目录'
+$ddsDir = Read-Host 'selftest_dds 会话目录'
+.\bench\exp.ps1 run-preset -Preset selftest_hrrp -CountSelfTestSession $countDir -DdsSelfTestSession $ddsDir
+```
+
+手动时先核验前两项。接收器可在收满后退出，中继须保留至 UXR 和 ILA 都完成。
+
+```powershell
+$s = (.\bench\exp.ps1 init -Mode A -Tag hrrp) -replace '^SESSION=', ''
+.\bench\exp.ps1 preflight -Preset selftest_hrrp
+# 冷启动时先执行 .\bench\exp.ps1 boot -Target all -Session $s
+.\bench\exp.ps1 arm -Session $s
+.\bench\exp.ps1 dds -Session $s
+.\bench\exp.ps1 awg -Waveform zxt4 -Session $s
+.\bench\exp.ps1 dryrun -MaxFrames 3 -Session $s
+.\bench\exp.ps1 capture start -MaxCpiFrames 20 -Session $s
+try {
+    do {
+        .\bench\exp.ps1 capture status -Session $s
+        $answer = Read-Host '满 20 个完整 CPI、lo_error=0 且 relay 运行时输入 YES，回车刷新，异常输入 STOP'
+        if ($answer -eq 'STOP') { throw '停止采集' }
+    } until ($answer -eq 'YES')
+    .\bench\exp.ps1 uxr -Channels CH1 -Process isar -Session $s
+    .\bench\exp.ps1 ila -Target hrrp -Session $s
+} finally {
+    .\bench\exp.ps1 capture stop -Session $s
+}
+.\bench\exp.ps1 eval-single -Waveform zxt4 -Session $s
+.\bench\exp.ps1 eval-latency -Session $s
+```
+
+**验收**　`complete_cpi` 达到 `-MaxCpiFrames`（默认 20），无 LO 错误。`processing.isar.validCount` 覆盖全部目标，`eval_single` 有逐目标 2D NCC 与位移。有效图像只表示有可用信号，聚焦程度需对照预览图和基准 NCC，未设统一 NCC 分值门槛。`.2` 的 `processing start to MAC complete` 最大耗时不得超过 33.2 ms。
+
+### 时延结果怎么读
+
+`eval-latency` 可在停采后重复执行。核对 `latency_summary.json` 中的 `sources`、`missing`、`invalid_rows`。联调通过需要下表四类数据，`.3` 的 ILA 可选。各段测量起点不同，不直接相加。
+
+| 字段 | 来源和口径 |
+|---|---|
+| `proc_latency_us` | `rv_error_summary.json` 的板内处理时延。停采未写出汇总时从同次 `rv_frames.jsonl` 补算。仅无正式采集日志时回退最新干跑目录 |
+| `host` | `frame_manifest.jsonl` 内按行先做整数纳秒差，再换算 µs。包括 RV 接收到 HRRP 发出、LO 发出、LO 应答，以及 LO 发出至应答 |
+| `ila` | `hrrp_ms` 按阶段汇总最新 `ila\*_timing.csv` 的有效记录，`count` 保留同会话的 count 解码结果 |
+| `hrrp` | `hrrp_frames.jsonl` 中完整帧重组完成的首末时间戳、帧数与 `arrival_dt_ms` 间隔。该时间戳不能代表第一个 UDP 分片的到达时刻 |
 
 ## 3. 冷启动与板卡配置
 

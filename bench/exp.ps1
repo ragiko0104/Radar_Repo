@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Position=0)][ValidateSet('help','init','preflight','boot','bias','arm','dds','dryrun','rv-error','capture','ila','uxr','eval-single','awg','eval-md','run-preset')]
+    [Parameter(Position=0)][ValidateSet('help','init','preflight','boot','bias','arm','dds','dds-push','lo-eval','dryrun','rv-error','capture','ila','uxr','eval-single','eval-latency','awg','eval-md','run-preset')]
     [string]$Command = 'help',
     [Parameter(Position=1)][Alias('Action')][string]$SubCommand,
     [string]$Profile,
@@ -16,6 +16,9 @@ param(
     [ValidateRange(0,1024)][int]$RcmcRadius, [ValidateRange(0,10000)][int]$DelayUs,
     [ValidateSet(0,200000,240000)][int]$Samples, [switch]$StatusOnly,
     [string]$ModelFile, [double]$SilenceMs, [ValidateRange(1,32)][int]$Subframes,
+    [ValidateSet('motion','burst','single')][string]$CycleMode,
+    [ValidateSet(40,50,64,80,128)][int]$SampleRateGSa, [double]$CaptureDurationMs, [double]$TimebaseDelayMs,
+    [ValidateNotNullOrEmpty()][string]$PushedTableJson, [ValidateNotNullOrEmpty()][string]$CaptureMat,
     [ValidateRange(1,2147483647)][int]$MaxFrames = 3, [double]$DtSec = 0,
     [double]$LoOffsetUs, [double]$RangeOffsetM, [switch]$UseSchedule,
     [string]$RvCsv, [string]$JsonOut, [switch]$NoRvError, [double]$RvMatchGateM = 500,
@@ -34,7 +37,8 @@ param(
     [ValidateRange(1,2147483647)][int]$Tail = 50, [switch]$Follow,
     [ValidateRange(1,2147483647)][int]$TimeoutSec = 120, [switch]$Immediate,
     [string[]]$Channels = @('CH1','CH3'), [switch]$Assess, [switch]$AllowWithoutRelay,
-    [ValidateSet('zxt4','rcs10','multiframe')][string]$Waveform = 'zxt4',
+    [ValidateSet('none','rv','isar','both')][string]$Process = 'none',
+    [ValidateSet('zxt4','rcs10','multiframe','rv_rf')][string]$Waveform = 'zxt4', [switch]$ApplyMicroMotion,
     [ValidateSet('zxt4','rcs10')][string]$TargetModel = 'zxt4',
     [ValidateNotNullOrEmpty()][string]$Epochs, [switch]$ScheduleOnly, [switch]$Background,
     [ValidateRange(1,2147483647)][int]$BatchIndex = 1,
@@ -43,7 +47,9 @@ param(
     [double]$MaxBatchSamples = 2e9,
     [string]$TargetIds = 'auto', [string]$TipGateBounds = '-0.85,-0.36', [double]$TipGateOffset = 0,
     [ValidateNotNullOrEmpty()][string]$HrrpFrameIds,
-    [ValidateSet('single_zxt4','single_rcs10','multiframe')][string]$Preset,
+    [ValidateSet('single_zxt4','single_rcs10','multiframe','selftest_count','selftest_dds','selftest_hrrp')][string]$Preset,
+    [ValidateNotNullOrEmpty()][string]$CountSelfTestSession, [ValidateNotNullOrEmpty()][string]$DdsSelfTestSession,
+    [switch]$SkipPrereqCheck,
     [switch]$ColdBoot, [switch]$SkipAwg, [switch]$WithIla, [switch]$WithUxr, [switch]$NoEval,
     [ValidateRange(1,2147483647)][int]$WaitTimeoutSec = 180, [switch]$Yes,
     [ValidatePattern('^(last|[1-9][0-9]*)$')][string]$BinIndex = 'last',
@@ -66,9 +72,11 @@ foreach ($module in 'BenchCommon','BenchParsers','BenchProcess') {
 .\exp.ps1 init -TargetIndices "1,3,5"  或  .\exp.ps1 init -TargetsJson .\motion.json
 两者互斥，默认 10 个。-TargetIndices 也接受 "1..4"。会话归档 targets_truth.json。
 JSON 示例 {"targets":[{"R0_m":12000,"v_radial_mps":15,"a_radial_mps2":-1},{"R0_m":18000,"v_Mach":1,"a_g":0}]}
-awg、dryrun、rv-error、capture start、eval-single、eval-md 继承该文件，-TargetsJson 可临时覆盖。
+awg、dds-push、lo-eval、启用处理的 uxr、dryrun、rv-error、capture start、eval-single、eval-md 继承该文件，-TargetsJson 可临时覆盖。
 @preflight 检查服务器接口、10GbE、仪器、串口、JTAG 和端口占用。
 .\exp.ps1 preflight [-SkipJtag] [-SkipInstruments]
+.\exp.ps1 preflight -Preset selftest_count [-WithIla] [-SkipAwg]
+.\exp.ps1 preflight -Preset selftest_dds
 @boot 仅启动 count 和 hrrp。.1 手工确认 SD 卡冷启动，.2 COM23 仅手动调偏。
 .\exp.ps1 boot -Target all -BootSettleSec 15 -UartWatchSec 65 [-SkipUartCheck]
 @bias 仅显式控制 .3 COM13。支持 start 和 stop。
@@ -80,6 +88,11 @@ awg、dryrun、rv-error、capture start、eval-single、eval-md 继承该文件�
 .\exp.ps1 arm -Target hrrp -StatusOnly
 @dds 先暂停 AWG B12 外触发，再配置 .1 标定与周期。
 .\exp.ps1 dds -SilenceMs 1.2 -Subframes 32 [-ModelFile 路径]
+.\exp.ps1 dds -CycleMode single -Mode B
+@dds-push 独立向 .1 下发真值本振表，保存 lo_pushed_table.json。保持 B12 暂停。
+.\exp.ps1 dds-push [-TargetsJson 路径] [-LoOffsetUs -0.095]
+@lo-eval 在 UXR CH1 直采经衰减的本振并脉压测时延。可用 -CaptureMat 离线重算。
+.\exp.ps1 lo-eval -SampleRateGSa 40 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson 路径 [-NoPlots]
 @dryrun 接收 RV 数据并验证打包，不向 .1 或 .2 发包。
 .\exp.ps1 dryrun -MaxFrames 3 -DtSec 0 -RangeOffsetM -90 -LoOffsetUs -0.095
 .\exp.ps1 dryrun -TargetsJson .\motion.json -RvMatchGateM 500 -RvErrorInterval 1
@@ -101,15 +114,21 @@ viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu�
 .\exp.ps1 capture logs -Service awg -Tail 50
 .\exp.ps1 capture stop -Service receiver
 .\exp.ps1 capture stop -Service all
-@ila 抓取板内时延并计算 33.2 ms 周期余量。
-.\exp.ps1 ila -TimeoutSec 120 -Immediate
+@ila 抓取 .2 或 .3 板内时延，默认 hrrp。
+.\exp.ps1 ila -Target hrrp -TimeoutSec 120 -Immediate
+.\exp.ps1 ila -Target count
+@eval-latency 离线汇总板内、主机及到包时延到 latency_summary.json。
+.\exp.ps1 eval-latency -Session 目录
 @uxr 中继运行时按顺序采集示波器通道。独立采集可用 -AllowWithoutRelay。
-.\exp.ps1 uxr -Channels CH1,CH3 -Assess -Waveform zxt4
+.\exp.ps1 uxr -Channels CH1,CH3 -Assess -Waveform zxt4 -Process both
+.\exp.ps1 uxr -Channels CH3 -Process rv -AllowWithoutRelay
+.\exp.ps1 uxr -Channels CH1 -Process isar -NoPlots
 @eval-single 选最新完整帧或从 1 开始编号的完整帧，可改用 -BinFile 路径。
 .\exp.ps1 eval-single -BinIndex last -Waveform rcs10 -PhaseComp model_ca -NoPlots
 默认从会话加载目标，-TargetsJson 路径可覆盖本次参考场景。
 @awg 单帧连续播放或分批单次播放。默认每批上限 2e9 点，完整帧需显式传 2124800000。
 .\exp.ps1 awg -Waveform zxt4 [-Background] [-TargetsJson 路径]
+.\exp.ps1 awg -Waveform rv_rf [-ApplyMicroMotion]
 .\exp.ps1 awg -Waveform rcs10 -DryRun
 .\exp.ps1 awg -Waveform multiframe -TargetModel zxt4 -Epochs "0:0.2:2.0" -FirstFrameId 0 -FramesPerBatch 1 -MaxBatchSamples 2124800000 -ScheduleOnly
 计划确认后用 -BatchIndex 1 替换 -ScheduleOnly，按批次递增。
@@ -121,6 +140,10 @@ viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu�
 .\exp.ps1 eval-md -TargetIds "0..9" -TipGateBounds "-0.85,-0.36" -TipGateOffset 0 -RcmcRadius 250 -NoPlots
 .\exp.ps1 eval-md -TargetIds "0,3,7" -HrrpFrameIds "4..6" -Epochs "0,0.2,0.4" -DryRun
 @run-preset 新建会话，预检并依次配置、采集、评估。仅 -ColdBoot 烧录，-Yes 跳过确认。
+.\exp.ps1 run-preset -Preset selftest_count [-ColdBoot] [-SkipAwg] [-WithIla] -DryRun
+.\exp.ps1 run-preset -Preset selftest_dds -DryRun
+.\exp.ps1 run-preset -Preset selftest_hrrp -CountSelfTestSession 目录 -DdsSelfTestSession 目录 -DryRun
+前置结果缺省时须确认两项自测均已通过，可用 -SkipPrereqCheck 显式跳过。
 .\exp.ps1 run-preset -Preset single_zxt4 -Mode A -Tag uxr -WithIla -WithUxr -MaxCpiFrames 20 -DryRun
 .\exp.ps1 run-preset -Preset single_rcs10 -LoOffsetUs -0.095 -RangeOffsetM -90 -SkipAwg -NoEval -DryRun
 .\exp.ps1 run-preset -Preset multiframe -Epochs "0:0.2:2.0" -TargetModel zxt4 -RcmcRadius 250 -DelayUs 1200 -WaitTimeoutSec 180 -DryRun
@@ -179,12 +202,44 @@ function Assert-FreePorts {
 }
 
 function Invoke-Preflight {
+    $relayPath = "$scripts\rv_hrrp_host_relay.py"
+    $ports = @($p.Count.Uart,$p.BiasCom,$p.Hrrp.Uart,$p.ForbiddenBiasCom)
+    $boards = @($p.Count,$p.Hrrp)
+    $instruments = @($p.AwgIp,$p.UxrIp)
+    $udpPorts = $allPorts
     $checks = @{
         "$scripts\hrrp_board_arm.tcl" = @('-ltx','-status_only')
         "$scripts\rv_hrrp_host_relay.py" = @('step2x10','--lo-relock-first','--rv-truth','--eval-rv-csv')
         "$scripts\hrrp_realtime_isar_viewer.py" = @('--isar-render','--phase-comp','--compute-backend')
         "$($p.RvRoot)\functions\hil\hil_stream_isar_rf.m" = @('rcs_pulse_cache')
         "$($p.MdRoot)\functions\md_zt_eval_measured_session.m" = @('loStartSecPerPulse','tipGateSearchBoundsM','cyclicMode')
+    }
+    # Independent chassis checks must not require the other boards or MD_ZT.
+    if ($Preset -eq 'selftest_count') {
+        $ports = @($p.Count.Uart,$p.BiasCom)
+        $boards = @($p.Count)
+        $udpPorts = @($p.Count.HostPort)
+        if ($SkipAwg) { $instruments = @($p.UxrIp) }
+        $checks = @{
+            $relayPath = @('--rv-truth','full_detect_frames','full_detect_rate','expected_targets_per_frame',
+                'proc_latency_us','skipped_frame_ids','frame_dt_ms')
+            "$scripts\count_board_arm.tcl" = @('-samples','-run_enable')
+        }
+        if ($WithIla) {
+            $checks["$scripts\count_ila_export.tcl"] = @('-device','-timeout_ms')
+            $checks["$scripts\count_stage_timing.py"] = @('--json-out','COUNT_ILA_TIMING_PASS')
+        }
+    } elseif ($Preset -eq 'selftest_dds') {
+        $ports = @()
+        $boards = @()
+        $udpPorts = @($p.Dds.HostPort)
+        $instruments = @($p.UxrIp)
+        $checks = @{$relayPath = @('--push-lo-truth','--lo-push-out','LO_PUSH_PASS','lo_quantized_delays_us')}
+    } elseif ($Preset -eq 'selftest_hrrp') {
+        $checks.Remove("$($p.MdRoot)\functions\md_zt_eval_measured_session.m")
+        $checks[$relayPath] += @('hrrp_tx_unix_ns','lo_tx_unix_ns','lo_ack_unix_ns')
+        $checks["$scripts\hrrp_ila_export.tcl"] = @('-ltx')
+        $checks["$scripts\hrrp_stage_timing.py"] = @('--out')
     }
     foreach ($file in $checks.Keys) {
         Write-Host "Check P1 interface $file $($checks[$file])"
@@ -196,8 +251,7 @@ function Invoke-Preflight {
         }
     }
     Write-Host "Get-NetIPAddress $($p.HostIp)/24 Preferred, Get-NetAdapter 10 Gbps, Get-NetIPInterface MTU >= 9000"
-    $ports = @($p.Count.Uart,$p.BiasCom,$p.Hrrp.Uart,$p.ForbiddenBiasCom)
-    Write-Host "Read-only Get-CimInstance Win32_SerialPort $ports"
+    if ($ports.Count) { Write-Host "Read-only Get-CimInstance Win32_SerialPort $ports" }
     if (!$DryRun) {
         $ip = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $p.HostIp
         $nic = Get-NetAdapter -InterfaceIndex $ip.InterfaceIndex
@@ -205,20 +259,21 @@ function Invoke-Preflight {
         if ($ip.AddressState -ne 'Preferred' -or $ip.PrefixLength -ne 24 -or $nic.Status -ne 'Up' -or
             $nic.TransmitLinkSpeed -lt 10000000000 -or $nic.ReceiveLinkSpeed -lt 10000000000 -or
             $net.NlMtu -lt 9000) { throw '10GbE check failed' }
-        $serial = @(Get-CimInstance Win32_SerialPort)
-        $serialIds = @($serial | ForEach-Object { $_.DeviceID })
-        foreach ($port in $ports) { if ($port -notin $serialIds) { throw "Missing $port" } }
+        if ($ports.Count) {
+            $serialIds = @(Get-CimInstance Win32_SerialPort | ForEach-Object { $_.DeviceID })
+            foreach ($port in $ports) { if ($port -notin $serialIds) { throw "Missing $port" } }
+        }
     }
-    Assert-FreePorts $allPorts
+    Assert-FreePorts $udpPorts
     if (!$SkipInstruments) {
-        foreach ($ip in $p.AwgIp,$p.UxrIp) {
+        foreach ($ip in $instruments) {
             Write-Host "Test-Connection $ip"
             if (!$DryRun -and !(Test-Connection -ComputerName $ip -Count 1 -Quiet)) { throw "Ping failed: $ip" }
         }
     }
-    if (!$SkipJtag) {
+    if (!$SkipJtag -and $boards.Count) {
         $out = Invoke-Tool $p.Xsct @('-eval','connect; jtag targets; exit')
-        foreach ($board in $p.Count,$p.Hrrp) {
+        foreach ($board in $boards) {
             $sn = $board.JtagSn + 'A'
             Write-Host "Check JTAG $sn"
             if (!$DryRun -and $out -notmatch $sn) { throw "Missing cable $sn" }
@@ -399,12 +454,28 @@ function Invoke-Capture {
 }
 
 function Invoke-Ila {
+    $board = $Target.ToLowerInvariant()
+    Assert-BenchArchiveSafe "$Session\ila"
     $base = "$Session\ila\ila_$stamp"
+    if ($board -eq 'count') { $base = "$Session\ila\count_ila_$stamp" }
     $opts = @{Csv="$base.csv"; TimeoutSec=$TimeoutSec; Immediate=$Immediate}
-    $argv = Get-BenchBoardArguments $p $cfg hrrp ila $opts
+    $argv = Get-BenchBoardArguments $p $cfg $board ila $opts
     $csv = "$($base)_timing.csv"
     if (!$DryRun) { [void][IO.Directory]::CreateDirectory("$Session\ila") }
     $null = Invoke-Tool $p.Vivado $argv "$logs\ila_$stamp.log"
+    if ($board -eq 'count') {
+        $json = "$Session\ila\count_ila_timing.json"
+        if ([IO.File]::Exists($json)) { $json = "$($base)_timing.json" }
+        $clock = ([double]$p.Count.IlaClockMHz).ToString('0.0###',[cultureinfo]::InvariantCulture)
+        $out = Invoke-Tool $p.Python @("$scripts\count_stage_timing.py",$opts.Csv,
+            '--clock-mhz',$clock,'--out',$csv,'--json-out',$json) "$logs\count_timing_$stamp.log"
+        if ($DryRun) { return }
+        if ($out -cnotmatch '\bCOUNT_ILA_TIMING_PASS\b' -or ![IO.File]::Exists($csv) -or
+            ![IO.File]::Exists($json)) { throw "Incomplete count ILA timing: $json" }
+        $timing = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($json))
+        if ($timing.samples -lt 1) { throw "No valid count ILA samples: $json" }
+        return
+    }
     $null = Invoke-Tool $p.Python @("$scripts\hrrp_stage_timing.py",$opts.Csv,'--out',$csv) "$logs\timing_$stamp.log"
     if ($DryRun) { Write-Host '33.2 ms budget minus processing start to MAC complete'; return }
     $rows = Import-Csv -LiteralPath $csv -Encoding UTF8 | Where-Object status -eq 'ok'
@@ -418,11 +489,45 @@ function Invoke-Ila {
     }
 }
 
+function Invoke-DdsPush {
+    $path = "$Session\lo_pushed_table.json"
+    if ([IO.File]::Exists($path)) { throw "Existing LO table: $path. Use a new session." }
+    Assert-FreePorts @($p.Dds.HostPort)
+    $argv = Get-BenchLoPushArguments $p $cfg $Session $TargetsJson $LoOffsetUs
+    $out = Invoke-Tool $p.Python $argv "$logs\dds_push_$stamp.log"
+    if ($DryRun) { return }
+    if ($out -cnotmatch '\bLO_PUSH_PASS\b') { throw "Missing LO_PUSH_PASS. Check $logs" }
+    $table = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path))
+    $count = if ($TargetsJson) { $truthConfig.targets.Count } else { 10 }
+    if ($table.lo_result -ne 0 -or $table.lo_mode -ne $cfg.RelayLoMode -or
+        $table.lo_active_targets -ne $count -or @($table.lo_quantized_delays_us).Count -lt $count) {
+        throw "LO push readback mismatch: $path"
+    }
+}
+
+function Invoke-LoEval {
+    $options = @{dsoIp=$p.UxrIp; sampleRateHz=$SampleRateGSa*1e9; captureDurationSec=$CaptureDurationMs/1000
+                 timebasePositionSec=$TimebaseDelayMs/1000; noPlots=[bool]$NoPlots}
+    if ($PushedTableJson) { $options.pushedTableJson = Get-BenchPath $PushedTableJson }
+    if ($CaptureMat) { $options.captureMatPath = Get-BenchPath $CaptureMat }
+    Invoke-MatlabEntry bench_lo_eval $options
+}
+
+function Invoke-LatencyEval {
+    $path = "$Session\latency_summary.json"
+    Write-Host "Get-BenchLatencySummary $Session -> $path"
+    if ($DryRun) { return }
+    Assert-BenchArchiveSafe $path
+    $summary = Get-BenchLatencySummary -Session $Session
+    Write-BenchText $path (ConvertTo-Json -InputObject $summary -Depth 20)
+    $summary
+}
+
 function Invoke-MatlabEntry {
     param([string]$Entry,[hashtable]$Options)
     $Options.mode = $cfg.Mode
     $Options.sessionDir = $Session
-    if ($TargetsJson -and $Entry -in 'bench_awg_tx','bench_eval_single_frame','bench_eval_md_zt') {
+    if ($TargetsJson -and $Entry -in 'bench_awg_tx','bench_eval_single_frame','bench_eval_md_zt','bench_uxr_capture','bench_lo_eval') {
         $Options.targetsJson = $TargetsJson
     }
     $argv = Get-BenchMatlabArguments $p $Session $Entry $Options -DryRun:$DryRun
@@ -432,7 +537,10 @@ function Invoke-MatlabEntry {
         if (!$DryRun) { Start-BenchManagedProcess $Session awg $p.Matlab $argv | Format-List }
         return
     }
-    $null = Invoke-Tool $p.Matlab $argv "$logs\$($Entry)_$stamp.log"
+    $out = Invoke-Tool $p.Matlab $argv "$logs\$($Entry)_$stamp.log"
+    if (!$DryRun -and $Entry -eq 'bench_lo_eval' -and $out -cnotmatch '\bLO_EVAL_PASS\b') {
+        throw "LO evaluation failed. Check $Session\lo_eval_*.json"
+    }
 }
 
 $Command = $Command.ToLowerInvariant()
@@ -448,13 +556,16 @@ $rvOptions = 'TargetsJson LoOffsetUs RangeOffsetM RvMatchGateM'
 $liveOptions = "$rvOptions NoRvError RvErrorInterval"
 $receiverOptions = 'Receiver SavePng NoIsarRender ViewerPhaseComp ComputeBackend'
 $allowed = @{
-    init='Tag TargetsJson TargetIndices'; preflight='SkipJtag SkipInstruments'; boot='Target SkipUartCheck BootSettleSec UartWatchSec'
-    bias='Com'; arm='Target RcmcRadius DelayUs Samples StatusOnly'; dds='ModelFile SilenceMs Subframes'
+    init='Tag TargetsJson TargetIndices'; preflight='SkipJtag SkipInstruments Preset'; boot='Target SkipUartCheck BootSettleSec UartWatchSec'
+    bias='Com'; arm='Target RcmcRadius DelayUs Samples StatusOnly'; dds='ModelFile SilenceMs Subframes CycleMode'
+    'dds-push'='TargetsJson LoOffsetUs'
+    'lo-eval'='TargetsJson SampleRateGSa CaptureDurationMs TimebaseDelayMs PushedTableJson CaptureMat NoPlots'
+    'eval-latency'=''
     dryrun="MaxFrames DtSec $liveOptions"
     'rv-error'="RvCsv JsonOut $rvOptions"
     'capture start'="$receiverOptions $liveOptions DtSec UseSchedule MaxCpiFrames MaxRvFrames CyclicPlayback EpochStepSec"
     'capture status'=''; 'capture logs'='Service Stream Tail Follow'; 'capture stop'='Service'
-    ila='TimeoutSec Immediate'; uxr='Channels Assess Waveform AllowWithoutRelay'
+    ila='Target TimeoutSec Immediate'; uxr='Channels Assess Waveform AllowWithoutRelay Process TargetsJson NoPlots'
     'eval-single'='BinIndex BinFile Waveform RcmcRadius PhaseComp NoPlots TargetsJson'
     awg='Waveform Background TargetsJson'
     'eval-md'='TargetIds TipGateBounds TipGateOffset HrrpFrameIds Epochs RcmcRadius LoOffsetUs NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
@@ -463,9 +574,32 @@ $allowed = @{
 if ($Command -eq 'awg' -and $Waveform -eq 'multiframe') {
     $allowed.awg += ' TargetModel Epochs ScheduleOnly BatchIndex FramesPerBatch FirstFrameId MaxBatchSamples'
 } elseif ($Waveform -eq 'multiframe') { throw 'Use -Waveform multiframe only with awg' }
+if ($Waveform -eq 'rv_rf') {
+    if ($Command -notin 'awg','uxr') { throw 'Use -Waveform rv_rf only with awg or uxr' }
+    $allowed.awg += ' ApplyMicroMotion'
+}
+if ($Command -eq 'ila') {
+    if (!$PSBoundParameters.ContainsKey('Target')) { $Target = 'hrrp' }
+    if ($Target -eq 'all') { throw 'Use ila -Target count or hrrp' }
+}
+if ($Command -eq 'preflight' -and $Preset) {
+    if ($Preset -notlike 'selftest_*') { throw 'preflight -Preset requires a selftest preset' }
+    if ($Preset -eq 'selftest_count') { $allowed.preflight += ' WithIla SkipAwg' }
+}
 if ($Command -eq 'run-preset') {
-    if (!$Preset) { throw 'Specify -Preset single_zxt4|single_rcs10|multiframe' }
-    if ($Preset -eq 'multiframe') {
+    if (!$Preset) { throw 'Specify -Preset. See help run-preset' }
+    $Preset = $Preset.ToLowerInvariant()
+    if ($Preset -like 'selftest_*') {
+        $allowed['run-preset'] = 'Preset Tag Yes TargetsJson TargetIndices NoPlots'
+        switch ($Preset) {
+            selftest_count { $allowed['run-preset'] += ' ColdBoot WithIla SkipAwg RvMatchGateM' }
+            selftest_dds { $allowed['run-preset'] += ' LoOffsetUs SampleRateGSa CaptureDurationMs TimebaseDelayMs' }
+            selftest_hrrp {
+                $allowed['run-preset'] += ' ColdBoot RcmcRadius DelayUs WaitTimeoutSec MaxCpiFrames CountSelfTestSession DdsSelfTestSession SkipPrereqCheck LoOffsetUs RangeOffsetM RvMatchGateM'
+                if (!$PSBoundParameters.ContainsKey('MaxCpiFrames')) { $MaxCpiFrames = 20 }
+            }
+        }
+    } elseif ($Preset -eq 'multiframe') {
         $allowed['run-preset'] += ' CyclicPlayback'
         if ($CyclicPlayback) {
             $allowed['run-preset'] += ' MaxCpiFrames EpochStepSec ExpectedCycleLength CyclicStrategy'
@@ -476,7 +610,9 @@ if ($Command -eq 'run-preset') {
         $allowed['run-preset'] += ' MaxCpiFrames WithIla WithUxr'
         if (!$PSBoundParameters.ContainsKey('MaxCpiFrames')) { $MaxCpiFrames = 20 }
     }
-    if (($Preset -ne 'multiframe' -or $CyclicPlayback) -and !$MaxCpiFrames) { throw 'MaxCpiFrames must be positive for a preset' }
+    if (($Preset -notin 'multiframe','selftest_count','selftest_dds' -or $CyclicPlayback) -and !$MaxCpiFrames) {
+        throw 'MaxCpiFrames must be positive for a preset'
+    }
 }
 $key = if ($Command -eq 'capture') { "capture $SubCommand" } else { $Command }
 $valid = ('Command SubCommand Profile SessionRoot Session Mode DryRun Verbose Debug ErrorAction ' + $allowed[$key]) -split ' '
@@ -505,7 +641,8 @@ if ($Command -notin 'init','preflight','bias','run-preset') {
         if (!$Mode) { $Mode = $meta.mode }
         if ($Mode -ne $meta.mode) { throw 'Mode conflicts with session. Use init for a new mode.' }
     }
-    if ($key -in 'awg','dryrun','rv-error','capture start','eval-single','eval-md') {
+    if ($key -in 'awg','dryrun','rv-error','capture start','eval-single','eval-md','dds-push','lo-eval' -or
+        ($key -eq 'uxr' -and ($Process -ne 'none' -or $TargetsJson))) {
         $archived = "$Session\targets_truth.json"
         if ($TargetsJson) { $TargetsJson = Get-BenchPath $TargetsJson }
         elseif ([IO.File]::Exists($archived) -or ($meta -and $meta.PSObject.Properties['targets_truth'])) {
@@ -513,7 +650,7 @@ if ($Command -notin 'init','preflight','bias','run-preset') {
         }
         # A preset preview models init without creating the session on disk.
         if ($TargetsJson -and !($DryRun -and $TargetsJson -eq $archived -and ![IO.Directory]::Exists($Session))) {
-            $null = Resolve-BenchTargetsConfig -TargetsJson $TargetsJson
+            $truthConfig = Resolve-BenchTargetsConfig -TargetsJson $TargetsJson
         }
     }
     if ($key -notin 'capture status','capture logs','capture stop') {
@@ -535,13 +672,19 @@ if (!$PSBoundParameters.ContainsKey('LoOffsetUs')) { $LoOffsetUs = $p.LoOffsetUs
 if (!$PSBoundParameters.ContainsKey('RangeOffsetM')) { $RangeOffsetM = $p.RangeOffsetM }
 if (!$PSBoundParameters.ContainsKey('SilenceMs')) { $SilenceMs = $p.SilenceMs }
 if (!$PSBoundParameters.ContainsKey('Subframes')) { $Subframes = $p.Subframes }
+if ($Command -eq 'lo-eval' -or $Preset -eq 'selftest_dds') {
+    if (!$PSBoundParameters.ContainsKey('SampleRateGSa')) { $SampleRateGSa = $p.LoSampleRateGSa }
+    if (!$PSBoundParameters.ContainsKey('CaptureDurationMs')) { $CaptureDurationMs = $p.LoCaptureDurationMs }
+    if (!$PSBoundParameters.ContainsKey('TimebaseDelayMs')) { $TimebaseDelayMs = $p.LoTimebaseDelayMs }
+    if ($CaptureDurationMs -le 0) { throw 'CaptureDurationMs must be positive' }
+}
 if (!$PSBoundParameters.ContainsKey('RcmcRadius')) {
     $RcmcRadius = $cfg.DefaultRcmcRadius
     if ($meta -and $Mode -eq $meta.mode -and $meta.PSObject.Properties['rcmcRadius']) { $RcmcRadius = $meta.rcmcRadius }
 } elseif ($Command -eq 'arm' -and !$cfg.PassRcmcRadius) {
     throw 'arm -RcmcRadius is not supported in Mode B. Omit -RcmcRadius for this board.'
 }
-foreach ($number in $RangeOffsetM,$LoOffsetUs,$DtSec,$SilenceMs,$TipGateOffset,$MaxBatchSamples,$RvMatchGateM,$EpochStepSec,$CyclicEpochStepSec) {
+foreach ($number in $RangeOffsetM,$LoOffsetUs,$DtSec,$SilenceMs,$TipGateOffset,$MaxBatchSamples,$RvMatchGateM,$EpochStepSec,$CyclicEpochStepSec,$CaptureDurationMs,$TimebaseDelayMs) {
     if ([double]::IsNaN($number) -or [double]::IsInfinity($number)) { throw 'Non-finite input' }
 }
 if ($RvMatchGateM -lt 0) { throw 'RvMatchGateM must be nonnegative' }
@@ -602,14 +745,25 @@ switch ($Command) {
     }
     dds {
         $ticks = [Math]::Floor($SilenceMs*400000 + 0.5)
-        if ($ticks -lt 1 -or $ticks -gt 16777215) { throw 'SilenceMs out of range' }
+        if ($CycleMode -eq 'single') {
+            if ($PSBoundParameters.ContainsKey('Subframes') -or ($PSBoundParameters.ContainsKey('SilenceMs') -and $SilenceMs -ne 0)) {
+                throw 'Single burst requires zero silence and no Subframes option'
+            }
+            $SilenceMs = 0
+        } elseif ($ticks -lt 1 -or $ticks -gt 16777215) { throw 'SilenceMs out of range' }
         if (!$ModelFile) { $ModelFile = $p.DefaultModelFile }
         if ($ModelFile -ne 'unity' -and ![IO.Path]::IsPathRooted($ModelFile)) { $ModelFile = "$($p.DdsRoot)\$ModelFile" }
         Assert-FreePorts @($p.Dds.HostPort)
         Write-Host 'Pause AWG B12 trigger before DDS setup.'
-        Invoke-MatlabEntry bench_config_dds @{modelFile=$ModelFile; localAddress=$p.HostIp; boardAddress=$p.Dds.Ip
-            cycleMethod=$cfg.DdsCycleMethod; silenceMs=$SilenceMs; subframes=$Subframes}
+        $options = @{modelFile=$ModelFile; localAddress=$p.HostIp; boardAddress=$p.Dds.Ip
+            silenceMs=$SilenceMs; subframes=$Subframes}
+        if ($CycleMode) { $options.cycleMode = $CycleMode.ToLowerInvariant() }
+        else { $options.cycleMethod = $cfg.DdsCycleMethod }
+        Invoke-MatlabEntry bench_config_dds $options
     }
+    dds-push { Invoke-DdsPush }
+    lo-eval { Invoke-LoEval }
+    eval-latency { Invoke-LatencyEval }
     dryrun {
         Assert-FreePorts $allPorts
         $dir = "$Session\dryrun_$stamp"
@@ -628,6 +782,7 @@ switch ($Command) {
     capture { Invoke-Capture }
     awg {
         $options = @{waveform=$Waveform.ToLowerInvariant(); ipAddress=$p.AwgIp}
+        if ($Waveform -eq 'rv_rf') { $options.applyMicroMotion = [bool]$ApplyMicroMotion }
         if ($Waveform -eq 'multiframe') {
             if (!$Epochs) { $Epochs = '0:0.2:2.0' }
             $times = @(ConvertTo-BenchEpochs $Epochs -Multi)
@@ -685,7 +840,8 @@ switch ($Command) {
             $running = Get-BenchManagedProcesses $Session relay | Where-Object state -eq 'running'
             if (!$running -and (!$DryRun -or [IO.Directory]::Exists($Session))) { throw 'No running relay. Use -AllowWithoutRelay for standalone capture.' }
         }
-        Invoke-MatlabEntry bench_uxr_capture @{channels=$Channels; doAssess=[bool]$Assess; waveform=$Waveform; ipAddress=$p.UxrIp}
+        Invoke-MatlabEntry bench_uxr_capture @{channels=$Channels; doAssess=[bool]$Assess; waveform=$Waveform
+            processMode=$Process.ToLowerInvariant(); noPlots=[bool]$NoPlots; ipAddress=$p.UxrIp}
     }
     eval-single {
         if ($BinFile -and $PSBoundParameters.ContainsKey('BinIndex')) { throw 'Use BinFile or BinIndex' }

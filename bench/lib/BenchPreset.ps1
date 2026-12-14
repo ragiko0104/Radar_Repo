@@ -6,7 +6,8 @@ function Invoke-PresetStep {
     if ($Action) { $call.SubCommand = $Action; $title += " $Action" }
     if ($Name -eq 'init') { $call.SessionRoot = $SessionRoot }
     else { $call.Session = $presetSession }
-    if ($Name -in 'awg','dryrun','eval-single','eval-md' -or ($Name -eq 'capture' -and $Action -eq 'start')) {
+    if ($Name -in 'awg','dryrun','eval-single','eval-md','dds-push','lo-eval' -or
+        ($Name -eq 'uxr' -and $Params['Process']) -or ($Name -eq 'capture' -and $Action -eq 'start')) {
         $Params.TargetsJson = "$presetSession\targets_truth.json"
     }
     $parts = foreach ($key in $Params.Keys) {
@@ -66,14 +67,159 @@ function Wait-PresetCapture {
     throw "Capture timeout after $WaitTimeoutSec s, batch=$Batch, required CPI=$CpiCount. Check $presetSession"
 }
 
+function Confirm-SelfTestPrerequisites {
+    if ($SkipPrereqCheck) { Write-Host 'SKIP selftest_count / selftest_dds prerequisite checks'; return }
+    $prior = [ordered]@{selftest_count=$CountSelfTestSession; selftest_dds=$DdsSelfTestSession}
+    foreach ($name in $prior.Keys) {
+        if (!$prior[$name]) {
+            Confirm-PresetStep "$name has already passed. Verify the previous session before continuing."
+            continue
+        }
+        $path = "$(Get-BenchPath $prior[$name])\$($name)_result.json"
+        Write-Host "CHECK $path passed=true"
+        if (![IO.File]::Exists($path)) { throw "Missing prerequisite: $path" }
+        $previous = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path))
+        if ($previous -isnot [pscustomobject] -or !$previous.PSObject.Properties['passed'] -or
+            $previous.passed -isnot [bool] -or !$previous.passed) { throw "Prerequisite failed: $path" }
+    }
+}
+
+function Read-SelfTestReport {
+    param([string]$Directory, [string]$Pattern)
+    # Each self-test owns a fresh session. Reject ambiguous results.
+    $files = @(Get-ChildItem -LiteralPath $Directory -File -Filter $Pattern)
+    if ($files.Count -ne 1) { throw "Expected one $Pattern in $Directory" }
+    ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($files[0].FullName))
+}
+
+function Invoke-CountSelfTest {
+    Write-Host 'Keep B12 isolated from the 1.2 ms RV frame sync. Use the RV IF tap on UXR CH3.'
+    if ($ColdBoot) { Invoke-PresetStep boot @{Target='count'} }
+    Invoke-PresetStep arm @{Target='count'}
+    if (!$SkipAwg) { Invoke-PresetStep awg @{Waveform='rv_rf'} }
+    Invoke-PresetStep uxr @{Channels='CH3'; Waveform='rv_rf'; Process='rv'; AllowWithoutRelay=$true; NoPlots=[bool]$NoPlots}
+    $smoke = Invoke-PresetStep dryrun @{MaxFrames=10; RvMatchGateM=$RvMatchGateM}
+    if ($WithIla) { Invoke-PresetStep ila @{Target='count'} }
+    if ($DryRun) { return }
+    $testResult.uxr = (Read-SelfTestReport "$presetSession\uxr" 'uxr_*.json').processing.rv
+    $dir = @(Get-ChildItem -LiteralPath $presetSession -Directory -Filter 'dryrun_*')
+    if ($dir.Count -ne 1) { throw 'Expected one dryrun directory' }
+    $testResult.rv = Read-SelfTestReport $dir[0].FullName 'rv_error_summary.json'
+    if ($WithIla) { $testResult.ila = Read-SelfTestReport "$presetSession\ila" 'count_ila_timing.json' }
+    $rv = $testResult.rv
+    $scope = $testResult.uxr
+    if (!$smoke.Passed -or $rv.frame_count -ne 10 -or $rv.full_detect_frames -ne 10 -or
+        $rv.expected_targets_per_frame -ne $expectedCount -or $rv.full_detect_rate -ne 1 -or
+        $rv.skipped_frame_ids -ne 0 -or $rv.frame_dt_ms.count -ne 9 -or $rv.proc_latency_us.count -ne 10) {
+        throw "Incomplete RV detection or timing. Check $($dir[0].FullName)\rv_error_summary.json"
+    }
+    if ($scope.expectedCount -ne $expectedCount -or $scope.detectedCount -ne $expectedCount -or
+        $scope.matchedCount -ne $expectedCount) { throw 'CH3 RV target mismatch' }
+}
+
+function Invoke-DdsSelfTest {
+    Confirm-PresetStep '.1 SD BOOT.BIN ready, B12 paused, combined RF connected via attenuator to UXR CH1'
+    Invoke-PresetStep dds
+    Invoke-PresetStep dds-push @{LoOffsetUs=$LoOffsetUs}
+    Confirm-PresetStep 'External B12 / AWG CH3 trigger ready at 33.2 ms frame period, UXR CH2 negative edge at 0.4 V'
+    $table = "$presetSession\lo_pushed_table.json"
+    $testResult.pushedTableJson = $table
+    try {
+        Invoke-PresetStep lo-eval @{SampleRateGSa=$SampleRateGSa; CaptureDurationMs=$CaptureDurationMs
+            TimebaseDelayMs=$TimebaseDelayMs; PushedTableJson=$table; NoPlots=[bool]$NoPlots}
+    } finally {
+        # LO_EVAL_FAIL also writes measurements. Keep them in the failed self-test.
+        if (!$DryRun -and [IO.Directory]::GetFiles($presetSession,'lo_eval_*.json').Length) {
+            $testResult.lo = Read-SelfTestReport $presetSession 'lo_eval_*.json'
+        }
+    }
+    if ($DryRun) { return }
+    $lo = $testResult['lo']
+    if (!$lo) { throw 'Missing lo_eval_*.json' }
+    if ($lo.passed -isnot [bool] -or !$lo.passed -or $lo.expectedCount -ne $expectedCount -or
+        $lo.matchedCount -ne $expectedCount -or $lo.missingCount -or $lo.extraCount) {
+        throw 'Incomplete LO match or delay out of tolerance'
+    }
+}
+
+function Invoke-HrrpSelfTest {
+    Confirm-PresetStep '.1 SD ready, LO restored to mixer, CH1 on beat tap, .2 COM23 bias manual, AWG B12 paused'
+    if ($ColdBoot) { Invoke-PresetStep boot }
+    $arm = @{DelayUs=$DelayUs}
+    if ($cfg.PassRcmcRadius) { $arm.RcmcRadius = $RcmcRadius }
+    Invoke-PresetStep arm $arm
+    Invoke-PresetStep dds
+    Invoke-PresetStep awg @{Waveform='zxt4'}
+    $offsets = @{LoOffsetUs=$LoOffsetUs; RangeOffsetM=$RangeOffsetM; RvMatchGateM=$RvMatchGateM}
+    $null = Invoke-PresetStep dryrun ($offsets + @{MaxFrames=3})
+    Invoke-PresetStep capture ($offsets + @{MaxCpiFrames=$MaxCpiFrames}) start
+    try {
+        Wait-PresetCapture -CpiCount $MaxCpiFrames
+        Invoke-PresetStep uxr @{Channels='CH1'; Process='isar'; NoPlots=[bool]$NoPlots}
+        Invoke-PresetStep ila @{Target='hrrp'}
+    } finally {
+        Invoke-PresetStep capture @{} stop
+    }
+    Invoke-PresetStep eval-single @{Waveform='zxt4'; RcmcRadius=$RcmcRadius; NoPlots=[bool]$NoPlots}
+    $latency = Invoke-PresetStep eval-latency
+    if ($DryRun) { return }
+    $testResult.capture = Get-BenchCaptureStats $presetSession
+    $testResult.uxr = (Read-SelfTestReport "$presetSession\uxr" 'uxr_*.json').processing.isar
+    $eval = Read-SelfTestReport "$presetSession\eval_single" 'eval_*.json'
+    $testResult.metrics = $eval.metrics
+    $testResult.latencyJson = "$presetSession\latency_summary.json"
+    if ($testResult.capture.lo_error -or $testResult.capture.complete_cpi -lt $MaxCpiFrames -or
+        $testResult.uxr.targetCount -ne $expectedCount -or $testResult.uxr.validCount -ne $expectedCount -or
+        $eval.targetCount -ne $expectedCount -or @($eval.metrics).Count -ne $expectedCount) {
+        throw 'Incomplete CPI, LO, CH1 ISAR or NCC results'
+    }
+    foreach ($metric in $eval.metrics) {
+        if ($null -eq $metric.ncc -or !($metric.ncc -ge -1 -and $metric.ncc -le 1)) { throw 'Invalid NCC' }
+    }
+    $stage = 'processing start to MAC complete'
+    if (!$latency.proc_latency_us.count -or !$latency.host.rx_to_hrrp_tx_us.count -or
+        !$latency.host.rx_to_lo_tx_us.count -or !$latency.host.lo_tx_to_ack_us.count -or
+        !$latency.host.rx_to_lo_ack_us.count -or $latency.hrrp.count -lt $MaxCpiFrames -or
+        !$latency.ila.hrrp_ms.Contains($stage) -or
+        $latency.ila.hrrp_ms[$stage].max -gt 33.2) { throw 'Incomplete latency data or HRRP over 33.2 ms' }
+}
+
+function Invoke-BenchSelfTest {
+    $path = "$presetSession\$($Preset)_result.json"
+    $testResult = [ordered]@{preset=$Preset; mode=$cfg.Mode; session=$presetSession; passed=$false}
+    try {
+        if (!$DryRun) {
+            $expectedCount = (Read-BenchSessionMeta $presetSession).target_count
+            $testResult.expectedCount = $expectedCount
+        }
+        $checks = @{Preset=$Preset}
+        if ($Preset -eq 'selftest_count') { $checks += @{WithIla=[bool]$WithIla; SkipAwg=[bool]$SkipAwg} }
+        Invoke-PresetStep preflight $checks
+        switch ($Preset) {
+            selftest_count { Invoke-CountSelfTest }
+            selftest_dds   { Invoke-DdsSelfTest }
+            selftest_hrrp  { Invoke-HrrpSelfTest }
+        }
+        $testResult.passed = $true
+    } catch {
+        $testResult.error = $_.Exception.Message
+        throw
+    } finally {
+        if (!$DryRun) { Write-BenchText $path (ConvertTo-Json -InputObject $testResult -Depth 20) }
+        Write-Host "RESULT $path"
+    }
+    if (!$DryRun) { Write-Host "$Preset PASS" }
+}
+
 function Invoke-BenchPreset {
     param([string]$PresetCli)
+    if ($Preset -eq 'selftest_hrrp') { Confirm-SelfTestPrerequisites }
     $multi = $Preset -eq 'multiframe'
     $scheduled = $multi -and !$CyclicPlayback
     if ($scheduled) {
         if (!$Epochs) { $Epochs = '0:0.2:2.0' }
         $epochCount = @(ConvertTo-BenchEpochs $Epochs -Multi).Count
-    } elseif (!$multi) { $model = $Preset.Substring(7).ToLowerInvariant() }
+    } elseif ($Preset -like 'single_*') { $model = $Preset.Substring(7).ToLowerInvariant() }
     $initParams = @{}
     if ($Tag) { $initParams.Tag = $Tag }
     if ($TargetIndices) { $initParams.TargetIndices = $TargetIndices }
@@ -82,6 +228,7 @@ function Invoke-BenchPreset {
     if ($init -notmatch '^SESSION=(.+)$') { throw 'Missing session from init' }
     $presetSession = $Matches[1]
     Write-Host $init
+    if ($Preset -like 'selftest_*') { Invoke-BenchSelfTest; return }
     Invoke-PresetStep preflight
     Confirm-PresetStep '.1 SD BOOT.BIN ready, .2 COM23 bias set manually, AWG B12 paused for DDS'
     if ($ColdBoot) { Invoke-PresetStep boot }

@@ -1,5 +1,5 @@
 function result = bench_uxr_capture(cfg)
-%BENCH_UXR_CAPTURE 按顺序采集 UXR 通道，保存原始波形及可选脉冲统计。
+%BENCH_UXR_CAPTURE 采集 UXR 通道，按需评估脉冲、测量距速和生成 ISAR 图像。
 %
 % 功能说明：
 %   CH2 负沿 0.4 V 触发，CH1 采 33.3 ms，CH3 采 1.3 ms，均为 200 MSa/s。
@@ -10,11 +10,15 @@ function result = bench_uxr_capture(cfg)
 %   cfg - JSON 路径或标量 struct。sessionDir 为会话目录，channels 默认
 %         ["CH1","CH3"]，doAssess 默认 false，ipAddress 默认 192.168.1.100。
 %         mockWaveforms 可按通道名提供电压向量 (V) 或驱动的模拟波形结构。
-%         mode 和 waveform 为记录标签，默认 A 和 zxt4。
+%         processMode 默认 none，可选 rv（CH3）、isar（CH1）或 both。
+%         targetsJson 为可选真值路径，默认 10 目标。mode 默认 A，可选 B；
+%         waveform 默认 zxt4，可选 rcs10、rv_rf。noPlots 默认 false。
 %
 % 输出参数：
 %   result - 标量 struct，含通道记录、MAT 路径和 JSON 摘要路径。
 %            assessment 中 snrDb 为逐段估计值 (dB)，覆盖不足的段标记为空值。
+%            processing.rv 统计匹配率及未校准距速误差 (m、m/s)；
+%            processing.isar 含逐目标质量指标及可选预览图路径。
 
 if ~isstruct(cfg)
     mustBeTextScalar(cfg);
@@ -27,14 +31,24 @@ if ~isfield(cfg,'doAssess'), cfg.doAssess = false; end
 if ~isfield(cfg,'ipAddress'), cfg.ipAddress = '192.168.1.100'; end
 if ~isfield(cfg,'mode'), cfg.mode = 'A'; end
 if ~isfield(cfg,'waveform'), cfg.waveform = 'zxt4'; end
+if ~isfield(cfg,'processMode'), cfg.processMode = 'none'; end
+if ~isfield(cfg,'noPlots'), cfg.noPlots = false; end
 channels = upper(strip(string(cfg.channels)));
 if isscalar(channels), channels = strip(split(channels,',')); end
 mustBeMember(channels,["CH1","CH3"]);
 assert(~isempty(channels) && numel(unique(channels)) == numel(channels), ...
     'bench:Channels','通道列表为空或重复。');
 validateattributes(cfg.doAssess,{'logical','numeric'},{'scalar','binary'});
+validateattributes(cfg.noPlots,{'logical','numeric'},{'scalar','binary'});
+mustBeTextScalar(cfg.mode);
+mustBeTextScalar(cfg.waveform);
+mustBeTextScalar(cfg.processMode);
 mustBeMember(upper(string(cfg.mode)),["A","B"]);
-mustBeMember(lower(string(cfg.waveform)),["zxt4","rcs10"]);
+mustBeMember(lower(string(cfg.waveform)),["zxt4","rcs10","rv_rf"]);
+processMode = lower(string(cfg.processMode));
+mustBeMember(processMode,["none","rv","isar","both"]);
+doRv = ismember(processMode,["rv","both"]) && any(channels == "CH3");
+doIsar = ismember(processMode,["isar","both"]) && any(channels == "CH1");
 
 h = hil_default_config();
 h.simCfg = rv_isar_default_config();
@@ -42,10 +56,36 @@ h.simCfg.isar.bodyRotationMode = "coneSpin";
 h.tx.waveformType = "composite_rf";
 h.dso.ipAddress = string(cfg.ipAddress);
 h.dso.sampleRateHz = 200e6;
+h.dso.timebasePositionSec = 0;
 h.dso.triggerSource = "CHAN2";
 h.dso.triggerSlope = "NEG";
 h.dso.triggerLevelV = 0.4;
 h.dso.useMock = isfield(cfg,'mockWaveforms');
+processing = struct();
+if doRv || doIsar
+    [h.simCfg,truth] = bench_apply_targets_config(h.simCfg,cfg);
+    h.simCfg.switches.runMode = processMode;
+    if doIsar
+        p = h.simCfg.isar.postprocess;
+        p.timeWindowMode = "MOVING_PULSE";
+        if strcmpi(cfg.mode,'A')
+            p.loTrackingMode = "MOVING_QUANTIZED_400MHZ";
+            p.cropWindowMode = "FIXED_FIRST_PULSE";
+            p.rcmcSearchRadiusBins = 250;
+        else
+            p.loTrackingMode = "FIXED_FIRST_PULSE";
+            p.cropWindowMode = "MOVING_VELOCITY";
+            p.rcmcSearchRadiusBins = 80;
+        end
+        if strcmpi(cfg.waveform,'rcs10')
+            h.simCfg.scatterer.modelTypes = "rcs_cone";
+            h.simCfg.scatterer.overrides.initialAttitudeYprRad = [-3*pi/4,pi/2,0];
+            p.phaseCompensationMode = "MODEL_CA";
+        end
+        h.simCfg.isar.postprocess = p;
+    end
+    scene = rv_isar_build_scene(h.simCfg);
+end
 outDir = fullfile(string(cfg.sessionDir),"uxr");
 if ~isfolder(outDir), mkdir(outDir); end
 [~,key] = fileparts(tempname(outDir));
@@ -81,8 +121,14 @@ for k = 1:numel(channels)
         fprintf('%s %d/%d segments >= 25 dB, min SNR %.2f dB\n', ...
             channel,a.complete,a.expected,a.minSnrDb);
     end
+    if doRv && channel == "CH3"
+        processing.rv = process_rv(capture,scene,h);
+    elseif doIsar && channel == "CH1"
+        processing.isar = process_isar(capture,scene,h,truth.targets,stem,cfg.noPlots);
+    end
 end
 result = struct('mode',cfg.mode,'waveform',cfg.waveform,'channels',records, ...
+    'processMode',processMode,'processing',processing, ...
     'triggerSource',h.dso.triggerSource,'triggerSlope',h.dso.triggerSlope, ...
     'triggerLevelV',h.dso.triggerLevelV,'jsonPath',stem + ".json");
 [fid,msg] = fopen(result.jsonPath,'w','n','UTF-8');
@@ -95,10 +141,57 @@ end
 function capture = capture_one(h,wave,matPath)
 conn = hil_dso_connect(h,wave);
 release = onCleanup(@() conn.close());
-% 驱动仅在自动时长下设置左触发点。显式时长也需要从触发时刻采满一帧。
-conn.writeLine(':TIMebase:REFerence LEFT');
-conn.writeLine(':TIMebase:POSition 0');
 capture = hil_dso_capture(conn,h,struct('saveMatPath',matPath));
+end
+
+function summary = process_rv(capture,scene,h)
+%PROCESS_RV 评估 CH3 六段回波。
+% 功能说明：只对已匹配目标统计原始误差，无匹配时均值和 RMS 为 NaN。
+% 输入参数：capture、scene、h 分别为标量采集、场景及 HIL 结构体。
+% 输出参数：summary 为含检测数、匹配率和距速误差 (m、m/s) 的标量结构体。
+rv = hil_process_rv_capture(capture,scene,h,struct('useTimeOrigin',true));
+[detail,rows] = assess_rv_measurement(rv);
+dr = rows.RawRangeM - rows.TruthRangeM;
+dv = rows.RawVelocityMps - rows.TruthVelocityMps;
+summary = struct('expectedCount',height(rows),'detectedCount',detail.matchedCount+detail.falseEstimateCount, ...
+    'matchedCount',detail.matchedCount,'missedTargetCount',detail.missedTargetCount, ...
+    'falseEstimateCount',detail.falseEstimateCount,'matchRate',detail.matchedCount/height(rows), ...
+    'rangeMeanErrM',mean(dr,'omitnan'),'rangeRmsErrM',sqrt(mean(dr.^2,'omitnan')), ...
+    'velocityMeanErrMps',mean(dv,'omitnan'),'velocityRmsErrMps',sqrt(mean(dv.^2,'omitnan')), ...
+    'paddedSamples',rv.hilPreprocess.paddedSamples);
+fprintf('UXR RV matched %d/%d, RMS %.4f m, %.4f m/s\n',summary.matchedCount, ...
+    summary.expectedCount,summary.rangeRmsErrM,summary.velocityRmsErrMps);
+end
+
+function summary = process_isar(capture,scene,h,targets,stem,noPlots)
+%PROCESS_ISAR 从 CH1 复合帧截取拍频段并成像。
+% 功能说明：与发射端共用历元和段偏移，逐目标评估图像并可选绘制预览。
+% 输入参数：capture、scene、h 为标量结构体，targets 为 N 个真值，stem 为
+%           输出文件名前缀，noPlots 为是否关闭绘图的逻辑标量。
+% 输出参数：summary 为含 N 个图像质量指标和预览图路径的标量结构体。
+[plan,source] = hil_plan_waveforms(scene,h);
+offsetSec = plan.rvDurationSec + h.tx.rvIsarGapSec;
+isarScene = source.atEpoch("isar",offsetSec);
+p = isarScene.isarSettings;
+if p.phaseCompensationMode == "MODEL_CA"
+    isarScene.cfgISAR.priorAccelerationMps2 = isarScene.truth.a_radial;
+end
+opts = struct('useTimeOrigin',true,'segmentOffsetSec',offsetSec);
+isar = hil_process_isar_capture(capture,isarScene,[],h,opts);
+metrics = assess_isar_image(isar);
+[metrics.targetId] = targets.id;
+pngPaths = strings(0,1);
+if ~noPlots
+    fig = plot_isar_images(isar,struct('visible','off'));
+    cleanup = onCleanup(@() close(fig));
+    pngPaths(1,1) = stem + "_isar.png";
+    exportgraphics(fig,pngPaths(1),'Resolution',150);
+end
+summary = struct('targetCount',numel(metrics),'validCount',nnz([metrics.valid]), ...
+    'metrics',metrics,'pngPaths',pngPaths,'segmentOffsetSec',offsetSec, ...
+    'loTrackingMode',p.loTrackingMode,'cropWindowMode',p.cropWindowMode, ...
+    'rcmcRadius',p.rcmcSearchRadiusBins,'paddedSamples',isar.hilPreprocess.paddedSamples);
+fprintf('UXR ISAR valid %d/%d\n',summary.validCount,summary.targetCount);
 end
 
 function a = assess_segments(capture)
