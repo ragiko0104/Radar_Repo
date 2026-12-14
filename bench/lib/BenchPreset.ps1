@@ -45,7 +45,20 @@ function Wait-PresetCapture {
         } else {
             $stats = Get-BenchCaptureStats $presetSession
             if ($stats.lo_error) { throw "LO error. Check $presetSession\frame_manifest.jsonl" }
-            if ($stats.complete_cpi -ge $CpiCount) { $stats | Format-List | Out-Host; return }
+            if ($stats.complete_cpi -ge $CpiCount) {
+                $stats | Format-List | Out-Host
+                # The final CPI can reach disk before the viewer finishes its PNG.
+                if ($active -contains 'receiver' -and $Receiver -eq 'viewer' -and
+                    ($SavePng -or $MaxCpiFrames -gt 0)) {
+                    $grace = [Diagnostics.Stopwatch]::StartNew()
+                    while (Get-BenchManagedProcesses $presetSession receiver | Where-Object state -eq 'running') {
+                        $remainingMs = 8000 - $grace.ElapsedMilliseconds
+                        if ($remainingMs -le 0) { break }
+                        Start-Sleep -Milliseconds ([Math]::Min(200,$remainingMs))
+                    }
+                }
+                return
+            }
         }
         if ($active -notcontains 'receiver') { throw "Receiver exited before completion. Check $presetSession\logs" }
         Start-Sleep -Milliseconds 250
@@ -72,7 +85,9 @@ function Invoke-BenchPreset {
     Invoke-PresetStep preflight
     Confirm-PresetStep '.1 SD BOOT.BIN ready, .2 COM23 bias set manually, AWG B12 paused for DDS'
     if ($ColdBoot) { Invoke-PresetStep boot }
-    Invoke-PresetStep arm @{DelayUs=$DelayUs; RcmcRadius=$RcmcRadius}
+    $arm = @{DelayUs=$DelayUs}
+    if ($cfg.PassRcmcRadius) { $arm.RcmcRadius = $RcmcRadius }
+    Invoke-PresetStep arm $arm
     Invoke-PresetStep dds
     if (!$multi -and !$SkipAwg) { Invoke-PresetStep awg @{Waveform=$model} }
     if ($scheduled -or ($SkipAwg -and !$multi)) { Write-Host 'Supply three RV triggers for dryrun. For multiframe stop after the third.' }

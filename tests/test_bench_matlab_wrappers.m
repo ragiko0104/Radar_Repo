@@ -83,6 +83,14 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyError(@() bench_apply_targets_config(sim,struct('customTargets',row)),'bench:TargetRange');
         end
 
+        function test_targets_json_utf8_bom(tc)
+            file = fullfile(tc.folder,'targets_bom.json');
+            write_text(file,[char(65279) '{"targets":[{"R0_m":1234,"v_Mach":0.25}]}']);
+            custom = bench_apply_targets_config(rv_isar_default_config(),struct('targetsJson',file));
+            tc.verifyEqual(custom.targets.R0,1234);
+            tc.verifyEqual(custom.targets.v_Mach,0.25);
+        end
+
         function test_awg_custom_mock(tc)
             file = fullfile(tc.folder,'targets_truth.json');
             rows = struct('R0_m',{10000,20000},'v_radial_mps',{500,-100},'a_radial_mps2',{-5,4});
@@ -165,12 +173,27 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             saved = jsondecode(original);
             tc.verifyEqual(saved.summary(1).selectedMode,'H2');
             second = bench_eval_md_zt(struct('sessionDir',tc.folder,'evalFcn',@mock_md));
+            tc.verifyEqual(second.options.loOffsetUs,[]);
             tc.verifyNotEqual(first.jsonPath,second.jsonPath);
             tc.verifyNotEqual(first.csvPath,second.csvPath);
             tc.verifyEqual(fileread(first.jsonPath),original);
             tc.verifyEqual(numel(dir(fullfile(tc.folder,'eval_md','eval_md_*.csv'))),2);
             cfg.hrrpFrameIds = 41:48;
             tc.verifyError(@() bench_eval_md_zt(cfg),'bench:FrameCount');
+        end
+
+        function test_md_full_search_and_lo_offset(tc)
+            cfg = struct('sessionDir',tc.folder,'evalFcn',@mock_md, ...
+                'tipGateSearchBoundsM',[],'LoOffsetUs',-0.095);
+            out = bench_eval_md_zt(cfg);
+            tc.verifyEqual(out.options.tipGateSearchBoundsM,[]);
+            tc.verifyEqual(out.options.loOffsetUs,-0.095);
+            cfg = rmfield(cfg,'LoOffsetUs');
+            cfg.loOffsetUs = 0;
+            out = bench_eval_md_zt(cfg);
+            tc.verifyEqual(out.options.loOffsetUs,0);
+            cfg.loOffsetUs = NaN;
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedFinite');
         end
 
         function test_md_cyclic_auto(tc)
@@ -239,6 +262,9 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyGreaterThan(first.channels(1).assessment.minSnrDb,25);
             tc.verifyEqual([first.channels.durationSec],[0.0332 0.0012],'AbsTol',1e-12);
             data = load(first.channels(1).matPath,'capture');
+            tc.verifyTrue(any(data.capture.scpiLog == ":TIMebase:RANGe 0.0333"));
+            rvData = load(first.channels(2).matPath,'capture');
+            tc.verifyTrue(any(rvData.capture.scpiLog == ":TIMebase:RANGe 0.0013"));
             tc.verifyEqual(string(data.capture.triggerSource),"CHAN2");
             tc.verifyTrue(any(contains(data.capture.scpiLog,'SLOPe NEG')));
             tc.verifyTrue(any(contains(data.capture.scpiLog,'LEVel CHAN2,0.4')));
@@ -250,6 +276,40 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             summary = jsondecode(fileread(first.jsonPath));
             tc.verifyEqual(summary.channels(1).assessment.complete,32);
             tc.verifyTrue(all(isfile([first.channels.matPath])));
+        end
+
+        function test_uxr_trigger_jitter(tc)
+            % 按旧记录长度模拟 200 MSa/s 单点偏移，保证首尾夹紧逻辑都被执行。
+            tone = single([0;0.1;0;-0.1]);
+            ch1 = [zeros(240000,1,'single');repmat(tone,32*50000,1)];
+            ch3 = repmat(tone,60000,1);
+            for originSec = [-5e-9 5e-9]
+                mock.CH1 = struct('voltageV',ch1,'xinc',5e-9,'xorg',originSec);
+                mock.CH3 = struct('voltageV',ch3,'xinc',5e-9,'xorg',originSec);
+                out = bench_uxr_capture(struct('sessionDir',tc.folder,'doAssess',true,'mockWaveforms',mock));
+                a = [out.channels.assessment];
+                tc.verifyEqual([a.expected],[32 1]);
+                tc.verifyEqual([a.complete],[32 1]);
+                tc.verifyTrue(all([a.passed]));
+                tc.verifyEqual(a(2).peakHz,60000*200e6/239999,'AbsTol',1e-6);
+            end
+        end
+
+        function test_uxr_coverage_limits(tc)
+            % 1 MSa/s 时 99% 为约束，10 MSa/s 时 64 点为约束。
+            for fs = [1e6 10e6]
+                width = round(fs*1.2e-3);
+                limit = min(64,width/100);
+                tone = repmat([0;0.1;0;-0.1],width/4,1);
+                for missing = [limit limit+1]
+                    mock.CH3 = struct('voltageV',tone(1:end-missing),'xinc',1/fs);
+                    out = bench_uxr_capture(struct('sessionDir',tc.folder,'channels','CH3', ...
+                        'doAssess',true,'mockWaveforms',mock));
+                    a = out.channels.assessment;
+                    tc.verifyEqual(a.passed,missing == limit);
+                    tc.verifyEqual(isnan(a.snrDb),missing > limit);
+                end
+            end
         end
 
         function test_uxr_missing_mock(tc)
@@ -316,6 +376,8 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             write_bin(file,iq);
             write_text(fullfile(tc.folder,'cpi_002.bin'),'HRRP');
             cfg = struct('sessionDir',tc.folder,'referenceImages',image,'noPlots',true);
+            scriptDir = fileparts(which('read_hrrp'));
+            cfg.fpgaRoot = fullfile(scriptDir,'..','..');
             result = bench_eval_single_frame(cfg);
             tc.verifyEqual(result.binFile,file);
             tc.verifyEqual(result.metrics.ncc,1,'AbsTol',1e-11);
@@ -327,6 +389,8 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             cfg.binFile = file;
             result = bench_eval_single_frame(cfg);
             tc.verifyEqual(result.metrics.shiftRgBins,0);
+            cfg.fpgaRoot = tc.folder;
+            tc.verifyError(@() bench_eval_single_frame(cfg),'bench:Reader');
         end
     end
 end
@@ -338,6 +402,8 @@ if opts.cyclicMode == "force"
     assert(opts.expectedCycleLength == 11 && opts.cyclicStrategy == "best_cycle" && isfile(opts.targetsJson));
     output.cyclicInfo = struct('applied',true,'firstFrameId',41,'lastFrameId',62,'cycleLength',11, ...
         'numCompleteCycles',2,'selectedCycleIndex',2,'excludedWrapCpis',[51 62]);
+elseif isempty(opts.tipGateSearchBoundsM)
+    assert(isscalar(opts.loOffsetUs) && ismember(opts.loOffsetUs,[-0.095 0]));
 elseif opts.enablePlot
     assert(opts.cyclicMode == "off" && opts.cyclicStrategy == "best_cycle");
     assert(isempty(opts.targetIds) && isequal(opts.tipGateSearchBoundsM,[-0.85 -0.36]));

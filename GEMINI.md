@@ -19,12 +19,13 @@
 
 ## 3. 调用 Codex
 
-- 可执行文件：`%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`（若当前会话未在 PATH，前置 `$env:Path = "$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin;$env:Path"`）。
+- **跨机路径约定**：本文件不写死单机绝对路径（用 `<RV_ISAR_PATH_ROOT>` 表示本仓库实际根目录）；单机工具与跨仓目录路径统一维护在各电脑自己的全局 `~/.gemini/config/GEMINI.md`（不进 Git），**严禁把单机绝对路径提交进本文件**。
+- 可执行文件：默认使用 `PATH` 中的 `codex`（若当前会话未在 `PATH`，按全局 `~/.gemini/config/GEMINI.md` 前置对应目录）。
 - 调用需要联网，`run_command` 需使用 `BypassSandbox: true`；任务通常较久，请用后台任务等待完成通知。
 - 任务说明较长时，先写入对话 scratch 目录下的 `codex_task.md`，再通过 stdin 传入，避免 PowerShell 引号转义问题：
 
 ```powershell
-$OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Content <scratch>\codex_task.md -Raw -Encoding UTF8 | codex exec -C D:\MatlabProj\RV_ISAR_Path -s workspace-write -o <scratch>\codex_last.md -
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Content <scratch>\codex_task.md -Raw -Encoding UTF8 | codex exec -C <RV_ISAR_PATH_ROOT> -s workspace-write -o <scratch>\codex_last.md -
 ```
 
 - 返工时续接同一会话（保留上下文）：`codex exec resume --last "<返工意见>"`，或用会话 ID 替换 `--last`。
@@ -59,10 +60,10 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Content <scratch>
 
 1. **范围审查**：`git status -sb`、`git diff --stat` 与基线对比，确认没有越界修改、没有误删或覆盖用户已有改动。
 2. **代码审查**：逐文件阅读 `git diff`，检查逻辑正确性、物理量与单位、矩阵维度、`simCfg` 字段兼容性，以及是否违反项目规范。
-3. **运行测试**（MATLAB 位于 `D:\Software\Matlab\bin\matlab.exe`），优先只跑与改动相关的测试：
+3. **运行测试**（使用 `PATH` 或全局 `~/.gemini/config/GEMINI.md` 指定的 `matlab`），优先只跑与改动相关的测试：
 
 ```powershell
-matlab -batch "cd('D:\MatlabProj\RV_ISAR_Path'); startup_project; r = runtests('tests/test_rv_isar_fullpath_smoke.m'); disp(table(r)); assert(all([r.Passed]))"
+matlab -batch "cd('<RV_ISAR_PATH_ROOT>'); startup_project; r = runtests('tests/test_rv_isar_fullpath_smoke.m'); disp(table(r)); assert(all([r.Passed]))"
 ```
 
    - 改动 RV 链路：至少跑 `test_rvcal_fpga_alignment`、`test_rv_isar_fullpath_smoke`。
@@ -72,7 +73,7 @@ matlab -batch "cd('D:\MatlabProj\RV_ISAR_Path'); startup_project; r = runtests('
 
 ## 5. 跨仓库影响
 
-- 本仓库是 RV/ISAR 共享链路的唯一代码源，`D:\MatlabProj\MD_ZT` 直接复用本仓库的 `multiuav_*`、`isarpath_*`、`isar_*` 等函数。
+- 本仓库是 RV/ISAR 共享链路的唯一代码源，同级 `MD_ZT`（`<MD_ZT_ROOT>`）直接复用本仓库的 `multiuav_*`、`isarpath_*`、`isar_*` 等函数。
 - 修改上述共享函数的接口或行为时，必须在任务说明中提醒 Codex 保持向后兼容；验收时还要在 MD_ZT 中跑相关回归（如 `test_isarpath_full_chain`、`test_isarpath_script_integration`）。
 
 ## 6. 向用户汇报

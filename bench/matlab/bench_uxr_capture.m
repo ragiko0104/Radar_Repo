@@ -2,7 +2,8 @@ function result = bench_uxr_capture(cfg)
 %BENCH_UXR_CAPTURE 按顺序采集 UXR 通道，保存原始波形及可选脉冲统计。
 %
 % 功能说明：
-%   CH2 负沿 0.4 V 触发，CH1 采 33.2 ms，CH3 采 1.2 ms，均为 200 MSa/s。
+%   CH2 负沿 0.4 V 触发，CH1 采 33.3 ms，CH3 采 1.3 ms，均为 200 MSa/s。
+%   两通道各留 0.1 ms 触发余量。单段缺失不超过 64 点且覆盖至少 99% 时按实测段评估。
 %   CH1 从静默窗后逐 PRI 估计谱峰相对噪声底的 SNR，CH3 统计整段 RV。
 %
 % 输入参数：
@@ -13,7 +14,7 @@ function result = bench_uxr_capture(cfg)
 %
 % 输出参数：
 %   result - 标量 struct，含通道记录、MAT 路径和 JSON 摘要路径。
-%            assessment 中 snrDb 为逐段估计值 (dB)，不完整段标记为空值。
+%            assessment 中 snrDb 为逐段估计值 (dB)，覆盖不足的段标记为空值。
 
 if ~isstruct(cfg)
     mustBeTextScalar(cfg);
@@ -54,7 +55,7 @@ records = repmat(struct('channel',"",'matPath',"",'sampleRateHz',0,'samples',0, 
 for k = 1:numel(channels)
     channel = channels(k);
     h.dso.channel = str2double(extractAfter(channel,"CH"));
-    h.dso.captureDurationSec = 1.2e-3 + (channel == "CH1") * 32e-3;
+    h.dso.captureDurationSec = 1.3e-3 + (channel == "CH1") * 32e-3;
     wave = [];
     if h.dso.useMock
         if iscell(cfg.mockWaveforms)
@@ -117,17 +118,19 @@ snrDb = nan(1,n);
 peakHz = nan(1,n);
 for k = 1:n
     first = round((startSec+(k-1)*durationSec-capture.timeOriginSec)*fs)+1;
-    last = first+width-1;
-    if first < 1 || last > numel(capture.voltageV), continue; end
+    last = min(first+width-1,numel(capture.voltageV));
+    first = max(1,first);
+    count = last-first+1;
+    if width-count > 64 || count < 0.99*width, continue; end
     x = double(capture.voltageV(first:last));
     power = abs(fft(x-mean(x))).^2;
-    power = power(2:floor(width/2)+1);
+    power = power(2:floor(count/2)+1);
     [peak,bin] = max(power);
     if peak > 0
         % 指数分布噪声功率的中位数为均值的 ln(2) 倍。
         floorPower = max(median(power)/log(2),eps(peak));
         snrDb(k) = 10*log10(peak/floorPower);
-        peakHz(k) = bin*fs/width;
+        peakHz(k) = bin*fs/count;
     end
 end
 a = struct('expected',n,'complete',nnz(snrDb >= 25),'snrDb',snrDb, ...

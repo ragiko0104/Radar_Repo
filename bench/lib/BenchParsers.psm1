@@ -90,9 +90,9 @@ function Get-LogFields {
 }
 
 function Test-NetworkReadback {
-    param($Fields, $Board, $HostIp)
+    param($Fields, $Board, $HostIp, [switch]$RequireLinkFlags)
     foreach ($name in 'link','configured','ARP_peer_ready') {
-        if ($Fields.ContainsKey($name) -and $Fields[$name] -ne '1') { return $false }
+        if (($RequireLinkFlags -or $Fields.ContainsKey($name)) -and $Fields[$name] -ne '1') { return $false }
     }
     if ($Fields.ContainsKey('cfg_fault') -and $Fields.cfg_fault -ne '0') { return $false }
     return $Fields['local_ip'] -eq $Board.Ip -and $Fields['peer_ip'] -eq $HostIp -and
@@ -114,7 +114,7 @@ function Test-BenchHrrpArmLog {
     $f = Get-LogFields $Log
     $ready = ($f['DDR'] -eq '3' -and !$f.ContainsKey('ready')) -or ($f['ready'] -eq '3' -and
               (!$f.ContainsKey('DDR') -or $f['DDR'] -match '^(3|0x[0-9a-f]+)$'))
-    return $ready -and (Test-NetworkReadback $f $Profile.Hrrp $Profile.HostIp) -and
+    return $ready -and (Test-NetworkReadback $f $Profile.Hrrp $Profile.HostIp -RequireLinkFlags) -and
         $f['host_mode'] -eq '1' -and $f['delay_us'] -eq $DelayUs -and $f['enabled'] -eq '1' -and
         (!$Profile.Modes[$Mode].PassRcmcRadius -or
             ($f['rcmc_radius'] -eq $RcmcRadius -and $f['effective_radius'] -eq $RcmcRadius))

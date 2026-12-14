@@ -43,11 +43,76 @@ tc.verifyLessThan(isarErr,2e-7*max(abs(ref(rvEnd+1:end))));
 cfg.tx.chunkSamples = 65536;
 large = hil_stream_composite_rf(scene,cfg,opts);
 tc.verifyEqual(large.numChunks,1);
+% 每发只与一个块相交。若调度提前读过回波，峰值扫描就会产生额外命中。
+stats = large.getRcsCacheStats();
+tc.verifyEqual([stats.misses,stats.hits],[numel(starts),0]);
 tc.verifyEqual(large.peakScale,small.peakScale);
 largeWave = collect(large);
 tc.verifyEqual(largeWave,x);
 fprintf('FEKO 64 GSa/s: %d samples, %d chunks, 1280 taps, max RF errors RV %.3g / ISAR %.3g, chunk difference %.3g.\n', ...
     numel(x),small.numChunks,rvErr,isarErr,max(abs(largeWave-x)));
+end
+
+function test_rcs_cache_and_exact_support(tc)
+%TEST_RCS_CACHE_AND_EXACT_SUPPORT 比较十目标跨块缓存及两种调度的完整回波。
+cfg = compact_config();
+cfg.tx.chunkSamples = 512;
+cfg.simCfg.targets.targetIndices = 1:10;
+cfg.simCfg.targets.R0 = linspace(0.8,1.2,10).';
+cfg.simCfg.targets.v_Mach = (-4:5).' / cfg.simCfg.constants.Mach;
+cfg.simCfg.targets.a_g = zeros(10,1);
+cfg.simCfg.scatterer.overrides.timeScaleOptions = struct('HalfWidth',13);
+% 整点和非整点发射，兼有静止、靠近和远离。只启用两个 ISAR 脉冲。
+cfg.simCfg.isar.Tr = 2048.75/cfg.tx.fsAwgHz;
+cfg.simCfg.isar.Ta = 5300.5/cfg.tx.fsAwgHz;
+scene = rv_isar_build_scene(cfg.simCfg);
+opts.targetAmplitude = [zeros(10,6),ones(10,1),1i*ones(10,1)];
+exact = hil_stream_composite_rf(scene,cfg,opts);
+scan = exact.getRcsCacheStats();
+tc.verifyEqual(scan.misses,nnz(opts.targetAmplitude));
+tc.verifyGreaterThan(scan.hits,0);
+x = collect(exact);
+replay = exact.getRcsCacheStats();
+tc.verifyEqual(replay.misses,scan.misses);
+tc.verifyEqual(replay.hits-scan.hits,scan.misses+scan.hits);
+tc.verifyGreaterThan(replay.bytes,0);
+tc.verifyEqual(replay.bytes,scan.bytes);
+tc.verifyEqual(max(abs(x)),1/cfg.tx.peakHeadroom,'AbsTol',eps);
+
+% marginEstimate 读取公共库实测支撑；两条路径只允许归一化往返的舍入差异。
+cfg.tx.normalizationMode = "marginEstimate";
+margin = hil_stream_composite_rf(scene,cfg,opts);
+ref = collect(margin)*margin.peakScale;
+tc.verifyEqual(x*exact.peakScale,ref,'AbsTol',4*eps(max(abs(ref))));
+end
+
+function test_full_width_rcs_cache(tc)
+%TEST_FULL_WIDTH_RCS_CACHE 以十目标两发 100 µs 实际脉宽验证跨块回放不重复合成。
+cfg = hil_default_config();
+cfg.tx.chunkSamples = 2^21;
+cfg.simCfg.targets.R0 = (10:19).';
+cfg.simCfg.targets.v_Mach = zeros(10,1);
+cfg.simCfg.targets.a_g = zeros(10,1);
+cfg.simCfg.scatterer.modelTypes = "rcs_cone";
+cfg.simCfg.isar.Na = 2;
+cfg.simCfg.isar.frequencyBiasHz = 0; % 短距离夹具的参考窗从实际回波起点开始
+cfg.simCfg.isar.Tr = 100e-6;
+cfg.simCfg.isar.T = 110e-6;
+cfg.simCfg.isar.Ta = cfg.simCfg.isar.T;
+s = hil_stream_isar_rf(rv_isar_build_scene(cfg.simCfg),cfg);
+scan = s.getRcsCacheStats();
+tc.verifyEqual(scan.capacityBytes,512*2^20);
+% 静止 TIME_SCALE 每发为 6 400 000 个发射点和 1 279 个卷积延伸点。
+tc.verifyEqual(scan.bytes,20*4*(6400000+1279));
+tc.verifyEqual(scan.misses,20);
+peak = 0;
+for k = 1:s.numChunks
+    peak = max(peak,max(abs(s.getChunk(k))));
+end
+replay = s.getRcsCacheStats();
+tc.verifyEqual(replay.misses,20);
+tc.verifyEqual(replay.hits-scan.hits,scan.misses+scan.hits);
+tc.verifyEqual(peak,1/cfg.tx.peakHeadroom,'AbsTol',eps);
 end
 
 function test_two_frame_peak_modes(tc)
@@ -136,13 +201,23 @@ end
 
 function test_mixed_order_and_coherent_amplitude(tc)
 %TEST_MIXED_ORDER_AND_COHERENT_AMPLITUDE 检查两种排列的逐脉冲相干幅度。
+check_mixed_stream(tc,@scatterermodel.configs.cfg_ideal_point);
+end
+
+function test_zxt4_and_rcs(tc)
+%TEST_ZXT4_AND_RCS 比较独立 ZXT4、RCS 与混合流的逐样点相干和。
+check_mixed_stream(tc,@scatterermodel.configs.cfg_legacy_ZXT4);
+end
+
+function check_mixed_stream(tc,model)
+%CHECK_MIXED_STREAM 核对几何散射体与 RCS 混排时的叠加和归一化。
 cfg = compact_config();
 cfg.tx.chunkSamples = 1024;
 cfg.simCfg.targets.targetIndices = [1 2];
 cfg.simCfg.targets.R0 = [1;1.003];
 cfg.simCfg.targets.v_Mach = [0;0];
 cfg.simCfg.targets.a_g = [0;0];
-cfg.simCfg.scatterer.modelTypes = {@scatterermodel.configs.cfg_ideal_point;"rcs"};
+cfg.simCfg.scatterer.modelTypes = {model;"rcs"};
 amp = [1,-1i,0,1,2,0,1,-1; 2i,3,1,0,-1,1,2,-1i];
 scene = rv_isar_build_scene(cfg.simCfg);
 s = hil_stream_composite_rf(scene,cfg,struct('targetAmplitude',amp));
@@ -155,16 +230,17 @@ for m = 1:2
     one = hil_stream_composite_rf(rv_isar_build_scene(singleCfg),cfg,struct('targetAmplitude',amp(m,:)));
     reference = reference + collect(one)*one.peakScale;
 end
-tc.verifyEqual(raw,reference,'AbsTol',1e-13);
+tol = 8*eps(max(abs(reference)));
+tc.verifyEqual(raw,reference,'AbsTol',tol);
 cfg.simCfg.targets.targetIndices = [2 1];
 cfg.simCfg.scatterer.modelTypes = flipud(cfg.simCfg.scatterer.modelTypes);
 cfg.tx.normalizationMode = "marginEstimate";
 s = hil_stream_composite_rf(rv_isar_build_scene(cfg.simCfg),cfg,struct('targetAmplitude',flipud(amp)));
 x = collect(s);
 tc.verifyLessThanOrEqual(max(abs(x)),1);
-tc.verifyEqual(x*s.peakScale,reference,'AbsTol',1e-13);
-fprintf('Mixed point/FEKO: max RF error %.3g, reversed order %.3g.\n', ...
-    max(abs(raw-reference)),max(abs(x*s.peakScale-reference)));
+tc.verifyEqual(x*s.peakScale,reference,'AbsTol',tol);
+fprintf('Mixed %s/FEKO: max RF error %.3g, reversed order %.3g.\n', ...
+    func2str(model),max(abs(raw-reference)),max(abs(x*s.peakScale-reference)));
 end
 
 function cfg = compact_config()

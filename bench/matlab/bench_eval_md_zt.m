@@ -12,8 +12,10 @@ function result = bench_eval_md_zt(cfg)
 %         可选 'auto' 或 'force'。cyclicEpochStepSec 为正步长 (s)，默认 []；
 %         cyclicStrategy 默认 'best_cycle'，可选 'merge_cycles'；
 %         expectedCycleLength 为预期周期帧数，默认 []。tipGateSearchBoundsM 为
-%         递增二元向量（默认 [-0.85 -0.36] m），tipGateRangeOffsetM 默认
-%         0 m，rcmcSearchRadiusBins 为可选板端半径 (bin)。hrrpFrameIds
+%         递增二元向量（默认 [-0.85 -0.36] m），[] 表示全幅搜索。
+%         tipGateRangeOffsetM 默认 0 m。loOffsetUs（或 LoOffsetUs）为可选本振
+%         偏移 (µs)，默认 []，由评估器读取 frame_manifest.jsonl。
+%         rcmcSearchRadiusBins 为可选板端半径 (bin)。hrrpFrameIds
 %         和 frameEpochsSec 为按 CPI 升序的可选线缆帧号和 ISAR 历元 (s)。
 %         noPlots 默认 false，evalFcn 默认为 @md_zt_eval_measured_session。
 %
@@ -35,11 +37,22 @@ if ~isfield(cfg,'cyclicEpochStepSec'), cfg.cyclicEpochStepSec = []; end
 if ~isfield(cfg,'expectedCycleLength'), cfg.expectedCycleLength = []; end
 if ~isfield(cfg,'tipGateSearchBoundsM'), cfg.tipGateSearchBoundsM = [-0.85 -0.36]; end
 if ~isfield(cfg,'tipGateRangeOffsetM'), cfg.tipGateRangeOffsetM = 0; end
+if isfield(cfg,'LoOffsetUs')
+    assert(~isfield(cfg,'loOffsetUs'),'bench:LoOffsetUs','请只指定一次本振偏移。');
+    cfg.loOffsetUs = cfg.LoOffsetUs;
+end
+if ~isfield(cfg,'loOffsetUs'), cfg.loOffsetUs = []; end
 if ~isfield(cfg,'noPlots'), cfg.noPlots = false; end
 if ~isfield(cfg,'evalFcn'), cfg.evalFcn = @md_zt_eval_measured_session; end
 validateattributes(cfg.evalFcn,{'function_handle'},{'scalar'});
 validateattributes(cfg.noPlots,{'logical','numeric'},{'scalar','binary'});
-validateattributes(cfg.tipGateSearchBoundsM,{'numeric'},{'vector','real','finite','numel',2,'increasing'});
+if ~isnumeric(cfg.tipGateSearchBoundsM) || ~isempty(cfg.tipGateSearchBoundsM)
+    validateattributes(cfg.tipGateSearchBoundsM,{'numeric'},{'vector','real','finite','numel',2,'increasing'});
+    cfg.tipGateSearchBoundsM = double(cfg.tipGateSearchBoundsM(:).');
+end
+if ~isnumeric(cfg.loOffsetUs) || ~isempty(cfg.loOffsetUs)
+    validateattributes(cfg.loOffsetUs,{'numeric'},{'scalar','real','finite'});
+end
 validateattributes(cfg.tipGateRangeOffsetM,{'numeric'},{'scalar','real','finite'});
 ids = cfg.targetIds;
 if (ischar(ids) || isStringScalar(ids)) && strcmpi(ids,'auto')
@@ -62,7 +75,7 @@ if ~isempty(cfg.expectedCycleLength)
 end
 opts = struct('targetIds',ids,'cyclicMode',mode,'cyclicStrategy',strategy, ...
     'cyclicEpochStepSec',cfg.cyclicEpochStepSec,'expectedCycleLength',cfg.expectedCycleLength, ...
-    'tipGateSearchBoundsM',double(cfg.tipGateSearchBoundsM(:).'), ...
+    'tipGateSearchBoundsM',cfg.tipGateSearchBoundsM,'loOffsetUs',cfg.loOffsetUs, ...
     'tipGateRangeOffsetM',cfg.tipGateRangeOffsetM,'enablePlot',~cfg.noPlots,'figureVisible','off');
 if isfield(cfg,'rcmcSearchRadiusBins') && ~isempty(cfg.rcmcSearchRadiusBins)
     validateattributes(cfg.rcmcSearchRadiusBins,{'numeric'},{'scalar','integer','>=',0,'<=',1024});

@@ -75,6 +75,7 @@ awg、dryrun、rv-error、capture start、eval-single、eval-md 继承该文件�
 .\exp.ps1 bias start
 .\exp.ps1 bias -Action stop
 @arm 写入网络与 VIO 参数并核对 ARP。-StatusOnly 仅查询，不要求已使能或 ARP 就绪。
+-RcmcRadius 仅适用于模式 A 的 arm。
 .\exp.ps1 arm -DelayUs 1200 -Samples 240000 -RcmcRadius 250
 .\exp.ps1 arm -Target hrrp -StatusOnly
 @dds 先暂停 AWG B12 外触发，再配置 .1 标定与周期。
@@ -114,6 +115,7 @@ viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu�
 计划确认后用 -BatchIndex 1 替换 -ScheduleOnly，按批次递增。
 @eval-md MD_ZT 多历元评估，默认从计划匹配时间，-Epochs 可指定各 CPI 的 ISAR 时刻。
 默认 -TargetIds auto 按实测目标评估。可用 -TargetsJson 路径覆盖归档真值。
+-TipGateBounds "[]" 关闭距离门。-LoOffsetUs 显式传入本振偏移，默认使用帧清单。
 .\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.2 -CyclicStrategy best_cycle -ExpectedCycleLength 11
 -CyclicMode off|auto|force 默认 off，-CyclicStrategy best_cycle|merge_cycles 默认 best_cycle。
 .\exp.ps1 eval-md -TargetIds "0..9" -TipGateBounds "-0.85,-0.36" -TipGateOffset 0 -RcmcRadius 250 -NoPlots
@@ -141,16 +143,27 @@ function Invoke-Tool {
     if ($DryRun) { return }
     if (![IO.File]::Exists($File)) { throw "Tool not found: $File" }
     # Native stderr is diagnostic output. Check the actual native exit code separately.
+    $writer = $null
+    $previousPreference = $ErrorActionPreference
     try {
+        if ($Log) {
+            $writer = [IO.StreamWriter]::new($Log,$false,[Text.UTF8Encoding]::new($false))
+            $writer.AutoFlush = $true
+        }
         $ErrorActionPreference = 'Continue'
-        $lines = @(& $File @Arguments 2>&1 | ForEach-Object { "$_" })
+        $lines = @(& $File @Arguments 2>&1 | ForEach-Object {
+            $line = "$_"
+            if ($writer) { $writer.WriteLine($line) }
+            Write-Host $line
+            $line
+        })
         $rc = $LASTEXITCODE
-    } finally { $ErrorActionPreference = 'Stop' }
-    $output = $lines -join [Environment]::NewLine
-    if ($Log) { Write-BenchText $Log $output }
-    Write-Host $output
+    } finally {
+        $ErrorActionPreference = $previousPreference
+        if ($writer) { $writer.Dispose() }
+    }
     if ($rc -ne 0) { throw "$File failed (exit $rc). $Log" }
-    $output
+    $lines -join [Environment]::NewLine
 }
 
 function Assert-FreePorts {
@@ -192,8 +205,9 @@ function Invoke-Preflight {
         if ($ip.AddressState -ne 'Preferred' -or $ip.PrefixLength -ne 24 -or $nic.Status -ne 'Up' -or
             $nic.TransmitLinkSpeed -lt 10000000000 -or $nic.ReceiveLinkSpeed -lt 10000000000 -or
             $net.NlMtu -lt 9000) { throw '10GbE check failed' }
-        $serial = Get-CimInstance Win32_SerialPort
-        foreach ($port in $ports) { if ($port -notin $serial.DeviceID) { throw "Missing $port" } }
+        $serial = @(Get-CimInstance Win32_SerialPort)
+        $serialIds = @($serial | ForEach-Object { $_.DeviceID })
+        foreach ($port in $ports) { if ($port -notin $serialIds) { throw "Missing $port" } }
     }
     Assert-FreePorts $allPorts
     if (!$SkipInstruments) {
@@ -443,7 +457,7 @@ $allowed = @{
     ila='TimeoutSec Immediate'; uxr='Channels Assess Waveform AllowWithoutRelay'
     'eval-single'='BinIndex BinFile Waveform RcmcRadius PhaseComp NoPlots TargetsJson'
     awg='Waveform Background TargetsJson'
-    'eval-md'='TargetIds TipGateBounds TipGateOffset HrrpFrameIds Epochs RcmcRadius NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
+    'eval-md'='TargetIds TipGateBounds TipGateOffset HrrpFrameIds Epochs RcmcRadius LoOffsetUs NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
     'run-preset'="Preset Tag ColdBoot SkipAwg NoEval RcmcRadius DelayUs WaitTimeoutSec Yes TargetIndices $receiverOptions $liveOptions"
 }
 if ($Command -eq 'awg' -and $Waveform -eq 'multiframe') {
@@ -524,8 +538,10 @@ if (!$PSBoundParameters.ContainsKey('Subframes')) { $Subframes = $p.Subframes }
 if (!$PSBoundParameters.ContainsKey('RcmcRadius')) {
     $RcmcRadius = $cfg.DefaultRcmcRadius
     if ($meta -and $Mode -eq $meta.mode -and $meta.PSObject.Properties['rcmcRadius']) { $RcmcRadius = $meta.rcmcRadius }
+} elseif ($Command -eq 'arm' -and !$cfg.PassRcmcRadius) {
+    throw 'arm -RcmcRadius is not supported in Mode B. Omit -RcmcRadius for this board.'
 }
-foreach ($number in $RangeOffsetM,$LoOffsetUs,$DtSec,$SilenceMs,$TipGateOffset,$MaxBatchSamples,$RvMatchGateM,$CyclicEpochStepSec) {
+foreach ($number in $RangeOffsetM,$LoOffsetUs,$DtSec,$SilenceMs,$TipGateOffset,$MaxBatchSamples,$RvMatchGateM,$EpochStepSec,$CyclicEpochStepSec) {
     if ([double]::IsNaN($number) -or [double]::IsInfinity($number)) { throw 'Non-finite input' }
 }
 if ($RvMatchGateM -lt 0) { throw 'RvMatchGateM must be nonnegative' }
@@ -633,8 +649,11 @@ switch ($Command) {
         Invoke-MatlabEntry bench_awg_tx $options
     }
     eval-md {
-        $bounds = @(ConvertTo-BenchNumbers $TipGateBounds TipGateBounds)
-        if ($bounds.Count -ne 2 -or $bounds[0] -ge $bounds[1]) { throw 'TipGateBounds must be two increasing numbers' }
+        $bounds = @()
+        if ($TipGateBounds.Trim() -ne '[]') {
+            $bounds = @(ConvertTo-BenchNumbers $TipGateBounds TipGateBounds)
+            if ($bounds.Count -ne 2 -or $bounds[0] -ge $bounds[1]) { throw 'TipGateBounds must be [] or two increasing numbers' }
+        }
         $options = @{targetIds='auto'; tipGateSearchBoundsM=$bounds
             cyclicMode=$CyclicMode.ToLowerInvariant(); cyclicStrategy=$CyclicStrategy.ToLowerInvariant()
             tipGateRangeOffsetM=$TipGateOffset; rcmcSearchRadiusBins=$RcmcRadius; noPlots=[bool]$NoPlots}
@@ -642,6 +661,7 @@ switch ($Command) {
             $options.targetIds = @(ConvertTo-BenchIds $TargetIds TargetIds)
             if (($options.targetIds | Measure-Object -Maximum).Maximum -gt 9) { throw 'TargetIds must be auto or 0..9' }
         }
+        if ($PSBoundParameters.ContainsKey('LoOffsetUs')) { $options.loOffsetUs = $LoOffsetUs }
         if ($CyclicEpochStepSec) { $options.cyclicEpochStepSec = $CyclicEpochStepSec }
         if ($ExpectedCycleLength) { $options.expectedCycleLength = $ExpectedCycleLength }
         if ($HrrpFrameIds) { $options.hrrpFrameIds = @(ConvertTo-BenchIds $HrrpFrameIds HrrpFrameIds) }

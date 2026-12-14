@@ -180,8 +180,10 @@ end
 reader = which('read_hrrp');
 assert(~isempty(reader),'bench:Reader','请在启动时加载 FPGA_ROOT/repo/script/read_hrrp.m。');
 if isfield(cfg,'fpgaRoot')
-    expected = fullfile(cfg.fpgaRoot,'repo','script','read_hrrp.m');
-    assert(strcmpi(reader,expected),'bench:Reader','当前 read_hrrp 与指定 FPGA 工程不匹配。');
+    % fileattrib 从当前工作目录解析相对路径，同时折叠分隔符与 ..。
+    [found,expected] = fileattrib(fullfile(cfg.fpgaRoot,'repo','script','read_hrrp.m'));
+    assert(found && isscalar(expected) && strcmpi(reader,expected.Name), ...
+        'bench:Reader','当前 read_hrrp 与指定 FPGA 工程不匹配。');
 end
 if isfield(cfg,'binFile') && strlength(string(cfg.binFile)) > 0
     file = string(cfg.binFile);

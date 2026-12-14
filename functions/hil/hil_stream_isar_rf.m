@@ -21,6 +21,7 @@ function stream = hil_stream_isar_rf(scene, hilCfg, options)
 %   stream - 1×1 struct，含 plan、isarScene、peakScale、numChunks。
 %            [x,offset,len] = stream.getChunk(k)，k 从 1 起，x 为 len×1
 %            归一化实数 double，offset 为 64 GSa/s 域零基偏移（点）。
+%            含 RCS 时 getRcsCacheStats() 返回命中、未命中次数及缓存字节数。
 %            零观测转角场景仍有物理回波，此时横向米制坐标为空。
 
 if nargin < 3 || isempty(options)
@@ -157,8 +158,9 @@ if any(~rf.frozen) && any(~[rf.targets(~isRcs).supportsFastTimeExact])
     error('hil:FastTimeModel', '所选目标不支持脉内连续状态查询。');
 end
 scanLength = 131072;
+exactScan = strcmp(tx.normalizationMode, 'exactScan');
 if any(isRcs)
-    rf.readRcs = rcs_pulse_cache();
+    [rf.readRcs, getRcsCacheStats] = rcs_pulse_cache();
     if ~isfield(rf,'aspectEpochSec'), rf.aspectEpochSec = rf.epochSec; end
     % 每个连续交集内按目标扫描一次，避免长脉冲缓存淘汰后每 131072 点重算。
     scanLength = plan.chunkSamples;
@@ -175,17 +177,23 @@ for j = 1:nChirps
         target = rf.targets(m);
         radarState = rf.radarState(j);
         w.rcs = [];
-        w.bound = 0;
+        w.bound = [];
         w.amplitude = amp(m,p);
         if isRcs(m)
             [w.rcs, txFirst] = rcs_request(rf, j, m, w.amplitude);
             w.amplitude = abs(w.amplitude);
-            [pulse, support] = rf.readRcs(w.rcs);
+            if exactScan
+                % 调度只需支撑；首次合成推迟到扫描实际覆盖的块。
+                support = rcs_pulse_support(w.rcs);
+                w.rcs.expectedSupport = support;
+            else
+                [pulse, support] = rf.readRcs(w.rcs);
+                % 单发峰值含时间缩放插值，重叠各发取和即为安全上界。
+                w.bound = w.amplitude * double(max(abs(pulse)));
+            end
             w.origin = txFirst + support.firstSample - 1;
             first = max(0, w.origin);
             last = min(plan.validSamplesAwg-1, txFirst + support.lastSample - 1);
-            % 单发实测绝对峰值含时间缩放插值，重叠各发取和即为安全上界。
-            w.bound = w.amplitude * double(max(abs(pulse)));
         else
             edges = echo_edges(rf, j, target, radarState);
             % 外扩一个 AWG 点，最终门限由公共库逐点判定，含两端点。
@@ -221,7 +229,7 @@ for k = 1:numel(blocks)
     if isempty(windows), continue, end
     first = [windows.first].';
     last = [windows.last].';
-    if strcmp(tx.normalizationMode, 'marginEstimate')
+    if ~exactScan
         bound = [windows.bound].';
         % 活跃窗权重上界之和只可能在窗首增大。
         for at = unique(first).'
@@ -247,6 +255,7 @@ if ~isfinite(scale), error('hil:NormalizationOverflow', '归一化峰值超出 d
 if scale == 0, scale = 1; end
 stream = struct('plan', plan, 'peakScale', scale, 'numChunks', plan.numChunks, ...
     'getChunk', @(k) read_chunk(k, rf, blocks, tx.rfInterpSampleRateHz, scale));
+if any(isRcs), stream.getRcsCacheStats = getRcsCacheStats; end
 end
 
 function rf = expand_sequence(rf)
@@ -339,22 +348,82 @@ req = struct('key',(j-1)*numel(rf.targets)+m, 'frequencyHz',cfg.dataset.frequenc
         'f0Hz',rf.f0Hz(j),'f1Hz',rf.f1Hz(j)), ...
     'options',struct('IntraPulseModel',model,'TimeScaleOptions',cfg.timeScaleOptions, ...
         'ReturnSparsePulses',true,'CheckPriBounds',false));
+if req.offsetSamples == 0
+    % signal.LFM_wave 使用 0:dt:width-dt。保留冒号对近整数端点的容差。
+    dt = 1 / fs;
+    stop = rf.widthSec(j) - dt;
+    k = round(stop / dt);
+    excess = k * dt - stop;
+    req.txCount = k + 1 - (excess > 0 && excess >= 2*eps*abs(stop));
+else
+    % 非整点发射时调度和实际合成共用半开区间内的样点数。
+    req.txCount = ceil(rf.widthSec(j) * fs - req.offsetSamples);
+end
+assert(req.txCount > 0,'hil:RcsPulseWidth','脉宽内至少需要一个 AWG 发射样点。');
 end
 
-function read = rcs_pulse_cache()
+function support = rcs_pulse_support(req)
+%RCS_PULSE_SUPPORT 按公共库的离散时间约定计算单发完整支撑。
+% 功能说明：仅计算卷积和插值的端点，不生成时标、滤波器或回波。
+% 输入参数：req - 1×1 struct，rcs_request 返回的单发请求。
+% 输出参数：support - 1×1 struct，firstSample、lastSample 为有符号一基闭区间（点）。
+fs = req.wave.fsHz;
+df = req.frequencyHz(2) - req.frequencyHz(1);
+tapCount = round(fs / df);
+sourceOffset = -floor(tapCount / 2);
+sourceCount = req.txCount + tapCount - 1;
+c = req.motion.cMps;
+v = req.motion.velocityMps;
+assert(abs(v) < c,'hil:RcsVelocity','径向速度绝对值必须小于传播速度。');
+delay = (2 * req.motion.rangeM / (c - v)) * fs;
+frozen = strcmpi(req.options.IntraPulseModel,'FROZEN');
+if v == 0 && ~frozen
+    % 静止 TIME_SCALE 的分数时延已在频域施加，无插值尾迹。
+    support.firstSample = 1 + round(delay) + sourceOffset;
+    support.lastSample = support.firstSample + sourceCount - 1;
+else
+    scale = (c - v) / (c + v);
+    if frozen, scale = 1; end
+    opts = req.options.TimeScaleOptions;
+    half = 32;
+    if isfield(opts,'HalfWidth')
+        validateattributes(opts.HalfWidth,{'numeric'},{'scalar','real','positive','integer','<',flintmax});
+        half = double(opts.HalfWidth);
+    end
+    % 与 signal.time_scale_fractional_delay 的零基端点保持相同的运算次序。
+    support.firstSample = ceil(delay + (sourceOffset - half) / scale) + 1;
+    support.lastSample = floor(delay + (sourceOffset + sourceCount - 1 + half) / scale) + 1;
+end
+end
+
+function [read, getStats] = rcs_pulse_cache()
 %RCS_PULSE_CACHE 创建流私有的稀疏脉冲读取器。
-% 功能说明：FIFO 缓存最多 256 发、128 MiB 的 single 样点，单发超限时仅保留该发。
+% 功能说明：FIFO 缓存最多 256 发、512 MiB 的 single 样点，单发超限时仅保留该发。
 % 输入参数：无。
 % 输出参数：read(req) 返回实射频样点及公共算子的有符号支撑，淘汰后按原请求重建。
+%           getStats() 返回命中、未命中次数和样点缓存占用、上限（字节）。
 keys = [];
 entries = {};
 sampleCount = 0;
+capacityBytes = 512 * 2^20;
+hits = 0;
+misses = 0;
 read = @get_pulse;
+getStats = @get_stats;
+
+    function stats = get_stats()
+        %GET_STATS 返回本流的累计读取统计，不暴露缓存内容。
+        % 功能说明：读取命中次数和 single 样点占用量。
+        % 输入参数：无。
+        % 输出参数：stats - 1×1 struct，hits、misses 为次数，bytes、capacityBytes 为字节数。
+        stats = struct('hits',hits,'misses',misses,'bytes',4*sampleCount,'capacityBytes',capacityBytes);
+    end
 
     function [pulse, info] = get_pulse(req)
         %GET_PULSE 读取请求对应的完整 single 列向量及一基支撑信息。
         hit = find(keys == req.key,1);
         if ~isempty(hit)
+            hits = hits + 1;
             pulse = entries{hit}.pulse;
             info = entries{hit}.info;
             return
@@ -362,16 +431,20 @@ read = @get_pulse;
         wave = req.wave;
         if req.offsetSamples ~= 0
             % 非整点发射时刻：在实际 AWG 网格上采样同一条局部 LFM。
-            n = ceil(wave.pulseWidthSec * wave.fsHz - req.offsetSamples);
-            assert(n > 0,'hil:RcsPulseWidth','脉宽内至少需要一个 AWG 发射样点。');
-            t = ((0:n-1).' + req.offsetSamples) ./ wave.fsHz;
+            t = ((0:req.txCount-1).' + req.offsetSamples) ./ wave.fsHz;
             slope = (wave.f1Hz-wave.f0Hz)/wave.pulseWidthSec;
             wave.txPulse = cos(2*pi .* (wave.f0Hz.*t + 0.5*slope.*t.^2));
         end
         [echo, info] = radar.echo_generate_rcs_lfm(req.frequencyHz, req.gain, ...
             req.motion, wave, req.options);
+        if isfield(req,'expectedSupport')
+            assert(info.firstSample == req.expectedSupport.firstSample && ...
+                info.lastSample == req.expectedSupport.lastSample, ...
+                'hil:RcsSupportMismatch','解析支撑与公共库返回的回波首末样点不一致。');
+        end
+        misses = misses + 1;
         pulse = echo.pulses{1};
-        while ~isempty(keys) && (numel(keys) >= 256 || sampleCount + numel(pulse) > 128*2^20/4)
+        while ~isempty(keys) && (numel(keys) >= 256 || 4*(sampleCount + numel(pulse)) > capacityBytes)
             sampleCount = sampleCount - numel(entries{1}.pulse);
             keys(1) = [];
             entries(1) = [];
@@ -441,7 +514,7 @@ fs = rf.plan.fsAwgHz;
 x = zeros(len, 1);
 for j = 1:numel(windows)
     w = windows(j);
-    if w.bound == 0, continue, end
+    if ~isempty(w.bound) && w.bound == 0, continue, end
     a = max(offset, w.first);
     b = min(offset+len-1, w.last);
     if a > b, continue, end

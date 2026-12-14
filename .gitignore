@@ -36,6 +36,7 @@ temp/
 # Local machine-specific config
 local_config.m
 local_config.json
+GEMINI.local.md
 
 # OS files
 .DS_Store

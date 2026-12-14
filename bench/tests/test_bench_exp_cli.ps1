@@ -87,6 +87,75 @@ function Test-PresetTimeoutOffline {
     $maxCpiFrames = 31
     Assert-Rejected { Invoke-BenchPreset 'Invoke-OfflineStage' } 'Receiver exited before completion'
     Assert-Result ($trace[-1] -eq 'capture stop') 'cyclic early exit cleanup'
+
+    # Let the viewer finish only after the final CPI has been counted.
+    function Get-BenchManagedProcesses {
+        param($Session,$Service='all')
+        if ($Service -ne 'receiver') { [pscustomobject]@{service='relay'; state='running'} }
+        if ($trace.Contains('rendering')) { $trace.Add('viewer exited'); return }
+        if ($trace.Contains('complete')) { $trace.Add('rendering') }
+        [pscustomobject]@{service='receiver'; state='running'}
+    }
+    function Get-BenchCaptureStats {
+        $trace.Add('complete')
+        [pscustomobject]@{complete_cpi=30; lo_error=0}
+    }
+    function Test-BenchBatchProgress { $true }
+    $trace.Clear()
+    $maxCpiFrames = 30
+    Invoke-BenchPreset 'Invoke-OfflineStage'
+    Assert-Result (($trace -join ',') -match 'complete,rendering,viewer exited,capture stop') 'max-frames viewer exits before stop'
+    # Scheduled playback has no --max-frames. SavePng alone needs the grace period.
+    $trace.Clear()
+    $cyclicPlayback = $false; $maxCpiFrames = 0; $savePng = $true; $skipAwg = $true
+    Invoke-BenchPreset 'Invoke-OfflineStage'
+    Assert-Result (($trace -join ',') -match 'complete,rendering,viewer exited,capture stop') 'scheduled PNG flush before stop'
+    $trace.Clear()
+    $savePng = $false
+    Invoke-BenchPreset 'Invoke-OfflineStage'
+    Assert-Result (($trace -join ',') -match 'complete,capture stop') 'no grace for an unbounded viewer without PNGs'
+}
+
+function Test-DetachedAwgOffline {
+    # Exercise the SSH-only launcher without WMI or a real MATLAB process.
+    $observed = & (Get-Module BenchProcess) {
+        param($Folder)
+        function Invoke-CimMethod { [pscustomobject]@{ReturnValue=0; ProcessId=123} }
+        function Get-Process { $mockProcess }
+        $launch = @{WorkingDirectory=$Folder; RedirectStandardOutput="$Folder\delayed.stdout.log"}
+        $mockProcess = [pscustomobject]@{Handle=1; HasExited=$false; Launch=$launch; Waits=0}
+        $mockProcess | Add-Member ScriptMethod WaitForExit {
+            param($Milliseconds)
+            if ($Milliseconds -le 0 -or $Milliseconds -gt 5000) { throw 'Unbounded AWG wait' }
+            if (++$this.Waits -gt 1) { throw 'Repeated wait after stdout appeared or process exited' }
+            if (!$this.HasExited) { [IO.File]::WriteAllText($this.Launch.RedirectStandardOutput,'ready') }
+            $this.HasExited
+        }
+        $proc = Start-DetachedAwg $launch
+        ($proc -eq $mockProcess -and [IO.File]::Exists($launch.RedirectStandardOutput))
+        $mockProcess.HasExited = $true; $mockProcess.Waits = 0
+        $launch.RedirectStandardOutput = "$Folder\absent.stdout.log"
+        ((Start-DetachedAwg $launch) -eq $mockProcess)
+    } $root
+    Assert-Result ($observed.Count -eq 2 -and $observed[0] -and $observed[1]) 'AWG waits for log or early exit'
+}
+
+function Test-EmptySerialOffline {
+    # Local interface stubs let preflight reach the serial check without devices.
+    $stubProfile = "$root\preflight.psd1"
+    Write-BenchText $stubProfile ($profileText.Replace($p.FpgaRoot,$root).Replace($p.RvRoot,$root).Replace($p.MdRoot,$root))
+    [void][IO.Directory]::CreateDirectory("$root\repo\script")
+    [void][IO.Directory]::CreateDirectory("$root\functions\hil")
+    Write-BenchText "$root\repo\script\hrrp_board_arm.tcl" '-ltx -status_only'
+    Write-BenchText "$root\repo\script\rv_hrrp_host_relay.py" 'step2x10 --lo-relock-first --rv-truth --eval-rv-csv'
+    Write-BenchText "$root\repo\script\hrrp_realtime_isar_viewer.py" '--isar-render --phase-comp --compute-backend'
+    Write-BenchText "$root\functions\hil\hil_stream_isar_rf.m" 'rcs_pulse_cache'
+    Write-BenchText "$root\functions\md_zt_eval_measured_session.m" 'loStartSecPerPulse tipGateSearchBoundsM cyclicMode'
+    function Get-NetIPAddress { [pscustomobject]@{AddressState='Preferred'; PrefixLength=24; InterfaceIndex=1} }
+    function Get-NetAdapter { [pscustomobject]@{Status='Up'; TransmitLinkSpeed=1e10; ReceiveLinkSpeed=1e10} }
+    function Get-NetIPInterface { [pscustomobject]@{NlMtu=9000} }
+    function Get-CimInstance {}
+    Assert-Rejected { & $cli preflight -Profile $stubProfile -SkipJtag -SkipInstruments } 'Missing COM11'
 }
 
 $root = [IO.Path]::Combine([IO.Path]::GetTempPath(),('bench test ' + [guid]::NewGuid().ToString('N')))
@@ -142,6 +211,7 @@ try {
     Assert-Preview preflight '' @{SkipJtag=$true; SkipInstruments=$true} @('12000,12001,12002') @('xsct.bat','Test-Connection')
     Assert-Preview boot '' @{Target='count'; SkipUartCheck=$true} @('count_rvudp_vio_init.elf') @('47DRHRRP','UART COM11')
     Assert-Preview arm '' @{Mode='B'} @('dly_d3') @('-rcmc_radius','-program')
+    Assert-Rejected { & $cli arm -Mode B -RcmcRadius 0 -SessionRoot $preview -DryRun } 'RcmcRadius'
     Assert-Preview arm '' @{DelayUs=0; Samples=200000; RcmcRadius=0} @('-samples 200000','-rcmc_radius 0','-delay_us 0')
     Assert-Preview arm '' @{StatusOnly=$true} @('-status_only','-ltx','read-only VIO') @('-program','-local_ip','-run_enable','-rcmc_radius','Get-NetNeighbor')
     Assert-Preview bias start @{} @('start --port COM13 --baud 9600')
@@ -174,7 +244,8 @@ try {
         '"tipGateSearchBoundsM":[-0.78,-0.25]','"tipGateRangeOffsetM":0.1','"rcmcSearchRadiusBins":173',
         '"hrrpFrameIds":[10,11,12]','"frameEpochsSec":[0,0.2,0.4]')
     Assert-Preview eval-md '' @{TargetIds='3'; HrrpFrameIds='0'} @('"targetIds":[3]','"hrrpFrameIds":[0]')
-    Assert-Preview eval-md '' @{} @('"targetIds":"auto"','"cyclicMode":"off"','"cyclicStrategy":"best_cycle"')
+    Assert-Preview eval-md '' @{} @('"targetIds":"auto"','"cyclicMode":"off"','"cyclicStrategy":"best_cycle"') @('"loOffsetUs"')
+    Assert-Preview eval-md '' @{LoOffsetUs=0; TipGateBounds='[]'} @('"loOffsetUs":0','"tipGateSearchBoundsM":[]')
     Assert-Preview eval-md '' @{TargetIds='auto'; CyclicMode='auto'; CyclicEpochStepSec=0.15
         CyclicStrategy='merge_cycles'; ExpectedCycleLength=12} @('"cyclicMode":"auto"','"cyclicEpochStepSec":0.15',
         '"cyclicStrategy":"merge_cycles"','"expectedCycleLength":12')
@@ -199,6 +270,9 @@ try {
     Assert-Rejected { & $cli capture start -CyclicPlayback -UseSchedule -DryRun } 'conflicts'
     Assert-Rejected { & $cli capture start -CyclicPlayback -DtSec 0 -DryRun } 'conflicts'
     Assert-Rejected { & $cli capture start -CyclicPlayback -EpochStepSec 0 -DryRun } 'EpochStepSec'
+    foreach ($step in [double]::NaN,[double]::PositiveInfinity,[double]::NegativeInfinity) {
+        Assert-Rejected { & $cli capture start -CyclicPlayback -EpochStepSec $step -DryRun } 'Non-finite'
+    }
     Assert-Rejected { & $cli run-preset -Preset multiframe -CyclicPlayback -MaxCpiFrames 0 -DryRun } 'MaxCpiFrames'
     Assert-Rejected { & $cli eval-md -CyclicEpochStepSec -1 -DryRun } 'CyclicEpochStepSec'
     Assert-Rejected { & $cli eval-md -ExpectedCycleLength 0 -DryRun } 'ExpectedCycleLength'
@@ -224,9 +298,10 @@ try {
         '_p01','-delay_us 1180','-rcmc_radius 192','"rcmcRadius":192','--range-offset-m -78 --lo-offset-us -0.07',
         '--max-frames 20','"waveform":"zxt4"','"doAssess":true','WAIT complete_cpi >= 20 timeout=180 s') @('STEP eval-md')
     Assert-Result ($trace -match '(?s)STEP preflight.*CONFIRM .*SD.*COM23.*STEP boot.*STEP capture start.*WAIT complete_cpi.*STEP ila') 'manual and wait order'
-    $null = Assert-PresetOrder @{Preset='single_rcs10'; Mode='B'; Yes=$true; MaxCpiFrames=7; WaitTimeoutSec=12} @(
+    $trace = Assert-PresetOrder @{Preset='single_rcs10'; Mode='B'; Yes=$true; MaxCpiFrames=7; WaitTimeoutSec=12} @(
         'init','preflight','arm','dds','awg','dryrun','capture start','capture stop','eval-single') @(
         '"waveform":"rcs10"','--lo-mode burst','"rcmcRadius":80','WAIT complete_cpi >= 7 timeout=12 s') @('-rcmc_radius','launch_count_ps_init')
+    Assert-Result ($trace -notmatch '(?m)^STEP arm .*?-RcmcRadius') 'mode B omits radius from arm step'
     $null = Assert-PresetOrder @{Preset='single_zxt4'; SkipAwg=$true; NoEval=$true} @(
         'init','preflight','arm','dds','dryrun','capture start','capture stop') @('STEP dds') @('bench_awg_tx','bench_eval_single_frame')
     $multiOrder = @('init','preflight','arm','dds','dryrun','awg','capture start') + @('awg')*11 + @('capture stop','eval-md')
@@ -369,6 +444,7 @@ try {
         Assert-Rejected { & $cli capture start -Session $dir -DryRun } 'Existing capture'
     }
     $profileText = [IO.File]::ReadAllText("$bench\profiles\amd495_default.psd1")
+    Test-EmptySerialOffline
     # Optional cross-repository check. The offline relay exits before any socket setup.
     if ($OfflinePython -or $OfflineFpgaRoot) {
         if (!$OfflinePython -or !$OfflineFpgaRoot) { throw 'Set both OfflinePython and OfflineFpgaRoot' }
@@ -403,8 +479,28 @@ try {
     foreach ($log in $savedVio) {
         Assert-Result ([IO.File]::ReadAllText($log.FullName) -match '(?s)-status_only.*VIO_RAW_START.*VIO_RAW_END') 'full VIO log'
     }
-    Write-BenchText $fake (($fakeArgs + 'exit /b 7') -join [Environment]::NewLine)
-    Assert-Rejected { & $cli arm -Session $one -Profile $mockProfile -StatusOnly } 'exit 7'
+    # The fake tool exits 7 only if its first line reaches both console and
+    # disk while it is running. Buffered output gets a different exit code.
+    $streamSession = New-BenchSession $root
+    $probe = @('@echo off','echo STREAM_READY','set "ACK=%~dp0stream.ack"',
+        '"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "for ($i=0; $i -lt 100 -and ![IO.File]::Exists($env:ACK); $i++) { Start-Sleep -Milliseconds 50 }"',
+        'if not exist "%ACK%" exit /b 8','echo STREAM_DIAGNOSTIC 1>&2','exit /b 7')
+    Write-BenchText $fake ($probe -join [Environment]::NewLine)
+    Assert-Rejected {
+        & $cli arm -Session $streamSession -Profile $mockProfile -StatusOnly -Target count 6>&1 |
+            ForEach-Object {
+                if ("$_" -eq 'STREAM_READY') {
+                    $log = Get-ChildItem -LiteralPath "$streamSession\logs" -Filter 'count_arm_*.log'
+                    $reader = [IO.StreamReader]::new([IO.File]::Open($log.FullName,'Open','Read','ReadWrite'))
+                    try {
+                        if ($reader.ReadLine() -eq 'STREAM_READY') { Write-BenchText "$root\stream.ack" 'ok' }
+                    } finally { $reader.Dispose() }
+                }
+            }
+    } 'exit 7'
+    $failedLog = Get-ChildItem -LiteralPath "$streamSession\logs" -Filter 'count_arm_*.log'
+    Assert-Result ([IO.File]::ReadAllBytes($failedLog.FullName)[0] -eq [byte][char]'S' -and
+        [IO.File]::ReadAllText($failedLog.FullName) -match '(?s)STREAM_READY.*STREAM_DIAGNOSTIC') 'failed tool log retained without BOM'
 
     $epochDir = New-BenchSession $root
     Test-PresetTimeoutOffline $epochDir
@@ -443,14 +539,18 @@ try {
     foreach ($bad in 'ARP_peer_ready=1','udp_cfg_fault=0','board_id=3','peer_port=12002','udp_configured=1') {
         Assert-Result (!(Test-BenchCountArmLog ($count.Replace($bad,'')) $p)) $bad
     }
-    $hrrp = 'host_mode=1 delay_us=1200 enabled=1 u_udp_vio local_ip=192.168.10.2 peer_ip=192.168.10.100 local_port=5000 peer_port=12001 board_id=2'
+    $hrrp = 'host_mode=1 delay_us=1200 enabled=1 link=1 configured=1 ARP_peer_ready=1 u_udp_vio local_ip=192.168.10.2 peer_ip=192.168.10.100 local_port=5000 peer_port=12001 board_id=2'
     foreach ($ddr in 'DDR=3','DDR=0x00000000 ready=3','ready=3') {
         Assert-Result (Test-BenchHrrpArmLog "$ddr $hrrp rcmc_radius=250 effective_radius=250" $p) $ddr
         Assert-Result (Test-BenchHrrpArmLog "$ddr $hrrp" $p B) 'B radius omitted'
     }
     Assert-Result (!(Test-BenchHrrpArmLog "DDR=3 $hrrp rcmc_radius=250 effective_radius=25" $p)) 'radius mismatch'
     Assert-Result (!(Test-BenchHrrpArmLog "DDR=0x0 ready=2 $hrrp" $p B)) 'DDR not ready'
-    Assert-Result (!(Test-BenchHrrpArmLog "DDR=3 ARP_peer_ready=0 $hrrp" $p B)) 'ARP fault'
+    foreach ($field in 'link','configured','ARP_peer_ready') {
+        $readback = "DDR=3 $hrrp"
+        Assert-Result (!(Test-BenchHrrpArmLog ($readback.Replace("$field=1",'')) $p B)) "missing HRRP $field"
+        Assert-Result (!(Test-BenchHrrpArmLog ($readback.Replace("$field=1","$field=0")) $p B)) "bad HRRP $field"
+    }
     $summary = 'frames=3 invalid=0 stale=0 skipped=0 hrrp_sent=0 lo_sent=0 lo_errors=0'
     Assert-Result (!(Parse-BenchDryRunSummary $summary $one).Passed) 'missing frames'
     $rows = @(1..3 | ForEach-Object { '{"frame_id":' + $_ + '}' }) -join [Environment]::NewLine
@@ -480,6 +580,7 @@ try {
     $stats = Get-BenchCaptureStats $one
     Assert-Result ($stats.complete_cpi -eq 1 -and $stats.lo_error -eq 1 -and $stats.rv_frame_id -eq 3) 'capture stats'
 
+    Test-DetachedAwgOffline
     $record = Start-BenchManagedProcess $two relay "$PSHOME\powershell.exe" @('-NoProfile','-Command','Start-Sleep -Seconds 60')
     $child = Get-Process -Id $record.pid
     $json = [IO.File]::ReadAllText("$two\procs.json")

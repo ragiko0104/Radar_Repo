@@ -37,7 +37,9 @@ validateattributes(aScale,{'numeric'},{'real','finite','scalar','positive'});
 
 if hasFile || hasList
     if hasFile
-        rows = jsondecode(fileread(cfg.targetsJson,'Encoding','UTF-8'));
+        text = fileread(cfg.targetsJson,'Encoding','UTF-8');
+        if ~isempty(text) && text(1) == char(65279), text = text(2:end); end
+        rows = jsondecode(text);
         if isstruct(rows) && isscalar(rows) && isfield(rows,'targets')
             rows = rows.targets;
         end

@@ -98,7 +98,15 @@ function Start-DetachedAwg {
         CommandLine=$command; CurrentDirectory=$Launch.WorkingDirectory
     }
     if ($created.ReturnValue -ne 0) { throw "Detached AWG launch failed: $($created.ReturnValue)" }
-    Get-Process -Id $created.ProcessId -ErrorAction Stop
+    $proc = Get-Process -Id $created.ProcessId -ErrorAction Stop
+    # Keep StartTime available to the caller even if the log pump exits early.
+    [void]$proc.Handle
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while (![IO.File]::Exists($Launch.RedirectStandardOutput)) {
+        $remainingMs = 5000 - $timer.ElapsedMilliseconds
+        if ($remainingMs -le 0 -or $proc.WaitForExit([Math]::Min(100,$remainingMs))) { break }
+    }
+    $proc
 }
 
 function Stop-BenchManagedProcess {
