@@ -17,13 +17,7 @@ function [H, before, centres] = isarpath_range_profiles(segment, cfg, prior, pul
 %   before  - Na×Nr complex double 或 []，p.qualityEnabled==true 时为色散补偿前 HRRP，否则为 []
 %   centres - Na×1 double，各脉冲在距离 FFT 谱中的 1-based 截取中心 bin 索引
 
-if p.dispersionCompensationEnabled
-    segmentComp = radar.doppler_dispersion_cmp( ...
-        segment, cfg.fs_scope, cfg.fL, cfg.kr, ...
-        prior.velocityMps * ones(1, size(segment, 1)), 'freq');
-else
-    segmentComp = segment;
-end
+segmentComp = isarpath_compensate_dispersion(segment,cfg,prior,pulseTime,p);
 
 if p.qualityEnabled
     [H, centres, before] = isarpath_form_hrrp( ...

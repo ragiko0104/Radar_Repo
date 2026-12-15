@@ -2,8 +2,8 @@ function [isarBeat, isarBeatInfo] = isarpath_dechirp(isarEcho, isarScene, option
 %ISARPATH_DECHIRP 生成逐目标局部 LFM 本振并完成去斜、滤波与降采样，获得窄带拍频。
 %
 % 功能说明：
-%   1. 固定本振沿用 radar.lfm_local_reference_beat。移动本振在同一快时间轴
-%      解析求值，用 radar.build_local_reference_dechirp 去斜；
+%   1. 同带宽固定本振沿用 radar.lfm_local_reference_beat。异带宽或移动本振
+%      在同一快时间轴解析求值，用 radar.build_local_reference_dechirp 去斜；
 %   2. 默认按 ANALYTIC_IF 模式完成镜像频率剔除、抗混叠低通滤波、交叠串扰隔离、
 %      去直流及降采样至示波器/FPGA 侧采样率 fs_scope；
 %   3. 校验输出的逐目标拍频维度与采样率一致性。
@@ -51,18 +51,27 @@ if nargin >= 3 && ~isempty(options)
     end
 end
 
-moving = isfield(isarScene,'sharedParameters') && isfield(isarScene.sharedParameters,'loTrackingMode') && ...
+usePulseLo = isfield(isarScene,'sharedParameters') && isfield(isarScene.sharedParameters,'loTrackingMode') && ...
     isarScene.sharedParameters.loTrackingMode ~= "FIXED_FIRST_PULSE";
-if moving
+% 异带宽固定本振也按实际起点解析求值，避免半个高采样周期引入拍频偏移。
+lo = cfgISAR;
+if isfield(cfgISAR,'lo') && ~isempty(cfgISAR.lo)
+    waveform = isarpath_resolve_waveform(cfgISAR);
+    if waveform.isPartialBand
+        usePulseLo = true;
+        lo = waveform.lo;
+    end
+end
+if usePulseLo
     starts = [isarScene.priors.loStartSecPerPulse] + isarScene.tauRefSec;
-    [isarBeat, isarBeatInfo] = moving_beat(isarEcho.perTarget, isarScene, starts, beatOptions);
+    [isarBeat, isarBeatInfo] = moving_beat(isarEcho.perTarget, isarScene, starts, beatOptions, lo);
 elseif isfield(isarEcho.perTarget,'isRcsDeferred') && any([isarEcho.perTarget.isRcsDeferred])
     [isarBeat, isarBeatInfo] = dechirp_mixed(isarEcho.perTarget, isarScene, beatRequest, beatOptions);
 else
     [isarBeat, isarBeatInfo] = radar.lfm_local_reference_beat( ...
         isarTargetEcho, beatRequest, beatOptions);
 end
-if ~moving
+if ~usePulseLo
     if isfield(isarBeatInfo,'quantizedReferenceStartTimeSec')
         starts = isarBeatInfo.quantizedReferenceStartTimeSec;
     else
@@ -92,14 +101,14 @@ if abs(isarBeat.sampleRateHz - isarScene.fsScopeHz) > ...
 end
 end
 
-function [beat, info] = moving_beat(entries, scene, starts, opts)
+function [beat, info] = moving_beat(entries, scene, starts, opts, lo)
 %MOVING_BEAT 在共同采样时轴上对每发本振单独求相位，再调用公共库算子。
 cfg = scene.cfg;
 n = scene.nTargets;
 fs = scene.fsHighHz;
 t = scene.fastTimeSec;
 assert(isequal(size(starts),[cfg.Na,n]) && all(isfinite(starts) & ...
-    starts >= 0 & starts + cfg.Tr <= cfg.T,'all'), ...
+    starts >= 0 & starts + lo.Tr <= cfg.T,'all'), ...
     'RadarProject:ISARReferenceOutsideRecord','逐脉冲本振起点数目或边界错误。');
 [up, down] = rat(scene.fsScopeHz/fs,1e-12);
 nOut = ceil(numel(t)*up/down);
@@ -129,10 +138,10 @@ for k = 1:n
         for m = 1:cfg.Na
             reference = complex(zeros(size(t)));
             for ref = refs
-                active = t >= starts(m,ref) & t < starts(m,ref) + cfg.Tr;
+                active = t >= starts(m,ref) & t < starts(m,ref) + lo.Tr;
                 u = t(active) - starts(m,ref);
                 reference(active) = reference(active) + ...
-                    exp(2j*pi*(cfg.fL*u + 0.5*cfg.kr*u.^2));
+                    exp(2j*pi*(lo.fL*u + 0.5*cfg.kr*u.^2));
             end
             x = double(echo(m,:));
             if info.mode == "REAL_RF"

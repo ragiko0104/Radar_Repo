@@ -27,11 +27,5 @@ function [segmentComp, segmentRaw, segmentStarts] = isarpath_window_and_dispersi
 [segmentRaw, segmentStarts] = isarpath_extract_segment( ...
     beatSignal, cfgISAR, prior, pulseTimeSec, p);
 
-if p.dispersionCompensationEnabled
-    segmentComp = radar.doppler_dispersion_cmp( ...
-        segmentRaw, cfgISAR.fs_scope, cfgISAR.fL, cfgISAR.kr, ...
-        prior.velocityMps * ones(1, size(segmentRaw, 1)), 'freq');
-else
-    segmentComp = segmentRaw;
-end
+segmentComp = isarpath_compensate_dispersion(segmentRaw,cfgISAR,prior,pulseTimeSec,p);
 end

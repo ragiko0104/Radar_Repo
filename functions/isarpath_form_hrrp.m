@@ -41,6 +41,16 @@ end
 fSigned = prior.beatOffsetHz + ...
     2 * cfgISAR.kr * prior.velocityMps * dt / ...
     cfgISAR.propagationSpeed;
+if isfield(cfgISAR,'lo') && ~isempty(cfgISAR.lo) && ...
+        p.cropWindowMode == "MOVING_VELOCITY" && p.loTrackingMode ~= "FIXED_FIRST_PULSE"
+    % G5 随动时仅跟踪本振移动后残留的拍频，固定频窗仍以名义偏置为中心。
+    [~,~,loStartSec] = isarpath_partial_window(cfgISAR,prior,pulseTimeSec,p);
+    if ~isempty(loStartSec)
+        nominalSec = prior.loStartSec;
+        if isfield(prior,'tauRefSec'), nominalSec = nominalSec + prior.tauRefSec; end
+        fSigned = fSigned - cfgISAR.kr * (loStartSec - nominalSec);
+    end
+end
 beatSign = sign(prior.beatOffsetHz);
 if beatSign == 0
     beatSign = 1;

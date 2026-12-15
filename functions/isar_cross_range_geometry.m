@@ -1,14 +1,34 @@
 function geometry=isar_cross_range_geometry(targets,radar,cfg,pulseTime)
-%ISAR_CROSS_RANGE_GEOMETRY Target-specific local Doppler-to-metre conversion.
-% Evaluate at received chirp midpoint, including apparent rotation from a
-% changing LOS. Precessing 3-D motion has only a local image-plane scale;
-% plane drift and rate variation are retained as explicit diagnostics.
+%ISAR_CROSS_RANGE_GEOMETRY 计算各目标的局部多普勒与方位距离换算几何。
+%
+% 功能说明：
+%   在接收孔径中点计算相对视线的有效角速度和局部投影方向。
+%   异带宽时采用名义重叠区中点与对应波长。
+%
+% 输入参数：
+%   targets - N 个带 centerStateFcn 的目标结构体。
+%   radar - 雷达状态结构体或按时间求状态的函数句柄。
+%   cfg - 标量波形结构体，含传播速度 (m/s)、脉宽与脉冲间隔 (s)、波长 (m)。
+%   pulseTime - Na 个慢时间样点 (s)。
+%
+% 输出参数：
+%   geometry - N×1 结构体，含局部转速 (rad/s)、投影方向、漂移与分辨率 (m)。
 geometry=repmat(struct(),numel(targets),1);
+if isempty(targets), return; end
+midpointSec = cfg.Tr/2;
+lambdaM = cfg.lambda;
+if isfield(cfg,'lo') && ~isempty(cfg.lo)
+    waveform = isarpath_resolve_waveform(cfg);
+    if waveform.isPartialBand
+        midpointSec = waveform.overlapStartOffsetSec + waveform.overlapDurationSec/2;
+        lambdaM = cfg.propagationSpeed / waveform.effectiveCenterHz;
+    end
+end
 for k=1:numel(targets)
     target=targets(k);
     first=target.centerStateFcn(target,radar,pulseTime(1));
     radarFirst=radar_position(radar,pulseTime(1));
-    echoOffset=2*norm(first.position_I(1,:)-radarFirst)/cfg.propagationSpeed+cfg.Tr/2;
+    echoOffset=2*norm(first.position_I(1,:)-radarFirst)/cfg.propagationSpeed+midpointSec;
     query=pulseTime(:)+echoOffset; mid=mean(query);
     [rate,crossHat,los,omega]=local_geometry(target,radar,mid);
     if ~(isfinite(rate)&&rate>1e-10)
@@ -30,7 +50,7 @@ for k=1:numel(targets)
     geometry(k).relativeRateVariation=(max(rates)-min(rates))/rate;
     geometry(k).localProjectionOnly=max(drift)>1e-6 || ...
         geometry(k).relativeRateVariation>1e-6;
-    geometry(k).nominalResolutionM=cfg.lambda/(2*rate*numel(pulseTime)*cfg.Ta);
+    geometry(k).nominalResolutionM=lambdaM/(2*rate*numel(pulseTime)*cfg.Ta);
 end
 end
 

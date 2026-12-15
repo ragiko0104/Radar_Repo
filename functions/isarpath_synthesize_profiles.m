@@ -4,6 +4,7 @@ function [H,refs,audit]=isarpath_synthesize_profiles(target,sensor,cfg,prior,t,p
 % 功能说明：
 %   四点模型分别去斜后相干求和。RCS 模型通过 rcs_generate_isar_beat
 %   在单发射频缓冲中完成去斜与抽取。两者共用时域截窗与距离像处理。
+%   异带宽时保留完整射频回波，各诊断通道按同一发的实际本振起点去斜。
 %
 % 输入参数：
 %   target - 四散射点目标或 metadata.rcs.enabled 为真的 RCS 目标，可为空。
@@ -21,16 +22,32 @@ isRcs=hasTarget && isstruct(target) && isfield(target,'metadata') && ...
     isfield(target.metadata,'rcs') && isfield(target.metadata.rcs,'enabled') && ...
     logical(target.metadata.rcs.enabled);
 moving = isfield(p,'loTrackingMode') && p.loTrackingMode ~= "FIXED_FIRST_PULSE";
+partial = false;
+loDurationSec = cfg.Tr;
+deltaFHz = 0;
+if isfield(cfg,'lo') && ~isempty(cfg.lo)
+    waveform = isarpath_resolve_waveform(cfg);
+    partial = waveform.isPartialBand;
+    if partial
+        loDurationSec = waveform.lo.Tr;
+        deltaFHz = waveform.deltaFHz;
+    end
+end
+analyticLo = moving || partial;
 txDelay = 0;
 refDelay = 0;
-frozen = moving && isfield(cfg,'echoMode') && strcmpi(cfg.echoMode,'stopAndGo');
-if moving
+frozen = analyticLo && isfield(cfg,'echoMode') && strcmpi(cfg.echoMode,'stopAndGo');
+if analyticLo
     if isfield(prior,'tauTxSec'), txDelay = prior.tauTxSec; end
     if isfield(prior,'tauRefSec'), refDelay = prior.tauRefSec; end
-    nominal = prior.loStartSec + 2*prior.velocityMps*(t(:)-prior.epochSec)/cfg.propagationSpeed;
-    if ~isfield(prior,'loStartSecPerPulse') || isempty(prior.loStartSecPerPulse)
+    if moving
+        nominal = prior.loStartSec + 2*prior.velocityMps*(t(:)-prior.epochSec)/cfg.propagationSpeed;
+    else
+        nominal = repmat(prior.loStartSec,numel(t),1);
+    end
+    if ~moving || ~isfield(prior,'loStartSecPerPulse') || isempty(prior.loStartSecPerPulse)
         prior.loStartSecPerPulse = nominal;
-        if p.loTrackingMode == "MOVING_QUANTIZED_400MHZ"
+        if moving && p.loTrackingMode == "MOVING_QUANTIZED_400MHZ"
             prior.loStartSecPerPulse = round(nominal*p.loQuantizationHz)/p.loQuantizationHz;
         end
     end
@@ -49,7 +66,7 @@ if isfield(cfg,'nativeWorkers')&&cfg.nativeWorkers>1&&numel(t)>1
     futures=parallel.FevalFuture.empty(0,numel(t));
     for j=1:numel(t)
         one=prior;one.verifySceneSum=j==1;
-        if moving, one.loStartSecPerPulse = starts(j); end
+        if analyticLo, one.loStartSecPerPulse = starts(j); end
         futures(j)=parfeval(pool,@isarpath_synthesize_profiles,3,target,sensor,serial,one,t(j),p);
     end
     H=complex(zeros(numel(t),p.hrrfBins,5));refs=complex(zeros(numel(t),p.hrrfBins,2));
@@ -73,7 +90,7 @@ if isfield(cfg,'nativeWorkers')&&cfg.nativeWorkers>1&&numel(t)>1
         audit.rcsMeta.loStartSecPerPulse=vertcat(meta.loStartSecPerPulse);
     end
     audit.loStartSecPerPulse=starts+refDelay;
-    if moving, audit.referenceQuantizationSec=firstErrorSec; end
+    if analyticLo, audit.referenceQuantizationSec=firstErrorSec; end
     audit.generatedPulseCount=numel(t);return
 end
 if isfield(cfg,'workerThreadLimit'),maxNumCompThreads(cfg.workerThreadLimit);end
@@ -106,7 +123,8 @@ if isRcs
     H(:,:,1)=isarpath_range_profiles(segment,cfg,prior,t(:),p);clear segment
     audit.rfSampleRateHz=beatMeta.rfSampleRateHz;
     audit.rcsMeta=beatMeta;
-    audit.maximumRawBeatHz=rcs_maximum_raw_beat_hz(beatMeta,cfg,starts+refDelay,txDelay);
+    audit.maximumRawBeatHz=rcs_maximum_raw_beat_hz(beatMeta,cfg,starts+refDelay, ...
+        txDelay,loDurationSec,deltaFHz);
     if nModel>0
         % 空目标入口只合成先验波形，保证 CV/CA 与散射点路径使用同一实现。
         [~,refs]=isarpath_synthesize_profiles([],sensor,cfg,prior,t,p);
@@ -149,7 +167,8 @@ for j=1:np
             delay=2*cached.rangeM/cfg.propagationSpeed+txDelay;
             echoTime=queryFast-delay;
             rawFrequency=cfg.kr*(delay-lo)+2*cached.rangeRateMps/cfg.propagationSpeed.*(cfg.fL+cfg.kr*echoTime);
-            active=echoTime>=0&echoTime<cfg.Tr&queryFast>=lo&queryFast<lo+cfg.Tr;
+            if partial, rawFrequency=rawFrequency+deltaFHz; end
+            active=echoTime>=0&echoTime<cfg.Tr&queryFast>=lo&queryFast<lo+loDurationSec;
             audit.maximumRawBeatHz=max(audit.maximumRawBeatHz,max(abs(rawFrequency(active))));
             provider.evaluateFcn=@cached_state;
         else
@@ -177,10 +196,11 @@ for j=1:np
         vr=double(~frozen)*(prior.velocityMps+acc*dt);
         lo=starts(j)+refDelay;
         f=cfg.kr*(delay-lo)+2*vr/cfg.propagationSpeed.*(cfg.fL+cfg.kr*u);
-        overlap=valid & tf>=lo & tf<lo+cfg.Tr;
+        if partial, f=f+deltaFHz; end
+        overlap=valid & tf>=lo & tf<lo+loDurationSec;
         audit.maximumRawBeatHz=max(audit.maximumRawBeatHz,max(abs(f(overlap))));
     end
-    if moving
+    if analyticLo
         % 此处每行是同一发的一个诊断通道，所有行使用同一目标、同一绝对起点。
         mini = struct('cfg',cfg,'nTargets',1,'fsHighHz',cfg.fs,'fsScopeHz',cfg.fs_scope, ...
             'fastTimeSec',tf,'tauRefSec',refDelay,'sharedParameters',p,'dechirpOptions',beatOptions, ...
@@ -201,8 +221,10 @@ for j=1:np
         assert(audit.coherentSumError<1e-11);
     end
     rows=repmat(t(j),nch,1);
-    segment=isarpath_extract_segment(beat.total,cfg,prior,rows,p);clear beat
-    profiles=isarpath_range_profiles(segment,cfg,prior,rows,p);clear segment
+    rowPrior=prior;
+    if partial, rowPrior.loStartSecPerPulse=repmat(starts(j),nch,1); end
+    segment=isarpath_extract_segment(beat.total,cfg,rowPrior,rows,p);clear beat
+    profiles=isarpath_range_profiles(segment,cfg,rowPrior,rows,p);clear segment
     if hasTarget
         H(j,:,2:5)=permute(profiles(1:4,:),[3 2 1]);H(j,:,1)=sum(H(j,:,2:5),3);
     end
@@ -219,7 +241,7 @@ end
     end
 end
 
-function peakHz=rcs_maximum_raw_beat_hz(meta,cfg,loSec,txDelay)
+function peakHz=rcs_maximum_raw_beat_hz(meta,cfg,loSec,txDelay,loDurationSec,deltaFHz)
 %RCS_MAXIMUM_RAW_BEAT_HZ 估算各脉冲中心回波在有效本振交集内的最大绝对拍频。
 %
 % 功能说明：
@@ -228,6 +250,8 @@ function peakHz=rcs_maximum_raw_beat_hz(meta,cfg,loSec,txDelay)
 %
 % 输入参数：
 %   meta, cfg - 逐发 RCS 运动元数据与波形配置。loSec - 量化本振起点 (s)。
+%   txDelay, loDurationSec - 发射附加时延与本振脉宽 (s)。
+%   deltaFHz - 本振与回波起频差 (Hz)。
 %
 % 输出参数：
 %   peakHz - 所有脉冲中心回波的最大绝对拍频 (Hz)，无交集时为零。
@@ -241,12 +265,13 @@ end
 fs = meta.rfSampleRateHz;
 first = ceil(max(arrivalSec,loSec) * fs);
 recordSamples = round(cfg.T*cfg.fs_scope) * round(fs/cfg.fs_scope);
-loEnd = min(ceil(loSec*fs + cfg.Tr*fs), recordSamples);
+loEnd = min(ceil(loSec*fs + loDurationSec*fs), recordSamples);
 last = min(ceil((arrivalSec + cfg.Tr./scale) * fs), loEnd) - 1;
 active = first <= last;
 offsetSec = [first(active),last(active)] / fs - arrivalSec(active);
 scale = scale(active);
 beatAtArrivalHz = cfg.kr * (arrivalSec(active) - loSec(active)) + (1-scale) * cfg.fL;
+if deltaFHz ~= 0, beatAtArrivalHz = beatAtArrivalHz + deltaFHz; end
 rawHz = beatAtArrivalHz + cfg.kr * (1-scale.^2) .* offsetSec;
 peakHz = max([0; abs(rawHz(:))]);
 end

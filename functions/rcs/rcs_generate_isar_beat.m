@@ -40,12 +40,20 @@ if strcmpi(cfg.echoMode, 'stopAndGo'), model = "FROZEN"; end
 rfOptions = struct('IntraPulseModel',model, 'ReturnSparsePulses',true, ...
     'CheckPriBounds',false, 'TimeScaleOptions',rcs.timeScaleOptions);
 fsRef = isarScene.fsHighHz;
-moving = isfield(isarScene,'sharedParameters') && isfield(isarScene.sharedParameters,'loTrackingMode') && ...
+usePulseLo = isfield(isarScene,'sharedParameters') && isfield(isarScene.sharedParameters,'loTrackingMode') && ...
     isarScene.sharedParameters.loTrackingMode ~= "FIXED_FIRST_PULSE";
-if moving
+loWave = cfg;
+if isfield(cfg,'lo') && ~isempty(cfg.lo)
+    waveform = isarpath_resolve_waveform(cfg);
+    if waveform.isPartialBand
+        usePulseLo = true;
+        loWave = waveform.lo;
+    end
+end
+if usePulseLo
     loSec = [isarScene.priors.loStartSecPerPulse] + isarScene.tauRefSec;
     assert(isequal(size(loSec),[cfg.Na,isarScene.nTargets]) && ...
-        all(loSec >= 0 & loSec + cfg.Tr <= cfg.T,'all'), ...
+        all(loSec >= 0 & loSec + loWave.Tr <= cfg.T,'all'), ...
         'radar:lfm_local_reference_beat:referenceOutsideRecord','逐发本振窗超出脉冲记录。');
 else
     fixed = (round(isarScene.referenceStartTimeSec*fsRef) + round(isarScene.tauRefSec*fsRef)) ./ fsRef;
@@ -65,12 +73,12 @@ for p = 1:cfg.Na
     beatMeta.rangeMPerPulse(p) = motion.rangeM;
     beatMeta.velocityMpsPerPulse(p) = motion.velocityMps;
     row = pulse_beat(rcs.dataset.frequencyHz, gain, motion, rfOptions, isarScene, ...
-        loSec(p,:), fsRf, d, opts, moving);
+        loSec(p,:), fsRf, d, opts, usePulseLo, loWave);
     beatSignal(p,:) = (targetAmpRow(p) / isarScene.nTargets) .* row;
 end
 end
 
-function row = pulse_beat(freq, gain, motion, rfOptions, scene, loSec, fs, d, opts, moving)
+function row = pulse_beat(freq, gain, motion, rfOptions, scene, loSec, fs, d, opts, usePulseLo, loWave)
 cfg = scene.cfg;
 request = struct('fsHz',fs, 'pulseWidthSec',cfg.Tr, 'f0Hz',cfg.fL, 'f1Hz',cfg.fH);
 txSample = scene.tauTxSec*fs;
@@ -93,10 +101,10 @@ row = zeros(1,scene.NScope);
 for j = 1:numel(loSec)
     lo = loSec(j)*fs;
     a = max([first, ceil(lo), 0]);
-    b = min([last, ceil(lo+cfg.Tr*fs)-1, scene.NScope*d-1]);
+    b = min([last, ceil(lo+loWave.Tr*fs)-1, scene.NScope*d-1]);
     if a > b, continue; end
     t = ((a:b)-lo) ./ fs;
-    ref = exp(2j*pi .* (cfg.fL.*t + 0.5.*cfg.kr.*t.^2));
+    ref = exp(2j*pi .* (loWave.fL.*t + 0.5.*cfg.kr.*t.^2));
     x = double(rf(a-first+1:b-first+1)).';
     if ~any(x), continue; end
     if opts.Mode == "ANALYTIC_IF"
@@ -116,13 +124,13 @@ for j = 1:numel(loSec)
         local = signal.sig_ideal_filter_sim_opt(local, fs, opts.LowpassCenterHz, ...
             opts.LowpassBandwidthHz, opts.FilterSuppressionDb);
     end
-    if moving && opts.RemoveMirrorFrequency
+    if usePulseLo && opts.RemoveMirrorFrequency
         local = signal.keep_positive_frequency(local);
     end
     low = resample(local,1,d);
     bins = max(0,base/d):min(scene.NScope-1,base/d+numel(low)-1);
     row(bins+1) = row(bins+1) + low(bins-base/d+1);
 end
-if ~moving && opts.RemoveMirrorFrequency, row = signal.keep_positive_frequency(row); end
+if ~usePulseLo && opts.RemoveMirrorFrequency, row = signal.keep_positive_frequency(row); end
 if opts.RemoveDc, row = row - mean(row); end
 end

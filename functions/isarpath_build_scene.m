@@ -75,6 +75,16 @@ fsHigh  = double(cfgISAR.fs);
 fsScope = double(cfgISAR.fs_scope);
 T_ISAR  = double(cfgISAR.T);
 Tr_ISAR = double(cfgISAR.Tr);
+partial = false;
+imagingCenterHz = cfgISAR.fc;
+if isfield(cfgISAR,'lo') && ~isempty(cfgISAR.lo)
+    waveform = isarpath_resolve_waveform(cfgISAR);
+    partial = waveform.isPartialBand;
+    if partial
+        Tr_ISAR = waveform.lo.Tr; % 下方仅用于本振边界，回波脉宽仍为 cfgISAR.Tr。
+        imagingCenterHz = waveform.effectiveCenterHz;
+    end
+end
 Ta_ISAR = double(cfgISAR.Ta);
 Na_ISAR = double(cfgISAR.Na);
 
@@ -103,6 +113,10 @@ slowTimeRelativeSec = pulseTimeSec - pulseTimeSec(1);
 radarStateISAR = scene.radarState;
 radarStateISAR.carrierFrequencyHz = cfgISAR.fc;
 radarStateISAR.wavelengthM        = cfgISAR.lambda;
+if partial
+    radarStateISAR.carrierFrequencyHz = imagingCenterHz;
+    radarStateISAR.wavelengthM = cfgISAR.propagationSpeed / imagingCenterHz;
+end
 
 %% 3. 先验运动参数与逐目标局部本振起始时刻
 if ~isempty(priorMotion) && isstruct(priorMotion)
@@ -135,7 +149,12 @@ else
     freqBiasHz = pattern(mod(0:nTarget-1, numel(pattern)) + 1);
 end
 timeBiasSec           = freqBiasHz ./ cfgISAR.kr;
-referenceStartTimeSec = 2 .* priorRangeM ./ cfgISAR.propagationSpeed - timeBiasSec;
+if partial
+    referenceStartTimeSec = 2 .* priorRangeM ./ cfgISAR.propagationSpeed + ...
+        (waveform.deltaFHz - freqBiasHz) ./ cfgISAR.kr;
+else
+    referenceStartTimeSec = 2 .* priorRangeM ./ cfgISAR.propagationSpeed - timeBiasSec;
+end
 
 if any(referenceStartTimeSec < 0) || any(referenceStartTimeSec + Tr_ISAR > T_ISAR)
     error('RadarProject:ISARReferenceOutsideRecord', ...
@@ -152,7 +171,7 @@ priors = repmat(struct( ...
 for targetIndex = 1:nTarget
     nominal = repmat(referenceStartTimeSec(targetIndex), Na_ISAR, 1);
     ticks = [];
-    if loMode == "FIXED_FIRST_PULSE"
+    if loMode == "FIXED_FIRST_PULSE" && ~partial
         startSample = round(nominal * fsHigh);
         actual = startSample / fsHigh;
         effectiveSample = startSample + round(tauRefSec * fsHigh);
@@ -160,7 +179,9 @@ for targetIndex = 1:nTarget
             error('RadarProject:ISARReferenceOutsideRecord','目标 %d 的固定本振超出记录。',targetIndex);
         end
     else
-        nominal = nominal + 2 * priorVelocityMps(targetIndex) * slowTimeRelativeSec / cfgISAR.propagationSpeed;
+        if loMode ~= "FIXED_FIRST_PULSE"
+            nominal = nominal + 2 * priorVelocityMps(targetIndex) * slowTimeRelativeSec / cfgISAR.propagationSpeed;
+        end
         actual = nominal;
         if loMode == "MOVING_QUANTIZED_400MHZ"
             ticks = round(nominal * sharedParameters.loQuantizationHz);
@@ -251,7 +272,7 @@ end
 
 crossAxisM = cell(nTarget, 1);
 for targetIndex = 1:nTarget
-    crossAxisM{targetIndex} = (cfgISAR.propagationSpeed / cfgISAR.fc) .* ...
+    crossAxisM{targetIndex} = (cfgISAR.propagationSpeed / imagingCenterHz) .* ...
         slowTimeDopplerAxisHz ./ (2 * crossRangeGeometry(targetIndex).effectiveRateRadps);
 end
 

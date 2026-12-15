@@ -21,7 +21,7 @@ function scene = rv_isar_build_scene(simCfg)
 %              .targets    1×1 struct，目标初始距离/速度/加速度、索引切片及雷达状态
 %              .scatterer  1×1 struct，散射体模型选择 modelTypes 与各模型子配置
 %              .rv         1×1 struct，RV 链路六段 LFM 波形与一致性门限参数
-%              .isar       1×1 struct，ISAR 链路宽带 LFM 波形、微动姿态、
+%              .isar       1×1 struct，ISAR 链路宽带 LFM 波形、可选同斜率 lo、微动姿态、
 %                          frequencyBiasHz（正=左侧/负=右侧）及 postprocess（含
 %                          rcmcSearchRadiusBins 等全部后处理配置）
 %
@@ -33,7 +33,7 @@ function scene = rv_isar_build_scene(simCfg)
 %     .cfgRV          1×1 struct      校验后的 RV 链路波形与一致性配置
 %     .cfgISAR        1×1 struct      校验并补齐派生量（propagationSpeed/B/kr/fc/lambda/
 %                                     omegaBody_B/frequencyBiasHz N×1/timeBiasSec N×1/
-%                                     postprocess）的 ISAR 链路配置
+%                                     postprocess）的 ISAR 链路配置；指定 lo 时补齐其波形参数
 %     .isarSettings   1×1 struct      解析并校验完毕的 ISAR 后处理与 RCMC 完整参数
 %     .radarState     1×1 struct      雷达状态（position_I 句柄，输入 Nt×1 返回 Nt×3；
 %                                     velocity_I 1×3；carrierFrequencyHz/wavelengthM/
@@ -101,12 +101,20 @@ if cfgRV.Ta < cfgRV.T
         'In RVpath, Ta (%.6g) must be >= T (%.6g).', cfgRV.Ta, cfgRV.T);
 end
 
+% 默认模板允许 lo=[]，旧场景的 cfg.isar 和 cfgISAR 均保留原有字段集合。
+if isfield(simCfg.isar, 'lo') && isempty(simCfg.isar.lo)
+    simCfg.isar = rmfield(simCfg.isar, 'lo');
+end
 cfgISAR = simCfg.isar;
 if cfgISAR.Ta < cfgISAR.T
     error('RV_ISAR_Path:InvalidISARTiming', ...
         'In ISARpath, Ta (%.6g) must be >= T (%.6g).', cfgISAR.Ta, cfgISAR.T);
 end
 cfgISAR.propagationSpeed = constants.c;
+if isfield(cfgISAR, 'lo')
+    waveform = isarpath_resolve_waveform(cfgISAR);
+    cfgISAR.lo = waveform.lo;
+end
 cfgISAR.B                = abs(cfgISAR.fH - cfgISAR.fL);
 cfgISAR.kr               = (cfgISAR.fH - cfgISAR.fL) / cfgISAR.Tr;
 cfgISAR.fc               = (cfgISAR.fH + cfgISAR.fL) / 2;

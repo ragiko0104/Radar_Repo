@@ -15,7 +15,7 @@ function reference = isarpath_prior_phase(cfg, prior, t, p, shifts, mode, cropCe
 %
 % 输入参数：
 %   cfg    - 1×1 struct，ISAR 波形配置，使用：
-%              .fs, .fs_scope, .Tr, .fL, .kr, .propagationSpeed
+%              .fs, .fs_scope, .Tr, .fL, .kr, .propagationSpeed，异带宽另需 .fH 和 .lo
 %   prior  - 1×1 struct，单目标运动先验，使用：
 %              .epochSec          1×1 double，先验参考时刻 (s)
 %              .rangeM            1×1 double，参考时刻斜距 (m)
@@ -53,8 +53,18 @@ else
     moving = hasStarts;
 end
 fixedCrop = isfield(p,'cropWindowMode') && p.cropWindowMode == "FIXED_FIRST_PULSE";
+partial = false;
+loDurationSec = cfg.Tr;
+if isfield(cfg,'lo') && ~isempty(cfg.lo)
+    waveform = isarpath_resolve_waveform(cfg);
+    partial = waveform.isPartialBand;
+    if partial, loDurationSec = waveform.lo.Tr; end
+end
+foldBeat = moving || fixedCrop || partial;
 txDelay = 0;
-if moving
+if partial
+    [segmentStartIndex, fWindowHz, loStart] = isarpath_partial_window(cfg,prior,t,p);
+elseif moving
     loStart = prior.loStartSec + zeros(size(pulseOffsetSec));
     if hasStarts
         validateattributes(prior.loStartSecPerPulse,{'numeric'},{'vector','finite','real','numel',numel(t)});
@@ -65,19 +75,21 @@ else
     loStart = round(prior.loStartSec * cfg.fs) / cfg.fs;
     if fixedCrop && isfield(prior,'tauRefSec'), loStart = loStart + round(prior.tauRefSec*cfg.fs)/cfg.fs; end
 end
-if (moving || fixedCrop) && isfield(prior,'tauTxSec'), txDelay = prior.tauTxSec; end
-frozen = (moving || fixedCrop) && isfield(cfg,'echoMode') && strcmpi(cfg.echoMode,'stopAndGo');
+if foldBeat && isfield(prior,'tauTxSec'), txDelay = prior.tauTxSec; end
+frozen = foldBeat && isfield(cfg,'echoMode') && strcmpi(cfg.echoMode,'stopAndGo');
 validateattributes(shifts,{'numeric'},{'real','finite','vector'});
 assert(isscalar(shifts) || numel(shifts)==numel(t),'RCMC 位移须为标量或逐脉冲向量。');
 
 %% 2. 计算每脉冲时域截窗起始时刻（与 isarpath_extract_segment 完全一致）
-segmentStartIndex = round( ...
-    (prior.loStartSec - p.timeMarginSamples / cfg.fs_scope) * cfg.fs_scope) + ...
-    ones(size(pulseOffsetSec));
-if p.timeWindowMode == "MOVING_PULSE"
+if ~partial
     segmentStartIndex = round( ...
-        (prior.loStartSec + 2 * prior.velocityMps * pulseOffsetSec / cfg.propagationSpeed - ...
-        p.timeMarginSamples / cfg.fs_scope) * cfg.fs_scope) + 1;
+        (prior.loStartSec - p.timeMarginSamples / cfg.fs_scope) * cfg.fs_scope) + ...
+        ones(size(pulseOffsetSec));
+    if p.timeWindowMode == "MOVING_PULSE"
+        segmentStartIndex = round( ...
+            (prior.loStartSec + 2 * prior.velocityMps * pulseOffsetSec / cfg.propagationSpeed - ...
+            p.timeMarginSamples / cfg.fs_scope) * cfg.fs_scope) + 1;
+    end
 end
 segmentStartSec = (segmentStartIndex - 1) / cfg.fs_scope;
 
@@ -95,7 +107,7 @@ else
 end
 
 overlapStartSec = max(max(echoStartSec, loStart), segmentStartSec);
-overlapStopSec  = min(min(echoStopSec - 1 / cfg.fs, loStart + cfg.Tr - 1 / cfg.fs), ...
+overlapStopSec  = min(min(echoStopSec - 1 / cfg.fs, loStart + loDurationSec - 1 / cfg.fs), ...
     segmentStartSec + (p.timeWindowSamples - 1) / cfg.fs_scope);
 assert(all(overlapStopSec > overlapStartSec), 'Prior-predicted echo has no LO overlap.');
 
@@ -114,11 +126,21 @@ roundTripOffsetSec = arrivalSec - loStart;
 loElapsedSec       = apertureMidpointFastSec - loStart;
 positiveIfCycles   = roundTripOffsetSec .* (cfg.fL + cfg.kr * loElapsedSec) - ...
     0.5 * cfg.kr * roundTripOffsetSec.^2;
+if partial
+    % 取本振相位减回波相位，起频差仅乘以本振自身的局部时间。
+    positiveIfCycles = positiveIfCycles + waveform.deltaFHz * loElapsedSec;
+end
 
 %% 5. 扣除脉内多普勒色散补偿引入的相位与频率偏移
 dispersionCycles = zeros(size(pulseOffsetSec));
 dispersionHz     = zeros(size(pulseOffsetSec));
-if p.dispersionCompensationEnabled
+if p.dispersionCompensationEnabled && partial
+    % 与 G3 一致，radar.doppler_dispersion_cmp 内部固定 c = 3e8 m/s。
+    dispersionScale = 2 * prior.velocityMps / 3e8;
+    if prior.beatOffsetHz < 0, dispersionScale = -dispersionScale; end
+    dispersionCycles = dispersionScale * (cfg.kr * localWindowTimeSec.^2 + fWindowHz .* localWindowTimeSec);
+    dispersionHz = dispersionScale * (2 * cfg.kr * localWindowTimeSec + fWindowHz);
+elseif p.dispersionCompensationEnabled
     dispersionScale  = 2 * prior.velocityMps / cfg.propagationSpeed;
     dispersionCycles = dispersionScale * (cfg.kr * localWindowTimeSec.^2 + cfg.fL * localWindowTimeSec);
     dispersionHz     = dispersionScale * (2 * cfg.kr * localWindowTimeSec + cfg.fL);
@@ -136,7 +158,10 @@ alignedFftFreqHz = (cropCenterBins - 1 + shifts(:)) * p.frequencyBinSpacingHz;
 instantaneousBeatHz = cfg.kr * roundTripOffsetSec + ...
     2 * velocityAtMidpointMps / cfg.propagationSpeed .* ...
     (cfg.fL + cfg.kr * (apertureMidpointFastSec - arrivalSec));
-if moving || fixedCrop
+if partial
+    instantaneousBeatHz = instantaneousBeatHz + waveform.deltaFHz;
+end
+if foldBeat
     positiveIfCycles = sign(instantaneousBeatHz) .* positiveIfCycles;
     instantaneousBeatHz = abs(instantaneousBeatHz);
 end
@@ -144,7 +169,7 @@ instantaneousBeatHz = instantaneousBeatHz - dispersionHz;
 
 % 在首脉冲处固定一个虚拟子 bin 距离门偏置，并在整个 CPI 内保持恒定（对应真实 HRRP 同一列）
 fixedGateOffsetHz = instantaneousBeatHz(1) - alignedFftFreqHz(1);
-if moving || fixedCrop
+if foldBeat
     % 与实际 HRRP 的最强整数距离门取相。子 bin 偏差乘上移动孔径中点会积累相位。
     fixedGateOffsetHz = round(instantaneousBeatHz(1)/p.frequencyBinSpacingHz) * ...
         p.frequencyBinSpacingHz - alignedFftFreqHz(1);
