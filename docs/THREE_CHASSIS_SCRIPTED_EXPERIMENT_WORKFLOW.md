@@ -6,12 +6,14 @@
 
 | 本轮目的 | 手工路线 | 预设入口 |
 |---|---|---|
+| 采集中调 `.2` 缩放、查溢出 | [第 3.3 节](#33-在线调节三路-fft-缩放) | 独立 Tcl，不重跑 `arm` |
+| 已知目标距离、速度，免 `.3` 回放 6 µs 回波 | [第 3.4 节](#34-双机箱宽带回放) | 独立 Tcl + Python，跳过三机箱预设和 RV 验包 |
 | 分机定位故障，再三机联调 | [三机箱分步自测流程](#三机箱分步自测流程) | `selftest_count` → `selftest_dds` → `selftest_hrrp` |
 | P0-1 单帧闭环、P0-2 拍频居中 | 第 2–5 节 | 第 5.3 节，单帧连续回放 |
 | P0-3 已有多帧循环源 | 第 2–3 节，按第 4 节校准后走第 6.1 节 | 第 6.1 节，外部循环播放 |
 | P0-3 台架一次只能装一帧 | 第 2–3 节，按第 4 节校准后走第 6.2 节 | 第 6.2 节，按计划分批单播 |
 
-**手工和预设二选一。** 预设自行新建会话、预检并配置参与本轮的设备。两条路线都要完成人工确认和第 7 节收尾。下文没有 `-DryRun` 的命令按实操执行，分步核对后再继续。
+**手工和预设二选一。** 预设自行新建会话、预检并配置参与本轮的设备。两条路线都要完成人工确认和第 7 节收尾。下文按实操分步核对。`exp.ps1 -DryRun` 只打印计划，第 3.4 节 Python `--dry-run` 会写离线摘要。
 
 ## 1. 系统速查
 
@@ -285,6 +287,91 @@ try {
 ```
 
 默认装载 `DdsRoot` 下的 `build\compress_20261207_232359\chassis18_H.mat`，按模式设置静默窗和周期。查 `logs\result_dds_*.json` 中 `digitalDac=1`、`rfReady=1`、`rfFault=0`、`configured=1` 及 `burstStatus`。看到 `DDS_COLDBOOT_CONFIG_PASS` 且 MATLAB 退出后，才恢复相应回放。
+
+### 3.3 在线调节三路 FFT 缩放
+
+**初始化和在线调节分开。** `repo/script/hrrp_board_arm.tcl` 会先停触发再配置，新增的三个缩放参数见下表。采集中另开 PowerShell，在 RV 工程根目录直接调用 `repo/script/hrrp_fft_scale.tcl`，不停触发、不改网络。两个 Tcl 放在 FPGA 工程的同一目录。下列参数直接传给 Vivado，`exp.ps1 arm` 未封装这些开关。
+
+| 观察到的溢出 | 调节参数 | `6us_d1` 离线起始值 |
+|---|---|---|
+| G4 距离 FFT 任一通道 | `-range_fft_scale`，两通道共用，4096 点核取低 12 位 | `0x0aaa` |
+| G6 正向 FFT | `-rcmc_fft_scale` | `0x000` |
+| G6 逆向 IFFT | `-rcmc_ifft_scale` | `0x2aa` |
+
+**先核对所加载的 BIT，按版本读状态。** 下面选择和 BIT 同目录的 LTX。旧版要独占 `u_isar_ila`，先结束其他 ILA 抓取。
+
+```powershell
+$cfg = Import-PowerShellDataFile .\bench\profiles\amd495_default.psd1
+$image = Read-Host '板上镜像目录名（6us_d1、fixg5_d2 或 dly_d3）'
+$ltxName = switch ($image) {
+    '6us_d1'   { 'myrftest_dual_6us.ltx' }
+    'fixg5_d2' { 'myrftest_dual_trig_delay_fixed_g5.ltx' }
+    'dly_d3'   { 'myrftest_dual_trig_delay.ltx' }
+    default    { throw '请先确认板上 BIT 版本' }
+}
+$ltx = "$($cfg.FpgaRoot)\exports\$image\$ltxName"
+$fft = "$($cfg.FpgaRoot)\repo\script\hrrp_fft_scale.tcl"
+$fftArgs = @('-mode','batch','-nolog','-nojournal','-source',$fft,'-tclargs',
+             '-device','*/47DRHRRP0002A/xczu47dr*','-ltx',$ltx)
+if ($image -eq '6us_d1') {
+    & $cfg.Vivado @fftArgs -status_only
+} else {
+    & $cfg.Vivado @fftArgs -status_only -check_ila
+}
+```
+
+- **`6us_d1`** 直接读 VIO `probe_in4[9:5]`。位 5–8 依次为 G4 lane 0、G4 lane 1、G6 FFT、G6 IFFT，任一置位即 `overflow_detected=1`。位 9 是 G9 总错误，单独检查。先记下三路缩放和所有状态，再清零。
+- **`fixg5_d2` / `dly_d3`** 可写缩放。加 `-check_ila` 读 `u_isar_ila` 的 `isar_status[48]` 总错误位，不能据此定位溢出核。`unknown` 不能按无溢出放行，旧版不支持在线清零。
+
+**只在 `6us_d1` 执行下例。** 强回波报溢出时增加报错级的右移量，弱回波持续无溢出时可减少右移量。每轮只改一路。例如原值为 `0x000` 且仅 `g6_fft_overflow=1` 时，可试调为 `0x001`，保持 G4 和 G6 IFFT 不变。逐条执行并比较同一回波。
+
+```powershell
+& $cfg.Vivado @fftArgs -rcmc_fft_scale 0x001
+# 新值从新接收的 CPI 生效。等旧 CPI 处理完，再清零并等 250 ms 读一次
+& $cfg.Vivado @fftArgs -clear_overflow -watch_ms 250
+& $cfg.Vivado @fftArgs -status_only
+```
+
+`-clear_overflow` 不带数值，通过 `probe_out0[7]` 同时清除溢出、触发与主机参数粘滞状态。确认观察期间收到了新 CPI，再对照峰值、噪声底和各错误位。需要回退时单独写回 `-rcmc_fft_scale 0x000`。`HRRP_FFT_SCALE_PASS` 不能单独证明没有溢出。
+
+### 3.4 双机箱宽带回放
+
+**离线验证已通过，新增在线调参与双机箱流程尚未真机上板实测。** 本节直接用已知目标初距和径向速度，免 `.3` 测速测距。按[完整指南第 12 节](THREE_CHASSIS_END_TO_END_EXPERIMENT_GUIDE.md#第-12-节-双机箱宽带回放)准备回放源、固件和触发，跳过 `boot -Target all`、常规 `arm`、`dds`、`dryrun` 和 `capture start`。
+
+1. **匹配波形。** 6 µs / 10–18 GHz 回波与 4.5 µs / 12–18 GHz 本振的斜率均为 1333.33 MHz/µs。回波扫到 12 GHz 的时刻为到达后 +1.5 µs。推荐 +50 MHz 偏置，实际本振相对起点为 +1.4625 µs，由 Python 自动计算。200 MS/s 下 4096 点 FFT 截取 1024 个 bin，距离窗宽 5.625 m。
+2. **准备 `.1`。** 暂停 B12，沿用 SD 卡固件，无需重编。MATLAB 侧仅把 `compileChassis18` 的脉宽配置为 4.5 µs，再装载波形与标定表。纯 ISAR 单次触发可选 `setBurstMode(true)` 配 `--lo-mode burst`。步进本振用 `step2x10`，若保留 1.2 ms 静默窗，须让 B12 提前相应时间。两种方式的 CH4 都对齐 ISAR 起点。退出 MATLAB 释放 12000。
+3. **初始化 `.2`。** 手动调偏，勿向 COM23 发命令。冷启动选 `exports/6us_d1/` 的 `myrftest_dual_6us.bit`、`myrftest_dual_6us.ltx`、`47DR_ISAR_HRRP_UDP.xsa`，配 `exports/6us_d1_init/` 的 `ISAR_PL_UDP_init.elf` 和 `fsbl_a53.elf`。按完整指南第 2.3 节验收 XSCT 和 COM21 后，在 RV 工程根目录执行下段。
+
+```powershell
+$cfg = Import-PowerShellDataFile .\bench\profiles\amd495_default.psd1
+$scripts = "$($cfg.FpgaRoot)\repo\script"
+$ltx6 = "$($cfg.FpgaRoot)\exports\6us_d1\myrftest_dual_6us.ltx"
+& $cfg.Vivado -mode batch -nolog -nojournal -source "$scripts\hrrp_board_arm.tcl" `
+    -tclargs -device "*/47DRHRRP0002A/xczu47dr*" -ltx $ltx6 `
+    -local_ip 192.168.10.2 -local_mac 02:00:00:00:00:02 -local_port 5000 `
+    -peer_ip 192.168.10.100 -peer_port 12001 -board_id 2 -host_params 1 -mode continuous `
+    -delay_us 0 -bias_khz 50000 -rcmc_radius 80 `
+    -range_fft_scale 0x0aaa -rcmc_fft_scale 0x000 -rcmc_ifft_scale 0x2aa -clear_overflow
+```
+
+`-bias_khz 50000` 统一 16 槽，省略会沿用 20/45 MHz 交替值。核对 `ready=3`、`host_mode=1`、`ARP_peer_ready=1` 和缩放回读。`delay_us=0 enabled=0` 表示延迟门旁路。不要再运行第 3.2 节的 1200 µs 配置。
+
+**先离线预演推表。** 下面用内置十目标检查步进本振报文，重复两帧的间隔仅作打包示例。每次用新目录。
+
+```powershell
+$plan = ".\results\plan_6us_$(Get-Date -Format 'yyyyMMdd_HHmmss_fff')"
+& $cfg.Python "$scripts\rv_hrrp_host_relay.py" --push-rv default10 --push-to both `
+    --waveform-profile 6us_8ghz_lo4p5us --lo-mode step2x10 `
+    --lo-bind 192.168.10.100 --lo-local-port 12000 --lo-sync-status --lo-relock-first `
+    --push-frames 2 --push-period-ms 32 --dry-run --output $plan
+Get-Content -Encoding UTF8 -Raw "$plan\rv_push_summary.json" | ConvertFrom-Json
+```
+
+- `--push-rv` 也可指定已有真值 JSON，按回放源填写 `R0_m`、`v_radial_mps`。不监听 12002，不带 `--dt-sec`、`--epoch-schedule` 或 `--rv-truth`。检查预演摘要中 `dry_run=true`、`lo_delays_us`、`lo_ticks_per_pulse`、`hrrp_frame_ids`，首目标 10050 m 应为 68.4625 µs。
+- `--push-to both` 先向 `.1` 推一张表并等 ACK，再给 `.2` 发参数。`lo` 只发本振表，`hrrp` 只发距离和速度（去掉 `--lo-*`）。`--push-frames` 默认 1，仅重复相同的 HRRP 参数并递增帧号。`--push-period-ms` 默认 0，超过 4 帧时必须为正，按实际触发消耗速度设置。
+- **实推**先按完整指南第 7 节窗口 1 单独启动接收器。确认目标文件、出波模式、帧数和间隔匹配，单次触发只推 1 帧。去掉 `--dry-run`，换新 `--output`。确认 `RV_PUSH_PASS`、`lo_result=0` 和发送帧数后再给触发。`.2` 无 ACK，须查完整 CPI、参数拒收及第 3.3 节溢出位。收尾时在接收窗口按 `Ctrl+C`，按第 7 节停输出。
+
+**离线复核**　在 RV 工程根目录运行 MATLAB `startup_project; summary = sim_verify_6us_partial_lo();`（[入口](../code/sim_verify_6us_partial_lo.m)），核对 `partial_moving_q400_4096` 的有效带宽 6 GHz、距离窗 5.625 m。10 m/s 低速用例与 `default10` 的高速打包示例分开评估。
 
 ## 4. RV 平均误差检查与链路时延校准
 

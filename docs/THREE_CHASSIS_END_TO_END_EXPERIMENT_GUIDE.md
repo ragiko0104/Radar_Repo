@@ -15,6 +15,8 @@
 
 第 3.2、5.2–5.3、10 节的新接口分别来自本地未提交的 P1-1、P1-2、P1-3。上机前请核对服务器工作树是否已部署对应改动。各仓库同步基线、离线回归和实机批次见[交接文档](AGENT_HANDOFF_20261211.md)。
 
+**新增操作**　采集中调节 `.2` 见[第 3.3 节](#33-在线调节三路-fft-缩放)。已知目标距离和速度、免 `.3` 回放 6 µs / 10–18 GHz 回波时，直接走[第 12 节](#第-12-节-双机箱宽带回放)。这两项新增流程尚未真机上板实测，A/B 的历史实测结果只适用于原配置。
+
 ---
 
 ## 参数化脚本快速入口（`bench/exp.ps1`）
@@ -395,13 +397,12 @@ if ($xsctRc -ne 0) { throw "count XSCT boot failed with $xsctRc" }
 
 ### 2.3 `.2` 匹配滤波机箱（`HRRP_UDP`）通过 SSH → PowerShell 完整烧录与冷启动
 
-`.2` 机箱同样复用 `launch_count_ps_init.tcl` 按 `-cable "*47DRHRRP0002A*"` 精准冷启动，后台抓取 **`COM21`（115200）** 串口日志。先按所需模式选择镜像变量（配套 `fsbl_a53.elf` 与 `ISAR_PL_UDP_init.elf` 均已上传至服务器）：
+`.2` 机箱复用 `launch_count_ps_init.tcl` 按 `-cable "*47DRHRRP0002A*"` 冷启动，后台抓取 **`COM21`（115200）** 串口日志。`$HRRP_MODE` 是本节的镜像选择变量。第 12 节使用 `6us_d1` 时，先确认五个配套文件已部署到服务器，烧录后返回第 12 节，跳过常规 A/B 配置。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
 
-# === 选择模式 A（推荐新版：fixg5_d2）或模式 B（旧版兼容：dly_d3）===
-$HRRP_MODE = "A"   # 改为 "B" 切换旧版动态 G5 (dly_d3)
+$HRRP_MODE = "A"   # 三机箱选 A 或 B，第 12 节改为 "6us_d1"
 
 if ($HRRP_MODE -eq "A") {
     $BIT_HRRP  = "$env:FPGA_ROOT\exports\fixg5_d2\myrftest_dual_trig_delay_fixed_g5.bit"
@@ -409,12 +410,20 @@ if ($HRRP_MODE -eq "A") {
     $XSA_HRRP  = "$env:FPGA_ROOT\exports\fixg5_d2\47DR_ISAR_HRRP_UDP.xsa"
     $FSBL_HRRP = "$env:FPGA_ROOT\exports\fixg5_d2_init\fsbl_a53.elf"
     $ELF_HRRP  = "$env:FPGA_ROOT\exports\fixg5_d2_init\ISAR_PL_UDP_init.elf"
-} else {
+} elseif ($HRRP_MODE -eq "B") {
     $BIT_HRRP  = "$env:FPGA_ROOT\exports\dly_d3\myrftest_dual_trig_delay.bit"
     $LTX_HRRP  = "$env:FPGA_ROOT\exports\dly_d3\myrftest_dual_trig_delay.ltx"
     $XSA_HRRP  = "$env:FPGA_ROOT\exports\dly_d3\47DR_ISAR_HRRP_UDP.xsa"
     $FSBL_HRRP = "$env:FPGA_ROOT\exports\dly_d3_init\fsbl_a53.elf"
     $ELF_HRRP  = "$env:FPGA_ROOT\exports\dly_d3_init\ISAR_PL_UDP_init.elf"
+} elseif ($HRRP_MODE -eq "6us_d1") {
+    $BIT_HRRP  = "$env:FPGA_ROOT\exports\6us_d1\myrftest_dual_6us.bit"
+    $LTX_HRRP  = "$env:FPGA_ROOT\exports\6us_d1\myrftest_dual_6us.ltx"
+    $XSA_HRRP  = "$env:FPGA_ROOT\exports\6us_d1\47DR_ISAR_HRRP_UDP.xsa"
+    $FSBL_HRRP = "$env:FPGA_ROOT\exports\6us_d1_init\fsbl_a53.elf"
+    $ELF_HRRP  = "$env:FPGA_ROOT\exports\6us_d1_init\ISAR_PL_UDP_init.elf"
+} else {
+    throw '请选择 A、B 或 6us_d1'
 }
 
 $uartLog = "$env:SESSION\hrrp_coldboot_com21.log"
@@ -489,6 +498,8 @@ Get-NetNeighbor -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '192.168
 
 ### 3.2 配置 `.2` 匹配滤波机箱（`hrrp_board_arm.tcl`）
 
+**下面的 1200 µs 延迟只适用于带 RV 前段的三机箱帧。** `6us_d1` 纯 ISAR 回放改用第 12 节的零延迟命令。正式 arm 会先停板内触发、按参数配置网络与 VIO，再使能采集。回放中调缩放用第 3.3 节。
+
 第 2.3 节已由 XSCT 烧好 BIT 与 PS ELF。服务器部署 P1-1 脚本后，使用原生 `hrrp_board_arm.tcl -ltx <path>` 绑定同一模式的探针，保留 RFDC/LMK 初始化状态。`-ltx` 可与 `-status_only` 组合，与 `-program` 互斥。仅当两项 `-program`、`-ltx` 都省略且设备当前 `PROBES.FILE` 为空时，脚本才回退到旧 `dly_d2.ltx`（完整路径为 `exports/dly_d2/myrftest_dual_trig_delay.ltx`）。
 
 ```powershell
@@ -506,7 +517,7 @@ Get-NetNeighbor -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '192.168
 ```
 
 **验收判据**：
-- `DDR=3`、`host_mode=1`、`delay_us=1200`、`enabled=1`、`u_udp_vio` 中 `local_ip=192.168.10.2 peer_port=12001 board_id=2`；
+- DDR 状态行 `ready=3`，另查 `host_mode=1`、`delay_us=1200`、`enabled=1` 及 `u_udp_vio` 中的 `local_ip=192.168.10.2`、`peer_port=12001`、`board_id=2`。
 - 模式 A 下额外确认 **`rcmc_radius=250 effective_radius=250`**。
 
 只读 VIO 状态时使用同一份 LTX。
@@ -518,9 +529,53 @@ Get-NetNeighbor -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '192.168
 
 > 历史兼容方式通过 `experiment_hw_helpers_only` Tcl 包装脚本预绑探针，适用于尚未部署 P1-1 的旧脚本。
 
+### 3.3 在线调节三路 FFT 缩放
+
+新版 `repo/script/hrrp_board_arm.tcl` 支持在初始化时写入下表参数。独立的 `repo/script/hrrp_fft_scale.tcl` 复用同目录的 arm 脚本，只操作 `u_isar_vio` 的缩放与状态，**不停触发、不改网络**。两份脚本须一起部署。始终用与板上 BIT 配套的 `-ltx`。
+
+| 参数 | 寄存器与用途 | `6us_d1` 离线基线 |
+|---|---|---|
+| `-range_fft_scale` | `probe_out1`，G4 两路共用的距离 FFT 缩放，16 位，4096 点核只用低 12 位 | `0x0aaa` |
+| `-rcmc_fft_scale` | `probe_out2`，G6 RCMC 正向 FFT，12 位 | `0x000` |
+| `-rcmc_ifft_scale` | `probe_out3`，G6 RCMC 逆向 IFFT，12 位 | `0x2aa` |
+| `-clear_overflow` | 无值开关。新版通过 `probe_out0[7]` 清粘滞状态，与 arm 默认的 `-clear_sticky 1` 共用清零脉冲 | 清前先保存读数 |
+| `-bias_khz 50000` | 仅 arm 支持。单值写满 16 个频偏槽，省略时仍交替写 20000 / 45000 kHz | 统一 +50 MHz |
+
+**先读回。** 沿用第 1.2、2.3 节变量。`6us_d1` 直接读 VIO。`fixg5_d2` 和 `dly_d3` 需要 `-check_ila`，不要与第 7 节的 ILA 抓取并发。
+
+```powershell
+$fftScript = "$env:FPGA_ROOT\repo\script\hrrp_fft_scale.tcl"
+$fftArgs = @('-mode','batch','-nolog','-nojournal','-source',$fftScript,
+             '-tclargs','-device','*/47DRHRRP0002A/xczu47dr*','-ltx',$LTX_HRRP)
+if ($HRRP_MODE -eq '6us_d1') {
+    & $VIVADO @fftArgs -status_only
+} else {
+    & $VIVADO @fftArgs -status_only -check_ila
+}
+```
+
+| 板上版本 | 如何判读 |
+|---|---|
+| `6us_d1` | `probe_in4[9:5]` 从低到高为 `[5]` G4 lane 0、`[6]` G4 lane 1、`[7]` G6 FFT、`[8]` G6 IFFT、`[9]` G9 总错误。只有前四项参与 `overflow_detected` 和 `-fail_on_overflow`。单独出现 `g9_error_sticky=1` 时还要排查其他错误。 |
+| `fixg5_d2` / `dly_d3` | 可调三路缩放。`-check_ila` 立即抓 `u_isar_ila`，从 128 位 `isar_status_1` 读 `isar_status[48]` 总错误位。无法定位具体 FFT 核，也不支持在线清零。`overflow_detected=unknown` 表示缺少逐核探针。 |
+
+**按回波调整，再重新观察。** 缩放字是各级右移量的编码，可用十进制或 `0x` 十六进制。强回波出现溢出时，从最先报错的级开始增加右移量。弱回波且持续无溢出时，逐级减少右移量，对照同一目标的峰值和噪声底。每轮只改一路，保留可回退的原值。
+
+```powershell
+# 仅 6us_d1，分行执行。第一行示范写回三路基线，微调时只传要改的一项
+& $VIVADO @fftArgs -range_fft_scale 0x0aaa -rcmc_fft_scale 0x000 -rcmc_ifft_scale 0x2aa
+# 等旧 CPI 处理完，保存状态后再清零。确保观察期内有新参数和有效回波
+& $VIVADO @fftArgs -clear_overflow -watch_ms 250
+& $VIVADO @fftArgs -status_only -fail_on_overflow
+```
+
+脚本只写指定的影子寄存器，回读后翻转 `probe_out0[6]` 一并提交，从新接收的 CPI 生效。`-clear_overflow` 同时清触发和主机参数相关粘滞状态。`-watch_ms 250` 等待 250 ms 后读一次，`-status_only` 只读不清。确认有新 CPI 落盘后再看四个溢出位和总错误位。`HRRP_FFT_SCALE_PASS` 只说明脚本执行完成。
+
 ---
 
 ## 第 4 节：通过 SSH + PowerShell（无头 MATLAB）配置 `.1` 信号产生机箱
+
+本节命令按三机箱 A/B 模式装表。6 µs 回放须先按第 12.2 节调整 `compileChassis18` 脉宽并选择触发模式，不能直接沿用下面的默认装表命令。
 
 > **冷启动必做**：`.1` 机箱从 SD 卡 `BOOT.BIN` 冷启动后仅完成 PS/RFDC 初始化（`rfReady=1`），PL 侧复位值为 `configured=0, armed=0, burst_mode=0, motion=0, quiet_words=0`。每次 `.1` 断电重启后，**必须**在启动中继前执行一次波形与 18 GHz 机箱实测标定表装载。
 
@@ -953,3 +1008,95 @@ fprintf('MD_ZT_SESSION_EVAL_DONE\n');
 | **第 9 节报未定义函数 `normxcorr2`** | 服务器 MATLAB 未装 Image Processing Toolbox，按第 9 节改用纯基础 MATLAB `fft2 / ifft2` 2D NCC 即可。 |
 | **`.3` 收不到有效目标或信噪比偏低** | 检查 `.3` DDMZM 偏压控制（`COM13` 运行 `ddmzm_bias_ctl.py start`）及 `.2` 手动偏压开关位置（切勿对 `COM23` 下发脚本命令）。 |
 | **`md_zt_eval_measured_session` 返回 `INSUFFICIENT_FRAMES`** | 微动模式识别要求单目标至少 `9` 个有效历元帧，请检查 `allFrameEpochsSec` 数量与 `cpi_*.bin` 完整性。 |
+
+## 第 12 节 双机箱宽带回放
+
+**适用条件**　回放源提供 6 µs / 10–18 GHz 回波，目标初距和径向速度已知。上位机直接给 `.1` 推本振时延表、给 `.2` 推距离和速度，免去 `.3` 测速测距及 UDP 12002 接收。跳过 `.3` 烧录、调偏和 RV 验包，也不要启动第 7 节窗口 2 的常规中继。`bench/exp.ps1` 的 A/B 预设仍对应原三机箱帧。
+
+### 12.1 本振为什么取 4.5 µs
+
+去斜要让两路扫频斜率相同，才能把同一距离的回波压到稳定拍频。回波扫过 8 GHz，`.1` 可用的 12–18 GHz 只覆盖其中的 6 GHz。
+
+$$
+K=\frac{8000\ \mathrm{MHz}}{6\ \mu\mathrm{s}}
+ =\frac{6000\ \mathrm{MHz}}{4.5\ \mu\mathrm{s}}
+ \approx 1333.33\ \mathrm{MHz}/\mu\mathrm{s}.
+$$
+
+- **起点**　回波到达后再过 `2 GHz / K = 1.5 µs` 才扫到 12 GHz。推荐拍频偏置 `+50 MHz`，本振提前 `50 MHz / K = 37.5 ns`。不计链路校准时，首脉冲本振起点为 `2R/c + 1.4625 µs`，例如 `R=10050 m` 时为 `68.4625 µs`。下文的波形配置已算入这两项，勿再用 `--lo-offset-us` 补 1.5 µs，也不要套用旧 RV 距偏。
+- **截窗**　200 MS/s 下取 900 点，G4 补零做 4096 点 FFT，频率间隔 48.828125 kHz。+50 MHz 落在零基 bin 1024，G5 固定截取 512–1535 共 1024 点，可避开旧 +20 MHz 方案左侧跨过直流的问题。按 `c = 3×10⁸ m/s`，距离窗宽 `1024 × (200 MHz / 4096) × c / (2K) = 5.625 m`。名义距离分辨率由有效 6 GHz 决定，约 2.5 cm。
+
+### 12.2 准备固件和触发
+
+1. 按第 1.2 节初始化环境并新建 `$env:SESSION`。暂停 AWG 和 B12，保留第 0 节的共参考、电平与 `.2` 手动调偏。核对 10GbE、`.2` JTAG、COM21 及本机 UDP 12000、12001。
+2. `.2` 在第 2.3 节把赋值行改为 `$HRRP_MODE = "6us_d1"` 再执行该节。`exports/6us_d1/` 提供 `myrftest_dual_6us.bit`、`myrftest_dual_6us.ltx`、`47DR_ISAR_HRRP_UDP.xsa`，`exports/6us_d1_init/` 提供 `ISAR_PL_UDP_init.elf` 和 `fsbl_a53.elf`。核对 XSCT 与 COM21 后保留同版 `$LTX_HRRP`，后续禁止再次 `-program`。
+3. `.1` 沿用 SD 卡 `BOOT.BIN`，**无需重编固件**。在第 4 节所用 MATLAB 驱动的 `compileChassis18` 波形配置中保留 12–18 GHz，仅把脉宽设为 4.5 µs（秒制 `4.5e-6`），重新编译并装载波形和标定表。核对 `configured=1`、`rfReady=1`、`rfFault=0`，退出 MATLAB 释放 12000。Python 的 `--waveform-profile` 只决定推表时序与占用检查，不会改写 DDS 波形。
+
+**以 ISAR 首个 PRI 起点为 `.2` 的外触发时刻。** 没有 RV 前段时，CH4 不再提前 1200 µs 触发。`.1` 的 B12 时刻要和所选出波模式配对，先用示波器核对首尾脉冲。
+
+| 回放方式 | `.1` 设置与推表 | 时序 |
+|---|---|---|
+| 低速单帧、无静默窗 | `board.setBurstMode(true)`，`--lo-mode burst` | CH3+ 和 CH4 都对齐 ISAR 起点。一次推表配一次触发，输出 32 个 PRI |
+| 步进本振、保留原周期静默窗 | `board.setMotionCycle(1.2, 32)`，`--lo-mode step2x10` | B12 比 CH4 提前 1.2 ms，静默后进入 32 × 1 ms 的 ISAR 段。CH4 仍在 ISAR 起点触发 |
+
+### 12.3 零延迟初始化 HRRP
+
+保持触发暂停。在第 2.3 节的窗口执行，显式覆盖旧的交替频偏和缩放。`-rcmc_radius 80` 对应离线低速用例。
+
+```powershell
+if ($HRRP_MODE -ne '6us_d1') { throw '先核对第 2.3 节所选镜像' }
+& $VIVADO -mode batch -nolog -nojournal -source "$env:FPGA_ROOT\repo\script\hrrp_board_arm.tcl" `
+    -tclargs -device "*/47DRHRRP0002A/xczu47dr*" -ltx $LTX_HRRP `
+    -local_mac 02:00:00:00:00:02 -local_ip 192.168.10.2 -peer_ip 192.168.10.100 `
+    -local_port 5000 -peer_port 12001 -board_id 2 -host_params 1 -mode continuous `
+    -delay_us 0 -bias_khz 50000 -rcmc_radius 80 `
+    -range_fft_scale 0x0aaa -rcmc_fft_scale 0x000 -rcmc_ifft_scale 0x2aa -clear_overflow
+```
+
+应读到 `ready=3`、`link=1`、`configured=1`、`ARP_peer_ready=1`、`host_mode=1`、`delay_us=0 enabled=0`。这里的 `enabled` 仅表示延迟门，零延迟时为 0，采集模式仍为 `continuous`。核对 `effective_radius=80` 和三路缩放回读。
+
+### 12.4 上位机直推与采集
+
+先在同一窗口用 `--dry-run` 核对打包。下面按**低速单帧**操作，真值文件应与回放源一致，如 `{"targets":[{"R0_m":10050,"v_radial_mps":10}]}`。距离单位 m，径向速度单位 m/s，正值表示远离。只做报文预演也可用 `--push-rv default10`，该组速度为 3468 m/s，与低速仿真场景不同。
+
+```powershell
+$relay = "$env:FPGA_ROOT\repo\script\rv_hrrp_host_relay.py"
+$truth = Read-Host '与回放一致的目标 JSON 绝对路径'
+$pushArgs = @('--push-rv',$truth,'--push-to','both','--waveform-profile','6us_8ghz_lo4p5us',
+              '--lo-mode','burst','--lo-bind','192.168.10.100','--lo-local-port','12000',
+              '--lo-sync-status','--lo-relock-first','--push-frames','1','--push-period-ms','0')
+& $PY $relay @pushArgs --dry-run --output "$env:SESSION\plan"
+Get-Content -Raw -Encoding UTF8 "$env:SESSION\plan\rv_push_summary.json" | ConvertFrom-Json
+```
+
+`--dry-run` 不打开套接字，会写摘要。核对 `dry_run=true`、`lo_bias_khz`、`lo_delays_us`、`lo_ticks_per_pulse`、`hrrp_targets_q5` 和 `hrrp_frame_ids`。若换步进本振，同步改用表中的 `step2x10` 并核对 32 个 PRI 的时延。400 MHz 整数步进与逐脉冲独立取整可能有累积差，高速目标须检查末脉冲是否仍在窗内。
+
+| 参数 | 实推行为 |
+|---|---|
+| `--push-to both`（默认） | 向 `.1:5000`（板 1）推一张表，收到 ACK 后才向 `.2:5000`（板 2）发参数。含 LO 最多 10 个目标 |
+| `--push-to lo` / `--push-to hrrp` | 分别只发 `.1` 或 `.2`。单发 HRRP 可用最多 16 个目标，去掉示例里的 `--lo-*` 选项 |
+| `--push-frames N` | 默认 1。仅重复发送同一组 HRRP 距离、速度，帧号从 0 递增，无逐帧外推。LO 只推一次 |
+| `--push-period-ms T` | HRRP 发送间隔，默认 0 ms。FIFO 深度 4，超过 4 帧必须给正间隔，并按实际触发消耗节奏补送。该参数不产生硬件触发 |
+
+另开窗口，按第 1.2 节设置路径并复用同一会话，先启动第 7 节窗口 1 的 HRRP 接收器。回到推送窗口，保持 B12 暂停，换用新输出目录实推。
+
+```powershell
+& $PY $relay @pushArgs --output "$env:SESSION\live"
+Get-Content -Raw -Encoding UTF8 "$env:SESSION\live\rv_push_summary.json" | ConvertFrom-Json
+```
+
+看到 `RV_PUSH_PASS` 后核对 `dry_run=false`、`lo_result=0` 和 `hrrp_sent_frames`。`.2` 无参数 ACK，发送计数只能证明主机已发出。按计划恢复触发，核对 `queue` 消耗、`reject_sticky`、完整 `cpi_*.bin` 与第 3.3 节溢出位。每轮使用新路径，已有摘要不会被覆盖。
+
+### 12.5 离线复核与实测边界
+
+在 RV_ISAR_Path 根目录用 MATLAB 运行 [code/sim_verify_6us_partial_lo.m](../code/sim_verify_6us_partial_lo.m)。不传目录只计算并打印，对照全带宽、同带宽和三种部分带宽配置。
+
+```matlab
+startup_project
+summary = sim_verify_6us_partial_lo();
+assertSuccess(runtests('tests/test_partial_band_dechirp_6us.m'))
+```
+
+**离线验证已通过。** MATLAB 8 项测试通过。10 m/s 四点目标的 `partial_moving_q400_4096` 距离窗为 5.625 m，与同带宽参考的配准 NCC 约 0.997。FPGA 仓库 `reports/audit_6us_d1/PASS.json` 记录实现审查结果，`tb/reports/golden_6us_4096/gate_6us_d1/PASS.json` 记录用例 0、目标 0 的 32 脉冲比对，首脉冲经 DDR 模型，其余经 G2 回放。
+
+**尚未真机上板实测。** 仍需实测短脉宽出波、两机箱触发对齐、UDP 收帧及在线调缩放和清溢出效果。以上仿真指标仅作离线对照。

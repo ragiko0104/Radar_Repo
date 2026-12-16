@@ -18,6 +18,8 @@
 | A（默认） | fixg5_d2 | setMotionCycle / step2x10 | 固定窗，默认 250 bin，arm 可写 0–1024 |
 | B | dly_d3 | setBurstCycle / burst | 移窗，默认 80 bin，arm 不写半径 |
 
+采集中调 `.2` 见[在线调节 FFT](#在线调节-fft)。已知目标位置和速度时可[免 .3 回放宽带回波](#双机箱宽带回放)。两项都直接调用 FPGA 工程脚本，`exp.ps1` 没有新增模式或开关。**离线验证已通过，新增流程尚未真机上板实测。**
+
 ## 会话目标与真值
 
 `init` 和 `run-preset` 默认加载 [标准 10 目标](profiles/targets_default10.json)。用 `-TargetIndices "1,3,5"` 或 `"1..4"` 从标准列表按一基索引选择，索引不能重复。自定义运动时使用 `-TargetsJson`，两种参数互斥。以下为可保存到 `motion.json` 的 UTF-8 示例。
@@ -85,6 +87,64 @@
 1. .1 只用 SD 卡 BOOT.BIN。确认 .2 的 COM23 已手动调偏。脚本只允许在 COM13 控制 .3 偏压。`-ColdBoot` 才会在预设内烧录 .3、.2。`-Yes` 跳过确认，仍须事先完成手工步骤。
 2. 配置 DDS 前暂停 AWG B12 触发。CH1 固定 0.5 Vpp / 0 V，CH3、CH4 均为 `frame_sync`，分别固定 0.8 Vpp / +0.4 V、1.0 Vpp / +0.5 V。请勿改写电平。
 3. 检查 12000–12002 端口与旧进程。禁止向 `session_live_fixg5` 或已有采集日志的目录复采。查看未使能状态可在新会话执行 `.\bench\exp.ps1 arm -StatusOnly`，原始 VIO 日志在 `logs`。
+
+## 在线调节 FFT
+
+初始化用 `repo/script/hrrp_board_arm.tcl`。采集中用同目录的 `hrrp_fft_scale.tcl`，**不停触发、不改网络**。两者都支持 `-range_fft_scale`（G4 距离 FFT）、`-rcmc_fft_scale`（G6 FFT）、`-rcmc_ifft_scale`（G6 IFFT）。先用与板上 BIT 匹配的 LTX 读回缩放和溢出位。
+
+| `.2` 版本 | 读取与清零 |
+|---|---|
+| `6us_d1` | `-status_only` 读 VIO `probe_in4[9:5]`。位 5–8 依次指示 G4 两通道、G6 FFT、G6 IFFT 溢出，位 9 为总错误。`-clear_overflow` 通过 `probe_out0[7]` 在线清零，也清触发与主机参数粘滞状态 |
+| `fixg5_d2` / `dly_d3` | 换同版 LTX，用 `-status_only -check_ila` 抓 `u_isar_ila` 的 `isar_status[48]` 总错误位。可调缩放，无法逐核定位或在线清零。`unknown` 不代表无溢出 |
+
+以下只用于 **`6us_d1`**，逐行执行。示例写回离线基线。强回波溢出时增加对应级的右移量，弱回波无溢出时可减少右移量。一次只传要改的一路，等新 CPI 生效后再清零观察。
+
+```powershell
+$cfg = Import-PowerShellDataFile .\bench\profiles\amd495_default.psd1
+$fft = "$($cfg.FpgaRoot)\repo\script\hrrp_fft_scale.tcl"
+$ltx = "$($cfg.FpgaRoot)\exports\6us_d1\myrftest_dual_6us.ltx"
+$fftArgs = @('-mode','batch','-nolog','-nojournal','-source',$fft,'-tclargs','-ltx',$ltx)
+& $cfg.Vivado @fftArgs -status_only
+& $cfg.Vivado @fftArgs -range_fft_scale 0x0aaa -rcmc_fft_scale 0x000 -rcmc_ifft_scale 0x2aa
+& $cfg.Vivado @fftArgs -clear_overflow -watch_ms 250
+```
+
+`-watch_ms 250` 等待后读一次。确认期间有新回波和完整 CPI，再看 `overflow_detected` 及 `g9_error_sticky`。各版 LTX 选择和旧版命令见[分步流程第 3.3 节](../docs/THREE_CHASSIS_SCRIPTED_EXPERIMENT_WORKFLOW.md#33-在线调节三路-fft-缩放)。
+
+## 双机箱宽带回放
+
+6 µs / 10–18 GHz 回波扫到 12 GHz 需 1.5 µs。`.1` 用 4.5 µs / 12–18 GHz 本振保持同斜率 1333.33 MHz/µs，推荐 +50 MHz 偏置，实际相对起点 +1.4625 µs 由脚本计算。200 MS/s 下 4096 点 FFT 截 1024 个 bin，距离窗宽 5.625 m。
+
+1. `.1` 沿用 SD 卡固件，无需重编。暂停 B12，在 MATLAB `compileChassis18` 中把脉宽设为 4.5 µs，重新装载波形和标定表。
+2. `.2` 选 `exports/6us_d1/` 的 `myrftest_dual_6us.bit`、`myrftest_dual_6us.ltx`、`47DR_ISAR_HRRP_UDP.xsa` 和 `exports/6us_d1_init/` 的 `ISAR_PL_UDP_init.elf`、`fsbl_a53.elf`。CH4 对齐 ISAR 起点。
+
+**零延迟初始化会写板。** 按[分步流程第 3.4 节](../docs/THREE_CHASSIS_SCRIPTED_EXPERIMENT_WORKFLOW.md#34-双机箱宽带回放)确认冷启动成功并暂停触发后执行。`-bias_khz 50000` 写满 16 槽，省略会写回旧的 20/45 MHz。零延迟应读到 `delay_us=0 enabled=0`。
+
+```powershell
+$cfg = Import-PowerShellDataFile .\bench\profiles\amd495_default.psd1
+$ltx = "$($cfg.FpgaRoot)\exports\6us_d1\myrftest_dual_6us.ltx"
+& $cfg.Vivado -mode batch -nolog -nojournal -source "$($cfg.FpgaRoot)\repo\script\hrrp_board_arm.tcl" `
+    -tclargs -device "*/47DRHRRP0002A/xczu47dr*" -ltx $ltx `
+    -local_mac 02:00:00:00:00:02 -local_ip 192.168.10.2 -local_port 5000 `
+    -peer_ip 192.168.10.100 -peer_port 12001 -board_id 2 -host_params 1 -mode continuous `
+    -delay_us 0 -bias_khz 50000 -rcmc_radius 80 `
+    -range_fft_scale 0x0aaa -rcmc_fft_scale 0x000 -rcmc_ifft_scale 0x2aa -clear_overflow
+```
+
+**免 `.3` 直推。** 跳过 RV 验包和常规中继。`--push-rv` 接受 `default10` 或与回放一致的目标 JSON（`R0_m`、`v_radial_mps`）。下面只离线检查步进本振报文。
+
+```powershell
+$cfg = Import-PowerShellDataFile .\bench\profiles\amd495_default.psd1
+$plan = ".\results\plan_6us_$(Get-Date -Format 'yyyyMMdd_HHmmss_fff')"
+& $cfg.Python "$($cfg.FpgaRoot)\repo\script\rv_hrrp_host_relay.py" `
+    --push-rv default10 --push-to both --waveform-profile 6us_8ghz_lo4p5us `
+    --lo-mode step2x10 --lo-bind 192.168.10.100 --lo-local-port 12000 --lo-sync-status --lo-relock-first `
+    --push-frames 2 --push-period-ms 32 --output $plan --dry-run
+```
+
+`--dry-run` 不联网，会写 `rv_push_summary.json`。实推先启动 HRRP 接收器，核对出波模式和触发节奏，换新输出目录并去掉 `--dry-run`。`--push-to both` 先发 `.1` 一张表等 ACK，再发 `.2`。`lo` 只发 `.1`，`hrrp` 只发 `.2`（去掉 `--lo-*`）。`--push-frames` 和 `--push-period-ms` 只控制 `.2` 同一组距离、速度的重复发送次数和间隔。`.2` 无 ACK，须查完整 CPI。
+
+在 RV 根目录用 MATLAB 运行 `startup_project; summary = sim_verify_6us_partial_lo();`（[仿真入口](../code/sim_verify_6us_partial_lo.m)）。触发配对、单帧实推与离线结果见[完整指南第 12 节](../docs/THREE_CHASSIS_END_TO_END_EXPERIMENT_GUIDE.md#第-12-节-双机箱宽带回放)。
 
 ## 三机箱分步自测流程
 
