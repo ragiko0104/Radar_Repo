@@ -279,13 +279,15 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 
 **从 UXR CH4 拆下 `.1` 合路 RF，接回混频器 LO 口，核对 UXR CH1 仍接拍频 −20 dB 抽头。** 恢复 AWG CH4 功分至 `.3` 和 `.2`，手动确认 COM23 偏压，DDS 配置完成前暂停 B12。此轮用 33.2 ms 的完整 `zxt4`。
 
-一键执行时传入前两项预设的目录。已传目录中的结果须有布尔值 `passed=true`，缺文件或失败会在新建会话前停止。未传目录时按提示人工确认，`-SkipPrereqCheck` 显式跳过前置检查。`-ColdBoot` 可重烧 `.3` 和 `.2`。
+一键执行时传入前两项预设的目录。已有自测报告须有布尔值 `passed=true`。未传目录时按提示人工确认，`-SkipPrereqCheck` 显式跳过前置检查。`-ColdBoot` 可重烧 `.3` 和 `.2`。
 
 ```powershell
 $countDir = Read-Host 'selftest_count 会话目录'
 $ddsDir = Read-Host 'selftest_dds 会话目录'
-.\bench\exp.ps1 run-preset -Preset selftest_hrrp -CountSelfTestSession $countDir -DdsSelfTestSession $ddsDir
+.\bench\exp.ps1 run-preset -Preset selftest_hrrp -AutoCalibrate -CountSelfTestSession $countDir -DdsSelfTestSession $ddsDir
 ```
+
+上例将第 4 节的校准值同时用于验包和正式采集。去掉 `-AutoCalibrate` 则只检查前置报告，缺报告会停止。开启校准且只有原始测量文件时，仍需人工确认自测通过。桌面可加 `-ShowGui` 观摩实时 ISAR，SSH 保持默认无头模式。
 
 手动时先核验前两项。接收器可在收满后退出，中继须保留至 UXR 和 ILA 都完成。
 
@@ -314,6 +316,25 @@ try {
 ```
 
 **验收**　`complete_cpi` 达到 `-MaxCpiFrames`（默认 20），无 LO 错误。`processing.isar.validCount` 覆盖全部目标，`eval_single` 有逐目标 2D NCC 与位移。有效图像只表示有可用信号，聚焦程度需对照预览图和基准 NCC，未设统一 NCC 分值门槛。`.2` 的 `processing start to MAC complete` 最大耗时不得超过 33.2 ms。
+
+#### MATLAB 手动直采 32 ms 拍频与成像评估
+
+[`code/hil_isar_live_debug.m`](../code/hil_isar_live_debug.m)
+
+闭环中继开始下发表后，用 UXR CH1 观察去斜拍频。默认由 CH2 下降沿 0.4 V 触发，按 **200 MSa/s 采集 33.3 ms**（666 万点），覆盖 1.2 ms RV、32 ms ISAR 和 0.1 ms 余量。
+
+- `sessionDir` 填联调会话绝对路径或 `results` 下短名。`captureSource='live'` 实采并默认保存 MAT，`'file'` 读取会话内最新 CH1 MAT（可用 `captureMatPath` 指定），`'workspace'` 复用工作区的 `dsoCapture`。
+- `motionSource='auto'` 依次尝试 `'manifest'`（`frame_manifest.jsonl` 下发值）、`'rv_csv'`（`rv_frames.csv` 实测值）和 `'truth'`（场景真值）。可显式指定来源，用 `motionFrameIndex` 选对应帧，默认 `'last'`。清单已含中继距偏，勿用 `motionRangeOffsetM` 再补一次。
+
+**桌面 MATLAB**　按 `Ctrl+Enter` 依次运行第 1–4 节，只有第 2 节的 `'live'` 分支连接示波器。选中 `rcmcRadiusBins`、`phaseCompMode` 或 `motionRangeOffsetM` 的新赋值按 `F9`，**只重跑第 3、4 节**即可在同一帧上比较 HRRP、ISAR 图像与逐目标指标。
+
+**SSH 无头导出**　在工程根目录将 `$s` 设为本轮 `SESSION=` 对应的路径。下面实采一帧，离线复算时改用 `captureSource='file'`。
+
+```powershell
+& 'M:\Software\Matlab2026b\bin\matlab.exe' -batch "sessionDir='$s'; captureSource='live'; motionSource='auto'; figVisible='off'; enableSaveOutputs=true; run('$PWD\code\hil_isar_live_debug.m')"
+```
+
+结果写入会话的 `uxr\isar_debug\<时间戳>`，包括 `isar_raw_hrrp.png`、`isar_image_eval.png`、`isar_metrics.csv` 和 `isar_motion_prior.csv`。
 
 ### 时延结果怎么读
 
@@ -517,7 +538,21 @@ JSON 中对应的三个字段为 `mean_range_err_m`、`mean_vel_err_mps`、`equi
 
 例如 `mean_dR=+90 m` 对应 `+0.6000 µs`。若当前 LO 偏移为 `-0.095 µs`，共同校准用 `-RangeOffsetM -90 -LoOffsetUs -0.095`，仅校 LO 才用 `-RangeOffsetM 0 -LoOffsetUs -0.695`。**禁止组合 `-90` 与 `-0.695` 重复扣除这 0.6 µs。**
 
-`rv-error` 只给建议，不回写配置。非默认偏移需在后续 `dryrun`、`capture start` 或 `run-preset` 上显式传入，离线复算也传当轮值。共同距偏确定后，仅用独立的拍频和图像残差微调 LO，见第 5.3 节。
+`rv-error` 只给建议，不回写配置。后续命令可显式传入偏移或按第 4.4 节自动换算，离线复算也传当轮值。共同距偏确定后，仅用独立的拍频和图像残差微调 LO，见第 5.3 节。
+
+### 4.4 用前两机箱自测结果自动校准
+
+`dryrun`、`capture start` 和 `run-preset` 的 `selftest_hrrp`、`single_zxt4`、`single_rcs10`、`multiframe` 均支持 `-AutoCalibrate`。至少给一个自测会话，填绝对路径或 `-SessionRoot` 下的短目录名。先用 `-DryRun` 读取真实结果，核对 `AUTO_CAL` 中的来源、公式和生效值。
+
+```powershell
+.\bench\exp.ps1 dryrun -Session $s -AutoCalibrate -CountSelfTestSession $countDir -DdsSelfTestSession $ddsDir -DryRun
+```
+
+- `.3` 优先读 `selftest_count_result.json` 的 `rv`，否则取最新的 `dryrun_*\rv_error_summary.json`。`RangeOffsetM` 直接采用 `suggest_range_offset_m`，缺字段时取 `-range_err_m.mean`。
+- `.1` 优先读 `selftest_dds_result.json` 的 `lo`，否则取最新的 `lo_eval_*.json`。`LoOffsetUs = -commonOffsetUs`，仅补偿硬件公共时延。中继已将 `.3` 距偏用于 HRRP 和 LO，**不要再扣一次等效时延**。
+- 例如距偏建议为 `-32.55 m`、公共时延为 `0.141 µs` 时，结果为 `-RangeOffsetM -32.55 -LoOffsetUs -0.141`。显式参数逐项优先，追加 `-LoOffsetUs -0.2` 只替换 LO。未提供自测的另一侧沿用显式值或配置默认值。
+
+分步执行时，验包和采集各自传入同一组校准参数。预设只换算一次，两步共用生效值。
 
 ## 5. 场景一 · 单帧闭环与参考评估（P0-1 / P0-2）
 
@@ -533,7 +568,8 @@ JSON 中对应的三个字段为 `mean_range_err_m`、`mean_vel_err_mps`、`equi
 
 | `capture start` 选项 | 对应 viewer 行为 |
 |---|---|
-| `-Receiver viewer`（默认） | 脚本固定传 `--no-gui`。Python 的 `--isar-render` 默认开启，SSH 下默认输出成像指标，无弹窗 |
+| `-Receiver viewer`（默认） | 默认传 `--no-gui`。Python 的 `--isar-render` 默认开启，SSH 下输出成像指标，无弹窗 |
+| `-ShowGui` | 在交互式桌面在线刷新 ISAR 窗口。仅适用于 viewer，与 `-Receiver udp`、`-NoIsarRender` 互斥 |
 | `-ViewerPhaseComp dominant` / `none` | `--phase-comp` 默认 `dominant` 做特显点补偿，`none` 保留成像并关闭该补偿 |
 | `-ComputeBackend auto` / `opencl` / `cpu` | `--compute-backend` 默认先试 OpenCL GPU，`auto` 遇 OpenCL 错误可回退 CPU。显式 `opencl` 失败会报错，`cpu` 强制走 CPU |
 | `-SavePng` | 额外用 Matplotlib 保存处理到的图像，默认关闭 |
@@ -541,6 +577,12 @@ JSON 中对应的三个字段为 `mean_range_err_m`、`mean_vel_err_mps`、`equi
 | `-MaxCpiFrames` / `-MaxRvFrames` | 分别限制 viewer 的完整 CPI 数和中继的 RV 帧数。手工启动时均默认 0，即不限。`-MaxCpiFrames` 达标不会停中继 |
 
 需要改变采集方式时，**在新会话中**用下列任一行替代上面的启动行。`-Receiver udp` 不接受 viewer 成像参数，也不能在手工启动时指定 `-MaxCpiFrames`。
+
+在服务器桌面实时查看图像，并沿用前两机箱的校准。第 4.4 节列出的四种预设也可直接加 `-ShowGui`。
+
+```powershell
+.\bench\exp.ps1 capture start -Receiver viewer -ShowGui -MaxCpiFrames 20 -Session $s -AutoCalibrate -CountSelfTestSession $countDir -DdsSelfTestSession $ddsDir
+```
 
 强制 OpenCL，做特显点补偿并存图。
 
@@ -731,6 +773,21 @@ Get-Content -LiteralPath "$s\frame_manifest.jsonl" -Tail 1 -Encoding UTF8
 
 - 先看 `fittedAccelMps2`、`velSlopeAccelMps2`、`rangeFitRmsM`。有至少三个不同时刻时做距离二次拟合，两点时用速度斜率，一点时按匀速处理。
 - 再逐目标看 `numFrames` 和 `meetsMinEpochs`。**每目标须有 ≥ 9 个有效锥尖峰历元**才做识别。低于门槛显示 `INSUFFICIENT_FRAMES`，不可按 H0 记录。达标看 `selectedMode`，H0 静止锥尖、H1 纯进动、H2 纯摆动、H3 进动加摆动。
+
+### 6.4 多批次独立会话联合评估与锥尖轨迹导出
+
+各批独立建会话时，按物理历元顺序列出目录（绝对路径或 `-SessionRoot` 下短名）。下例第一行每批取 CPI 最大的完整帧（`last`，默认），第二行按各批 CPI 升序取所有完整帧（`all`），并将航迹关联门 `-TrackGateM` 从默认 500 m 放宽到 800 m。按实际数据任选一行。
+
+```powershell
+.\bench\exp.ps1 eval-md -Sessions "batch1,batch2,batch3,batch4,batch5,batch6,batch7,batch8,batch9" -BatchFrameSelection last -EpochStepSec 0.2
+.\bench\exp.ps1 eval-md -Sessions "batch1,batch2,batch3" -BatchFrameSelection all -EpochStepSec 0.2 -TrackGateM 800
+```
+
+`-EpochStepSec` 从 0 起按**选中的每一帧**递增。非等间隔时改用 `-Epochs` 给出等长、严格递增的 ISAR 首脉冲时刻。结果默认写到 `-SessionRoot` 下新建的 `eval_md_merged_<时间戳>\eval_md`，不改当前会话指针。可用 `-Session` 指定新的输出根目录。
+
+有轨迹时，`tip_trajectories_*.csv` 按目标和帧记录 `targetIndex`、`epochSec`、`tipPeakHz`、`tipRangeBin` 和拟合状态。默认导出 `eval_md_*_fig*.png`，无评估图窗时绘制 `eval_md_*_tip_tracks.png`。`-NoPlots` 跳过 PNG，保留 CSV。可从汇总 JSON 的 `tipCsvPath` 和 `pngPaths` 定位。
+
+> **同一 `t=0` 单帧重复播放**时，锥尖轨迹可能近似直线。采集仍用 `-DtSec 0`。离线测试关联时建议历元步长 **≤ 0.1 s**（如 `-EpochStepSec 0.0332`），或适当放宽 `-TrackGateM` 并核对有无串轨。重复帧只能验证处理流程，微动识别仍需每目标至少 9 个有效物理历元。
 
 ## 7. 红线、排障与收尾
 

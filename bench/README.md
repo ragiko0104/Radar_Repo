@@ -59,6 +59,15 @@
 
 中继将原始观测与固定的 **t=0** 真值按距离配对，输出平均距离误差、平均速度误差、标准差和等效时延。移动多历元数据中含有目标自身运动，应选与初始时刻一致的数据做校准。只选一种建议，`-RangeOffsetM` 替换当前距偏并作用于 HRRP 和本振，或在距离偏移为零时用 `-LoOffsetUs` 单独调整本振。脚本不自动修改配置，无匹配时不提供校准值。
 
+**用前两机箱自测结果自动校准**　将下例的 `count01`、`dds01` 换成 `-SessionRoot` 下的会话短名或绝对路径。至少提供一侧，`-DryRun` 也会读取真实文件并打印 `AUTO_CAL`。
+
+```powershell
+.\bench\exp.ps1 dryrun -AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01 -DryRun
+.\bench\exp.ps1 capture start -AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01 -ShowGui -DryRun
+```
+
+`.3` 的 `suggest_range_offset_m`（缺失时取 `-range_err_m.mean`）直接替换 `RangeOffsetM`。中继已将距偏用于 HRRP 和 LO，`.1` 仅补偿硬件公共时延，`LoOffsetUs = -commonOffsetUs`，**不重复扣除距偏**。显式偏移逐项优先，缺省侧沿用配置。分步调用时两步都要传校准参数。使用 `run-preset` 时，`selftest_hrrp`、`single_zxt4`、`single_rcs10`、`multiframe` 的验包和采集共用一次换算结果。
+
 ## 循环多帧与实时成像
 
 ```powershell
@@ -76,11 +85,12 @@
 | `-TargetIds auto` | MD_ZT 按 BIN 中出现的零基编号选取目标，也接受 `"0..9"`、`"0,2,5"`。真值随结果归档，真值标签和 BIN 槽号可不同 |
 | `-CyclicMode off/auto/force` | 默认关闭，auto 检测到回卷才解卷，force 强制重建历元。无等步长计划时请传正数 `-CyclicEpochStepSec` |
 | `-CyclicStrategy best_cycle/merge_cycles` | 默认选最佳周期，或跨周期按历元择优。可传正整数 `-ExpectedCycleLength` 指定每周期帧数，省略则由 MD_ZT 推断 |
+| `-ShowGui` | 在桌面在线刷新 ISAR 窗口。SSH 下省略，默认传 `--no-gui`。与 `-Receiver udp`、`-NoIsarRender` 互斥 |
 | `-NoIsarRender` | 默认开启实时成像。关闭后只记录 BIN 和日志，与 `-SavePng` 互斥 |
 | `-ViewerPhaseComp dominant/none` | 实时特显点补偿默认 dominant，none 关闭补偿。单帧离线参数为 `-PhaseComp` |
 | `-ComputeBackend auto/opencl/cpu` | 默认 auto，可指定 OpenCL 或 CPU。仅改变实时 viewer 的计算后端 |
 
-后面三项和 `-SavePng` 可用于 `capture start` 与 `run-preset`，仅适用于默认的 `-Receiver viewer`。脚本保持无 GUI，存图须显式开启。`eval_md_*.json` 中的 `cyclicInfo` 记录是否解卷、首末帧号、周期长度、完整周期数、选中周期及排除的回卷 CPI。
+`capture start` 和上述四个预设均可加 `-ShowGui`。后面三项和 `-SavePng` 适用于 `capture start` 与普通采集预设的默认 `-Receiver viewer`，存图须显式开启。`eval_md_*.json` 中的 `cyclicInfo` 记录是否解卷、首末帧号、周期长度、完整周期数、选中周期及排除的回卷 CPI。
 
 ## 操作前核对
 
@@ -168,7 +178,7 @@ $ddsDir = Read-Host 'selftest_dds 会话目录'
 .\bench\exp.ps1 run-preset -Preset selftest_hrrp -CountSelfTestSession $countDir -DdsSelfTestSession $ddsDir
 ```
 
-预设在会话根写同名 `selftest_*_result.json`，通过时 `passed=true`。提供的前置目录必须含对应通过记录，缺省目录会提示人工确认。`-SkipPrereqCheck` 跳过前置检查。`-ColdBoot` 在第一项只烧 `.3`，第三项烧 `.3`、`.2`。第一项已有外部短帧时可加 `-SkipAwg`，`-WithIla` 可省略。
+预设在会话根写同名 `selftest_*_result.json`，通过时 `passed=true`。上例只核对前置报告，加 `-AutoCalibrate` 才会采用测量值。缺省目录或自动校准时仅有原始测量文件，按提示人工确认。`-SkipPrereqCheck` 跳过前置检查。`-ColdBoot` 在第一项只烧 `.3`，第三项烧 `.3`、`.2`。第一项已有外部短帧时可加 `-SkipAwg`，`-WithIla` 可省略。
 
 ### 分步手动命令
 
@@ -227,6 +237,8 @@ try {
 
 `uxr -Process none` 保留原采集速度，`rv` 处理 CH3，`isar` 处理 CH1，`both` 处理所选通道。`uxr\uxr_*.json` 记录 `processing.rv`、`processing.isar`。逐目标查看图像质量和 NCC，脚本不设统一 NCC 分值门槛。
 
+**手动复核拍频与成像**　打开 [`code/hil_isar_live_debug.m`](../code/hil_isar_live_debug.m)，设置 `sessionDir`。默认 CH1 以 200 MSa/s 实采 33.3 ms，覆盖 32 ms 拍频。可用 `captureSource='file'` 回放 MAT 或 `'workspace'` 复用 `dsoCapture`。`motionSource='auto'` 依次尝试 `manifest`、`rv_csv`、`truth`。改 `rcmcRadiusBins`、`phaseCompMode`、`motionRangeOffsetM` 后只重跑第 3、4 节，比较同帧结果。
+
 `lo-eval` 默认使用 **UXR CH4**。改采其他通道时，在 `lo-eval` 或 `run-preset -Preset selftest_dds` 中传 `-Channel 1..4`（如 `-Channel 1`），同步调整接线。`lo_eval_*.json` 的 `channel` 记录所选通道。
 
 `lo-eval` 支持 40、50、64、80、128 GSa/s。`-CaptureMat` 离线读取，`-NoPlots` 关闭预览。无静默窗的单次突发可在模式 B 用 `dds -CycleMode single`，配合稀疏触发和 `lo-eval -TimebaseDelayMs 0`。`eval-latency` 输出 `latency_summary.json`，详见[分步流程与时延口径](../docs/THREE_CHASSIS_SCRIPTED_EXPERIMENT_WORKFLOW.md#三机箱分步自测流程)。
@@ -272,6 +284,15 @@ $plan = @{ Waveform='multiframe'; TargetModel='zxt4'; Epochs='0:0.2:2.0'; FirstF
 ```powershell
 .\bench\exp.ps1 eval-md -TargetIds "0..9" -TipGateBounds "-0.85,-0.36" -TipGateOffset 0 -NoPlots -DryRun
 ```
+
+**多批次独立会话联合评估**　按历元顺序给出绝对路径或 `-SessionRoot` 下的短名。`-BatchFrameSelection last` 默认每批选 CPI 最大的完整帧，`all` 选全部完整帧，步长按选中的帧计算。
+
+```powershell
+.\bench\exp.ps1 eval-md -Sessions "batch1,batch2,batch3" -BatchFrameSelection last -EpochStepSec 0.2
+.\bench\exp.ps1 eval-md -Sessions "batch1,batch2,batch3" -BatchFrameSelection all -EpochStepSec 0.2 -TrackGateM 800
+```
+
+结果默认另存于 `eval_md_merged_<时间戳>\eval_md`。逐目标锥尖轨迹见 `tip_trajectories_*.csv` 和 PNG，汇总 JSON 的 `tipCsvPath`、`pngPaths` 记录路径。`-NoPlots` 跳过 PNG。同一 `t=0` 单帧重复播时轨迹可能近似直线，采集保持 `-DtSec 0`，离线测试宜用 **≤ 0.1 s** 的步长（如 `-EpochStepSec 0.0332`）或放宽 `-TrackGateM`。重复帧不能替代真实微动历元。
 
 ## 后台运维
 

@@ -193,6 +193,85 @@ function Parse-BenchDryRunSummary {
         lo_sent=$f['lo_sent']; lo_error=[Math]::Max($reported,[Math]::Max($rv.errors,$detail.errors)); rv_frame_id=$rv.last}
 }
 
+function Read-CalibrationJson {
+    param([string]$Path)
+    try { ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Path)) }
+    catch { throw "Cannot read calibration JSON '$Path': $($_.Exception.Message)" }
+}
+
+function Read-CalibrationReport {
+    param([string]$Session, [string]$ResultFile, [string]$Section)
+    $dir = Get-Item -LiteralPath $Session -ErrorAction SilentlyContinue
+    if ($dir -isnot [IO.DirectoryInfo]) { throw "Missing self-test session directory: $Session" }
+    $path = Join-Path $dir.FullName $ResultFile
+    if ([IO.File]::Exists($path)) {
+        $result = Read-CalibrationJson $path
+        if ($result -is [pscustomobject] -and $result.PSObject.Properties[$Section] -and $null -ne $result.$Section) {
+            return @{source=$path; data=$result.$Section}
+        }
+    }
+    if ($Section -eq 'rv') {
+        $pattern = 'dryrun_*\rv_error_summary.json'
+        $files = Get-ChildItem -LiteralPath $dir.FullName -Directory -Filter 'dryrun_*' |
+            ForEach-Object { Get-Item -LiteralPath "$($_.FullName)\rv_error_summary.json" -ErrorAction SilentlyContinue } |
+            Where-Object { !$_.PSIsContainer }
+    } else {
+        $pattern = 'lo_eval_*.json'
+        $files = Get-ChildItem -LiteralPath $dir.FullName -File -Filter $pattern
+    }
+    $latest = $files | Sort-Object LastWriteTimeUtc,FullName -Descending | Select-Object -First 1
+    if (!$latest) { throw "Missing calibration data: $path ($Section) or $Session\$pattern" }
+    return @{source=$latest.FullName; data=(Read-CalibrationJson $latest.FullName)}
+}
+
+function Get-CalibrationNumber {
+    param($Record, [string]$Field, [string]$Source)
+    # Casting null, empty strings or booleans directly to double can yield a plausible offset.
+    $message = "Expected a finite number for $Field in $Source"
+    if ($null -eq $Record -or !$Record.PSObject.Properties[$Field]) { throw $message }
+    $value = $Record.$Field
+    if ($value -is [double] -or $value -is [decimal] -or $value -is [int] -or $value -is [long]) {
+        $number = [double]$value
+    } elseif ($value -is [string]) {
+        $number = 0.0
+        if (![double]::TryParse($value, [Globalization.NumberStyles]::Float,
+            [cultureinfo]::InvariantCulture, [ref]$number)) { throw $message }
+    } else { throw $message }
+    if ([double]::IsNaN($number) -or [double]::IsInfinity($number)) { throw $message }
+    $number
+}
+
+function Get-BenchSelfTestCalibration {
+    param([string]$CountSession, [string]$DdsSession)
+    $cal = [pscustomobject]@{rangeOffsetM=$null; loOffsetUs=$null; countSource=$null; ddsSource=$null; commonOffsetUs=$null}
+    if ($CountSession) {
+        $report = Read-CalibrationReport $CountSession 'selftest_count_result.json' 'rv'
+        $cal.countSource = $report.source
+        $rv = $report.data
+        if ($rv -isnot [pscustomobject]) { throw "Missing RV object in $($cal.countSource)" }
+        foreach ($field in 'matched_targets','matched_count') {
+            if ($rv.PSObject.Properties[$field] -and (Get-CalibrationNumber $rv $field $cal.countSource) -le 0) {
+                throw "$field must be positive in $($cal.countSource)"
+            }
+        }
+        if ($rv.PSObject.Properties['suggest_range_offset_m']) {
+            $cal.rangeOffsetM = Get-CalibrationNumber $rv 'suggest_range_offset_m' $cal.countSource
+        } elseif ($rv.PSObject.Properties['range_err_m']) {
+            $cal.rangeOffsetM = -(Get-CalibrationNumber $rv.range_err_m 'mean' $cal.countSource)
+        } else {
+            throw "Missing suggest_range_offset_m or range_err_m.mean in $($cal.countSource)"
+        }
+    }
+    if ($DdsSession) {
+        $report = Read-CalibrationReport $DdsSession 'selftest_dds_result.json' 'lo'
+        $cal.ddsSource = $report.source
+        $cal.commonOffsetUs = Get-CalibrationNumber $report.data 'commonOffsetUs' $cal.ddsSource
+        # The relay already applies .3's range correction to LO. Only cancel .1's common delay here.
+        $cal.loOffsetUs = -$cal.commonOffsetUs
+    }
+    $cal
+}
+
 function Test-CompleteCpi {
     param([IO.FileInfo]$File)
     if ($File.Length -lt 262176) { return $false }

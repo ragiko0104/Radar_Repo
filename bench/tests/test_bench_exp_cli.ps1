@@ -101,10 +101,86 @@ function Test-SelfTestPreviews {
     $steps = @('init','preflight','boot','arm','dds','awg','dryrun','capture start','uxr','ila','capture stop','eval-single','eval-latency')
     $trace = Assert-PresetOrder @{Preset='selftest_hrrp'; ColdBoot=$true; Mode='B'} $steps @(
         'CONFIRM selftest_count','CONFIRM selftest_dds','"waveform":"zxt4"','"channels":["CH1"]','"processMode":"isar"',
-        'hrrp_stage_timing.py','selftest_hrrp_result.json','--lo-mode burst') @('-rcmc_radius')
+        'hrrp_stage_timing.py','selftest_hrrp_result.json','--lo-mode burst','--no-gui') @('-rcmc_radius')
     Assert-Result ($trace -match '(?s)CONFIRM selftest_dds.*STEP init.*WAIT complete_cpi >= 20.*STEP uxr .*?"targetsJson".*?targets_truth.json') 'HRRP wait and truth'
     $null = Assert-PresetOrder @{Preset='selftest_hrrp'; ColdBoot=$true; SkipPrereqCheck=$true} $steps @(
         'SKIP selftest_count','CONFIRM .1 SD') @('CONFIRM selftest_count','CONFIRM selftest_dds')
+}
+
+function Test-CalibrationPreviews {
+    $base = "$root\calibration"
+    $count = "$base\count"
+    $dds = "$base\dds"
+    foreach ($dir in "$count\dryrun_01","$count\dryrun_02",$dds) { [void][IO.Directory]::CreateDirectory($dir) }
+    $rvPath = "$count\dryrun_01\rv_error_summary.json"
+    $loPath = "$dds\lo_eval_01.json"
+    # The newest measurements need not have the highest filename.
+    Write-BenchText "$count\dryrun_02\rv_error_summary.json" '{"suggest_range_offset_m":-99}'
+    Write-BenchText "$dds\lo_eval_02.json" '{"commonOffsetUs":9}'
+    [IO.File]::SetLastWriteTimeUtc("$count\dryrun_02\rv_error_summary.json",[datetime]::UtcNow.AddDays(-1))
+    [IO.File]::SetLastWriteTimeUtc("$dds\lo_eval_02.json",[datetime]::UtcNow.AddDays(-1))
+    Write-BenchText $rvPath '{"matched_targets":10,"suggest_range_offset_m":-32.55,"suggest_lo_offset_us":-0.358}'
+    Write-BenchText $loPath '{"commonOffsetUs":0.141}'
+    $opts = @{SessionRoot=$base; AutoCalibrate=$true; CountSelfTestSession='count'; DdsSelfTestSession=$dds}
+    $offsets = '--range-offset-m -32.55 --lo-offset-us -0.141'
+    Assert-Preview dryrun '' $opts @('AUTO_CAL',$rvPath,$loPath,'-commonOffsetUs','RangeOffsetM=-32.55 LoOffsetUs=-0.141',$offsets)
+    Assert-Preview capture start ($opts + @{ShowGui=$true}) @($offsets,'hrrp_realtime_isar_viewer.py') @('--no-gui')
+    Assert-Preview dryrun '' ($opts + @{LoOffsetUs=-0.2}) @('CLI override','--range-offset-m -32.55 --lo-offset-us -0.2')
+    Assert-Preview capture start ($opts + @{RangeOffsetM=0}) @('--range-offset-m 0 --lo-offset-us -0.141','--no-gui')
+    foreach ($name in 'selftest_hrrp','single_zxt4','single_rcs10','multiframe') {
+        $text = & $cli run-preset -Preset $name @opts -ShowGui -DryRun 6>&1 | Out-String -Width 8192
+        Assert-Result ([regex]::Matches($text,'(?m)^AUTO_CAL ').Count -eq 1) "$name calibrates once"
+        Assert-Result ([regex]::Matches($text,[regex]::Escape($offsets)).Count -eq 2) "$name dryrun and capture offsets"
+        Assert-Result ($text.Contains('hrrp_realtime_isar_viewer.py') -and !$text.Contains('--no-gui')) "$name GUI"
+    }
+
+    # Self-test reports take priority over raw files. Zero is a real measurement.
+    $countResult = "$count\selftest_count_result.json"
+    $ddsResult = "$dds\selftest_dds_result.json"
+    Write-BenchText $countResult '{"passed":true}'
+    Write-BenchText $ddsResult '{"passed":true}'
+    Assert-Preview dryrun '' $opts @($rvPath,$loPath,$offsets)
+    Write-BenchText $countResult '{"passed":true,"rv":{"matched_targets":1,"range_err_m":{"mean":12.5}}}'
+    Write-BenchText $ddsResult '{"passed":true,"lo":{"commonOffsetUs":0}}'
+    $cal = Get-BenchSelfTestCalibration -CountSession $count
+    Assert-Result ($cal.countSource -eq $countResult -and $cal.rangeOffsetM -eq -12.5 -and
+        $null -eq $cal.loOffsetUs -and $null -eq $cal.commonOffsetUs -and $null -eq $cal.ddsSource) 'count only, negate mean'
+    $cal = Get-BenchSelfTestCalibration -DdsSession $dds
+    Assert-Result ($cal.ddsSource -eq $ddsResult -and $cal.commonOffsetUs -eq 0 -and $cal.loOffsetUs -eq 0 -and
+        $null -eq $cal.rangeOffsetM -and $null -eq $cal.countSource) 'DDS only, zero delay'
+    Assert-Preview run-preset '' ($opts + @{Preset='selftest_hrrp'}) @("CHECK $countResult","CHECK $ddsResult",
+        '--range-offset-m -12.5 --lo-offset-us 0','--no-gui')
+    Assert-Preview dryrun '' @{AutoCalibrate=$true; CountSelfTestSession=$count} @('--range-offset-m -12.5 --lo-offset-us -0.095')
+    Assert-Preview dryrun '' @{SessionRoot=$base; AutoCalibrate=$true; DdsSelfTestSession='dds'} @('--range-offset-m -90 --lo-offset-us 0')
+    Write-BenchText $ddsResult '{"passed":false,"lo":{"commonOffsetUs":0.14}}'
+    Assert-Rejected { & $cli run-preset -Preset selftest_hrrp @opts -DryRun } 'Prerequisite failed'
+    Write-BenchText $ddsResult '{"lo":{"commonOffsetUs":"Infinity"}}'
+    Assert-Rejected { & $cli dryrun @opts -DryRun } 'finite.*commonOffsetUs'
+    Write-BenchText $ddsResult '{"lo":{}}'
+    Assert-Rejected { Get-BenchSelfTestCalibration -DdsSession $dds } 'commonOffsetUs.*selftest_dds_result'
+    Write-BenchText $ddsResult '{"lo":'
+    Assert-Rejected { Get-BenchSelfTestCalibration -DdsSession $dds } 'calibration JSON.*selftest_dds_result'
+    Write-BenchText $countResult '{"rv":{"matched_targets":0,"suggest_range_offset_m":1}}'
+    Assert-Rejected { & $cli dryrun @opts -DryRun } 'matched_targets'
+    Write-BenchText $countResult '{"rv":{"matched_count":0,"suggest_range_offset_m":null}}'
+    Assert-Rejected { Get-BenchSelfTestCalibration $count } 'matched_count'
+    Write-BenchText $countResult '{"rv":{"suggest_range_offset_m":1.7976931348623157e308}}'
+    Assert-Result ((Get-BenchSelfTestCalibration $count).rangeOffsetM -eq [double]::MaxValue) 'finite JSON double'
+    foreach ($bad in 'null','"NaN"','false','""','[1]') {
+        Write-BenchText $countResult ('{"rv":{"suggest_range_offset_m":'+$bad+'}}')
+        Assert-Rejected { Get-BenchSelfTestCalibration $count } 'finite.*suggest_range_offset_m'
+    }
+    Assert-Preview dryrun '' @{CountSelfTestSession=$count; DdsSelfTestSession='missing'} @(
+        '--range-offset-m -90 --lo-offset-us -0.095') @('AUTO_CAL')
+    Assert-Rejected { & $cli dryrun -AutoCalibrate -DryRun } 'AutoCalibrate.*CountSelfTestSession.*DdsSelfTestSession'
+    Assert-Rejected { & $cli capture start -AutoCalibrate -DdsSelfTestSession missing -SessionRoot $base -DryRun } 'Missing session'
+    Assert-Rejected { & $cli dryrun -AutoCalibrate -CountSelfTestSession $base -DryRun } 'rv_error_summary'
+    Assert-Rejected { & $cli run-preset -Preset selftest_count @opts -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli dryrun -ShowGui -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli capture start -ShowGui -Receiver udp -DryRun } 'ShowGui.*viewer'
+    Assert-Rejected { & $cli capture start -ShowGui -NoIsarRender -DryRun } 'ShowGui.*NoIsarRender'
+    Assert-Rejected { & $cli run-preset -Preset single_zxt4 -ShowGui -Receiver udp -DryRun } 'ShowGui.*viewer'
+    Assert-Rejected { & $cli run-preset -Preset multiframe -ShowGui -NoIsarRender -DryRun } 'ShowGui.*NoIsarRender'
 }
 
 function Test-SelfTestOffline {
@@ -116,6 +192,7 @@ function Test-SelfTestOffline {
     $rvMatchGateM = 500; $loOffsetUs = -0.095; $rangeOffsetM = -90; $delayUs = 1200; $rcmcRadius = 250
     $channel = 4; $sampleRateGSa = 64; $captureDurationMs = 1; $timebaseDelayMs = 1.2
     $waitTimeoutSec = 1; $maxCpiFrames = 1; $skipPrereqCheck = $false; $receiver = 'viewer'
+    $autoCalibrate = $false; $showGui = $false
     $state = @{stopped=$false; loOk=$true; failIla=$false; full=10}
     function Get-BenchManagedProcesses { [pscustomobject]@{service='relay'; state='running'} }
     function Get-BenchCaptureStats { [pscustomobject]@{complete_cpi=1; lo_error=0} }
@@ -204,7 +281,7 @@ function Test-PresetTimeoutOffline {
     $waitTimeoutSec = 1; $noEval = $false
     $cyclicPlayback = $false; $targetIndices = ''; $targetsJson = ''
     $rvMatchGateM = 500; $noRvError = $false; $rvErrorInterval = 0
-    $receiver = 'viewer'; $noIsarRender = $false; $savePng = $false
+    $receiver = 'viewer'; $noIsarRender = $false; $savePng = $false; $showGui = $false
     $viewerPhaseComp = 'dominant'; $computeBackend = 'auto'
     Assert-Rejected { Invoke-BenchPreset 'Invoke-OfflineStage' } 'Capture timeout'
     Assert-Result (($trace -join ',') -eq 'init,preflight,arm,dds,dryrun,awg,capture start,awg,capture stop') 'timeout cleanup and no eval'
@@ -331,6 +408,18 @@ function Test-PushAndIlaOffline {
     Assert-Rejected { & $cli lo-eval -Session $dir -Profile $stubProfile -PushedTableJson "$dir\lo_pushed_table.json" } 'LO evaluation failed'
     $null = & $cli ila -Target count -Session $dir -Profile $stubProfile
     Assert-Result ((Get-BenchLatencySummary $dir).ila.count.mean_us -eq 12) 'count timing output consumed'
+
+    # The stub accepts -batch, so exercise the real output reservation and JSON writer offline.
+    $batchName = Split-Path -Leaf $dir
+    $null = & $cli eval-md -Profile $stubProfile -SessionRoot $root -Sessions $batchName,$one -BatchFrameSelection all -EpochStepSec 0.2 -TrackGateM 800
+    $output = @(Get-ChildItem -LiteralPath $root -Directory -Filter 'eval_md_merged_*')
+    Assert-Result ($output.Count -eq 1 -and (Resolve-BenchSession '' $root) -eq $dir) 'new merged directory preserves pointer'
+    $json = Get-ChildItem -LiteralPath "$($output[0].FullName)\logs" -Filter 'matlab_cfg_eval-md_*.json'
+    $job = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($json.FullName))
+    Assert-Result ($job.sessionDir -eq $output[0].FullName -and $job.sessionDirs.Count -eq 2 -and
+        $job.sessionDirs[0] -eq $dir -and $job.sessionDirs[1] -eq $one -and $job.batchFrameSelection -eq 'all' -and
+        $job.epochStepSec -eq 0.2 -and $job.associationGateM -eq 800) 'merged MATLAB config on disk'
+    Assert-Rejected { & $cli eval-md -Profile $stubProfile -Session $job.sessionDir -Sessions $dir -EpochStepSec 0.2 } 'already exists'
 }
 
 function Test-EmptySerialOffline {
@@ -362,6 +451,7 @@ $awgChild = $null
 try {
     $p = Import-BenchProfile
     Test-SelfTestPreviews
+    Test-CalibrationPreviews
     Assert-Result ($p.DefaultMode -eq 'A' -and $p.Dds.HostPort -eq 12000 -and $p.ForbiddenBiasCom -eq 'COM23') 'profile'
     foreach ($name in 'A','B') {
         $cfg = Resolve-BenchModeConfig $p $name
@@ -396,11 +486,12 @@ try {
     Assert-Preview help '' @{} @('preflight','capture start','eval-single')
     Assert-Preview help arm @{} @('StatusOnly')
     Assert-Preview help awg @{} @('-ScheduleOnly','-BatchIndex','-Background')
-    Assert-Preview help eval-md @{} @('-TipGateBounds','-HrrpFrameIds')
+    Assert-Preview help eval-md @{} @('-TipGateBounds','-HrrpFrameIds','-Sessions','-BatchFrameSelection','-TrackGateM')
     Assert-Preview help init @{} @('-TargetIndices','-TargetsJson','targets_truth.json')
     Assert-Preview help rv-error @{} @('-RvCsv','-RangeOffsetM','-LoOffsetUs','-JsonOut','-RvMatchGateM')
-    Assert-Preview help capture @{} @('-NoIsarRender','-ComputeBackend','-ViewerPhaseComp','-CyclicPlayback')
-    Assert-Preview help run-preset @{} @('single_zxt4','single_rcs10','multiframe','-ColdBoot')
+    Assert-Preview help dryrun @{} @('-AutoCalibrate','-CountSelfTestSession','-DdsSelfTestSession')
+    Assert-Preview help capture @{} @('-NoIsarRender','-ComputeBackend','-ViewerPhaseComp','-CyclicPlayback','-AutoCalibrate','-ShowGui')
+    Assert-Preview help run-preset @{} @('single_zxt4','single_rcs10','multiframe','-ColdBoot','-AutoCalibrate','-ShowGui')
     Assert-Preview init '' @{Tag='trial'} @('SESSION=','_trial')
     # A new powershell.exe -File binds script parameter defaults before PSScriptRoot is set.
     $external = & "$PSHOME\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $cli capture start -SessionRoot $preview -Mode B -RangeOffsetM -90 -LoOffsetUs -0.095 -DryRun
@@ -443,7 +534,9 @@ try {
         '"tipGateSearchBoundsM":[-0.78,-0.25]','"tipGateRangeOffsetM":0.1','"rcmcSearchRadiusBins":173',
         '"hrrpFrameIds":[10,11,12]','"frameEpochsSec":[0,0.2,0.4]')
     Assert-Preview eval-md '' @{TargetIds='3'; HrrpFrameIds='0'} @('"targetIds":[3]','"hrrpFrameIds":[0]')
-    Assert-Preview eval-md '' @{} @('"targetIds":"auto"','"cyclicMode":"off"','"cyclicStrategy":"best_cycle"') @('"loOffsetUs"')
+    Assert-Preview eval-md '' @{} @('"targetIds":"auto"','"cyclicMode":"off"','"cyclicStrategy":"best_cycle"') @(
+        '"loOffsetUs"','"associationGateM"','"sessionDirs"','"batchFrameSelection"','"epochStepSec"')
+    Assert-Preview eval-md '' @{TrackGateM=0} @('"associationGateM":0') @('"sessionDirs"')
     Assert-Preview eval-md '' @{LoOffsetUs=0; TipGateBounds='[]'} @('"loOffsetUs":0','"tipGateSearchBoundsM":[]')
     Assert-Preview eval-md '' @{TargetIds='auto'; CyclicMode='auto'; CyclicEpochStepSec=0.15
         CyclicStrategy='merge_cycles'; ExpectedCycleLength=12} @('"cyclicMode":"auto"','"cyclicEpochStepSec":0.15',
@@ -474,6 +567,17 @@ try {
     }
     Assert-Rejected { & $cli run-preset -Preset multiframe -CyclicPlayback -MaxCpiFrames 0 -DryRun } 'MaxCpiFrames'
     Assert-Rejected { & $cli eval-md -CyclicEpochStepSec -1 -DryRun } 'CyclicEpochStepSec'
+    foreach ($gate in -1,[double]::NaN,[double]::PositiveInfinity,[double]::NegativeInfinity) {
+        Assert-Rejected { & $cli eval-md -TrackGateM $gate -DryRun } 'TrackGateM'
+    }
+    Assert-Rejected { & $cli eval-md -BatchFrameSelection all -DryRun } 'Sessions'
+    Assert-Rejected { & $cli eval-md -EpochStepSec 0.2 -DryRun } 'EpochStepSec'
+    Assert-Rejected { & $cli eval-md -Sessions 'a,b' -BatchFrameSelection first -DryRun } 'BatchFrameSelection'
+    Assert-Rejected { & $cli eval-md -Sessions 'a,b' -DryRun } 'Epochs'
+    Assert-Rejected { & $cli eval-md -Sessions 'a,,b' -EpochStepSec 0.2 -DryRun } 'Sessions'
+    Assert-Rejected { & $cli eval-md -Sessions 'a,b' -EpochStepSec 0 -DryRun } 'EpochStepSec'
+    Assert-Rejected { & $cli eval-md -Sessions 'a,b' -EpochStepSec ([double]::NaN) -DryRun } 'Non-finite'
+    Assert-Rejected { & $cli eval-md -Sessions 'missing' -SessionRoot $root -EpochStepSec 0.2 } 'Missing session'
     Assert-Rejected { & $cli eval-md -ExpectedCycleLength 0 -DryRun } 'ExpectedCycleLength'
     Assert-Rejected { & $cli eval-md -TargetIds '0..10' -DryRun } 'TargetIds'
     Assert-Rejected { & $cli rv-error -RvMatchGateM -1 -DryRun } 'RvMatchGateM'
@@ -499,7 +603,7 @@ try {
     Assert-Result ($trace -match '(?s)STEP preflight.*CONFIRM .*SD.*COM23.*STEP boot.*STEP capture start.*WAIT complete_cpi.*STEP ila') 'manual and wait order'
     $trace = Assert-PresetOrder @{Preset='single_rcs10'; Mode='B'; Yes=$true; MaxCpiFrames=7; WaitTimeoutSec=12} @(
         'init','preflight','arm','dds','awg','dryrun','capture start','capture stop','eval-single') @(
-        '"waveform":"rcs10"','--lo-mode burst','"rcmcRadius":80','WAIT complete_cpi >= 7 timeout=12 s') @('-rcmc_radius','launch_count_ps_init')
+        '"waveform":"rcs10"','--lo-mode burst','"rcmcRadius":80','--no-gui','WAIT complete_cpi >= 7 timeout=12 s') @('-rcmc_radius','launch_count_ps_init')
     Assert-Result ($trace -notmatch '(?m)^STEP arm .*?-RcmcRadius') 'mode B omits radius from arm step'
     $null = Assert-PresetOrder @{Preset='single_zxt4'; SkipAwg=$true; NoEval=$true} @(
         'init','preflight','arm','dds','dryrun','capture start','capture stop') @('STEP dds') @('bench_awg_tx','bench_eval_single_frame')
@@ -546,6 +650,19 @@ try {
     Assert-Result ($one -ne $two -and (Resolve-BenchSession '' $root) -eq $two -and
         (Resolve-BenchSession $one $root) -eq $one -and (Read-BenchSessionMeta $two).mode -eq 'B') 'session pointer'
     Assert-Preview arm '' @{SessionRoot=$root} @('Mode=B') @('-rcmc_radius')
+    $shortName = Split-Path -Leaf $one
+    $inputJson = ConvertTo-Json -InputObject @($one,$two) -Compress
+    Assert-Preview eval-md '' @{SessionRoot=$root; Sessions="$shortName, $two"; BatchFrameSelection='all'
+        EpochStepSec=0.2; TrackGateM=800} @('bench_eval_md_zt','eval_md_merged_',('"sessionDirs":'+$inputJson),
+        '"batchFrameSelection":"all"','"epochStepSec":0.2','"associationGateM":800') @('frameEpochsSec','targets_truth.json')
+    $merged = "$root\merged result"
+    Assert-Preview eval-md '' @{SessionRoot=$root; Session=$merged; Sessions=@($one,$two); Epochs='0,0.25'
+        EpochStepSec=0.2} @(('"sessionDirs":'+$inputJson),$merged.Replace('\','\\'),'"batchFrameSelection":"last"',
+        '"frameEpochsSec":[0,0.25]') @('"epochStepSec"','eval_md_merged_')
+    Assert-Preview eval-md '' @{Sessions=$one; CyclicEpochStepSec=0.15} @('"sessionDirs":["','"cyclicEpochStepSec":0.15') @('"epochStepSec"')
+    Assert-Rejected { & $cli eval-md -Session $two -Sessions $one -EpochStepSec 0.2 -DryRun } 'already exists'
+    Assert-Result (![IO.Directory]::Exists($merged) -and !(Get-ChildItem -LiteralPath $root -Filter 'eval_md_merged_*') -and
+        (Resolve-BenchSession '' $root) -eq $two) 'merged preview leaves session directories and pointer untouched'
     Assert-Rejected { & $cli arm -Session $two -Mode A -DryRun } 'Mode conflicts'
     $initLog = & $cli init -SessionRoot "$root\new" -Mode B -Tag offline 6>&1 | Out-String -Width 8192
     $current = Resolve-BenchSession '' "$root\new"

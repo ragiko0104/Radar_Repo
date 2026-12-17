@@ -76,6 +76,11 @@ function Confirm-SelfTestPrerequisites {
             continue
         }
         $path = "$(Get-BenchPath $prior[$name])\$($name)_result.json"
+        # Calibration can use raw measurements. They cannot certify a passed self-test.
+        if ($AutoCalibrate -and ![IO.File]::Exists($path)) {
+            Confirm-PresetStep "$name has already passed. Only raw calibration data available in $($prior[$name])."
+            continue
+        }
         Write-Host "CHECK $path passed=true"
         if (![IO.File]::Exists($path)) { throw "Missing prerequisite: $path" }
         $previous = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path))
@@ -154,7 +159,7 @@ function Invoke-HrrpSelfTest {
     Invoke-PresetStep awg @{Waveform='zxt4'}
     $offsets = @{LoOffsetUs=$LoOffsetUs; RangeOffsetM=$RangeOffsetM; RvMatchGateM=$RvMatchGateM}
     $null = Invoke-PresetStep dryrun ($offsets + @{MaxFrames=3})
-    Invoke-PresetStep capture ($offsets + @{MaxCpiFrames=$MaxCpiFrames}) start
+    Invoke-PresetStep capture ($offsets + @{MaxCpiFrames=$MaxCpiFrames; ShowGui=[bool]$ShowGui}) start
     try {
         Wait-PresetCapture -CpiCount $MaxCpiFrames
         Invoke-PresetStep uxr @{Channels='CH1'; Process='isar'; NoPlots=[bool]$NoPlots}
@@ -248,7 +253,7 @@ function Invoke-BenchPreset {
     if (!$DryRun) { $smoke | Format-List | Out-Host }
     $capture = $offsets + @{Receiver=$Receiver}
     if ($Receiver -eq 'viewer') {
-        $capture += @{NoIsarRender=[bool]$NoIsarRender; SavePng=[bool]$SavePng
+        $capture += @{NoIsarRender=[bool]$NoIsarRender; SavePng=[bool]$SavePng; ShowGui=[bool]$ShowGui
                       ViewerPhaseComp=$ViewerPhaseComp; ComputeBackend=$ComputeBackend}
         if (!$scheduled) { $capture.MaxCpiFrames = $MaxCpiFrames }
     }

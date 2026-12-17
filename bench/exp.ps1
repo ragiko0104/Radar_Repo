@@ -6,6 +6,8 @@ param(
     [Parameter(Position=1)][Alias('Action')][string]$SubCommand,
     [string]$Profile,
     [string]$SessionRoot, [string]$Session, [string]$Tag,
+    [ValidateNotNullOrEmpty()][string[]]$Sessions,
+    [ValidateSet('last','all')][string]$BatchFrameSelection = 'last', [double]$TrackGateM,
     [ValidateNotNullOrEmpty()][string]$TargetsJson, [ValidateNotNullOrEmpty()][string]$TargetIndices,
     [ValidateSet('A','B')][string]$Mode, [switch]$DryRun,
     [switch]$SkipJtag, [switch]$SkipInstruments,
@@ -29,7 +31,7 @@ param(
     [ValidateSet('best_cycle','merge_cycles')][string]$CyclicStrategy = 'best_cycle',
     [ValidateRange(1,2147483647)][int]$ExpectedCycleLength,
     [ValidateSet('viewer','udp')][string]$Receiver = 'viewer',
-    [switch]$NoIsarRender, [ValidateSet('dominant','none')][string]$ViewerPhaseComp = 'dominant',
+    [switch]$ShowGui, [switch]$NoIsarRender, [ValidateSet('dominant','none')][string]$ViewerPhaseComp = 'dominant',
     [ValidateSet('auto','opencl','cpu')][string]$ComputeBackend = 'auto',
     [ValidateRange(0,2147483647)][int]$MaxCpiFrames = 0,
     [ValidateRange(0,2147483647)][int]$MaxRvFrames = 0, [switch]$SavePng,
@@ -50,7 +52,7 @@ param(
     [ValidateNotNullOrEmpty()][string]$HrrpFrameIds,
     [ValidateSet('single_zxt4','single_rcs10','multiframe','selftest_count','selftest_dds','selftest_hrrp')][string]$Preset,
     [ValidateNotNullOrEmpty()][string]$CountSelfTestSession, [ValidateNotNullOrEmpty()][string]$DdsSelfTestSession,
-    [switch]$SkipPrereqCheck,
+    [switch]$AutoCalibrate, [switch]$SkipPrereqCheck,
     [switch]$ColdBoot, [switch]$SkipAwg, [switch]$WithIla, [switch]$WithUxr, [switch]$NoEval,
     [ValidateRange(1,2147483647)][int]$WaitTimeoutSec = 180, [switch]$Yes,
     [ValidatePattern('^(last|[1-9][0-9]*)$')][string]$BinIndex = 'last',
@@ -98,6 +100,9 @@ selftest_dds 默认检查 AWG 和 UXR，-SkipAwg 仅检查 UXR。
 @dryrun 接收 RV 数据并验证打包，不向 .1 或 .2 发包。
 .\exp.ps1 dryrun -MaxFrames 3 -DtSec 0 -RangeOffsetM -90 -LoOffsetUs -0.095
 .\exp.ps1 dryrun -TargetsJson .\motion.json -RvMatchGateM 500 -RvErrorInterval 1
+.\exp.ps1 dryrun -AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01 -DryRun
+使用 -AutoCalibrate 时至少指定一侧自测目录（绝对路径或 -SessionRoot 下短名）。.3 修正距离，.1 只取 -commonOffsetUs。
+显式 -RangeOffsetM、-LoOffsetUs 分别优先。-DryRun 也读取真实校准文件。
 默认打印距速误差，-NoRvError 可关闭。
 @rv-error 离线评估 RV 平均误差和链路时延。默认优先会话 CSV，其次最新 dryrun 的 CSV。
 .\exp.ps1 rv-error [-RvCsv 路径] [-TargetsJson 路径] [-RvMatchGateM 500] [-JsonOut 新路径]
@@ -105,6 +110,9 @@ selftest_dds 默认检查 AWG 和 UXR，-SkipAwg 仅检查 UXR。
 真值缺省取会话或 default10。按 t=0 比较，距离和本振两种校准建议不要同时应用。
 @capture 先启动接收器，随后启动中继。单帧用 -DtSec 0，多帧可改用 -UseSchedule。
 .\exp.ps1 capture start -Receiver viewer -SavePng -MaxCpiFrames 10 -MaxRvFrames 0
+.\exp.ps1 capture start -ShowGui -AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01
+SSH 默认 --no-gui。桌面用 -ShowGui 实时刷新 ISAR，仅限 viewer，与 -NoIsarRender 互斥。
+-AutoCalibrate 至少给一个自测目录，偏移换算和显式覆盖规则同 dryrun。
 .\exp.ps1 capture start -CyclicPlayback -EpochStepSec 0.2 -MaxCpiFrames 25 -ViewerPhaseComp dominant -ComputeBackend opencl
 循环模式使用固定步长，不能同时用 -UseSchedule 或 -DtSec。-MaxCpiFrames 计完整 CPI。
 viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu，首项为默认值。
@@ -137,6 +145,12 @@ viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu�
 @eval-md MD_ZT 多历元评估，默认从计划匹配时间，-Epochs 可指定各 CPI 的 ISAR 时刻。
 默认 -TargetIds auto 按实测目标评估。可用 -TargetsJson 路径覆盖归档真值。
 -TipGateBounds "[]" 关闭距离门。-LoOffsetUs 显式传入本振偏移，默认使用帧清单。
+-TrackGateM 设置航迹关联距离门（非负，默认 500 m），单会话和多会话均可用。
+.\exp.ps1 eval-md -Session .\batch01 -Epochs "0:0.2:2" -TrackGateM 1000
+-Sessions 按输入顺序合并独立会话，接受绝对路径或 -SessionRoot 下的短名。-Session 可指定新的输出目录。
+-BatchFrameSelection 默认 last，每批取 CPI 最大的完整帧，all 取各批全部完整帧。请指定 -Epochs 或 -EpochStepSec（秒）。
+.\exp.ps1 eval-md -Sessions "batch01,batch02" -BatchFrameSelection all -EpochStepSec 0.2 -TrackGateM 800 -DryRun
+.\exp.ps1 eval-md -Sessions batch01,batch02,batch03 -Epochs "0,0.2,0.4"
 .\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.2 -CyclicStrategy best_cycle -ExpectedCycleLength 11
 -CyclicMode off|auto|force 默认 off，-CyclicStrategy best_cycle|merge_cycles 默认 best_cycle。
 .\exp.ps1 eval-md -TargetIds "0..9" -TipGateBounds "-0.85,-0.36" -TipGateOffset 0 -RcmcRadius 250 -NoPlots
@@ -147,6 +161,9 @@ viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu�
 selftest_dds 默认使用 UXR CH4，推表后用 zxt4 恢复 33.2 ms 帧同步。已有外部 33.2 ms 触发或已播放 zxt4 时可用 -SkipAwg 跳过 AWG 预检与下发。
 .\exp.ps1 run-preset -Preset selftest_hrrp -CountSelfTestSession 目录 -DdsSelfTestSession 目录 -DryRun
 前置结果缺省时须确认两项自测均已通过，可用 -SkipPrereqCheck 显式跳过。
+selftest_hrrp、single_zxt4、single_rcs10、multiframe 可加 -AutoCalibrate 自动校准 dryrun 和采集。
+至少提供 -CountSelfTestSession 或 -DdsSelfTestSession，显式偏移优先。仅传目录不会自动改偏移。
+上述预设默认 --no-gui，桌面 viewer 可加 -ShowGui 实时刷新 ISAR，与 -NoIsarRender 互斥。
 .\exp.ps1 run-preset -Preset single_zxt4 -Mode A -Tag uxr -WithIla -WithUxr -MaxCpiFrames 20 -DryRun
 .\exp.ps1 run-preset -Preset single_rcs10 -LoOffsetUs -0.095 -RangeOffsetM -90 -SkipAwg -NoEval -DryRun
 .\exp.ps1 run-preset -Preset multiframe -Epochs "0:0.2:2.0" -TargetModel zxt4 -RcmcRadius 250 -DelayUs 1200 -WaitTimeoutSec 180 -DryRun
@@ -378,7 +395,7 @@ function Start-Capture {
     $file = if ($Receiver -eq 'viewer') { 'hrrp_realtime_isar_viewer.py' } else { 'hrrp_udp_receive.py' }
     $rx = @("$scripts\$file",'--bind',$p.HostIp,'--port',$p.Hrrp.HostPort,
             '--peer',$p.Hrrp.Ip,'--board',$p.Hrrp.BoardId,'--output',$Session)
-    if ($Receiver -eq 'viewer') { $rx += '--no-gui' }
+    if ($Receiver -eq 'viewer' -and !$ShowGui) { $rx += '--no-gui' }
     if ($SavePng) { $rx += '--save-png' }
     if ($MaxCpiFrames) { $rx += @('--max-frames',$MaxCpiFrames) }
     if ($Receiver -eq 'viewer') {
@@ -546,6 +563,14 @@ function Invoke-MatlabEntry {
     }
 }
 
+function Resolve-SelfTestSession {
+    param([string]$Path)
+    $Path = $Path.Trim()
+    if (!$Path) { throw 'Empty self-test session path' }
+    if (![IO.Path]::IsPathRooted($Path)) { $Path = [IO.Path]::Combine($SessionRoot,$Path) }
+    Resolve-BenchSession $Path $SessionRoot -DryRun:($DryRun -and !$AutoCalibrate)
+}
+
 $Command = $Command.ToLowerInvariant()
 $SubCommand = $SubCommand.ToLowerInvariant()
 if ($Command -eq 'capture') {
@@ -556,8 +581,9 @@ if ($Command -eq 'capture') {
 
 # Reject misplaced options so a typo cannot silently change a hardware command.
 $rvOptions = 'TargetsJson LoOffsetUs RangeOffsetM RvMatchGateM'
-$liveOptions = "$rvOptions NoRvError RvErrorInterval"
-$receiverOptions = 'Receiver SavePng NoIsarRender ViewerPhaseComp ComputeBackend'
+$calibrationOptions = 'AutoCalibrate CountSelfTestSession DdsSelfTestSession'
+$liveOptions = "$rvOptions $calibrationOptions NoRvError RvErrorInterval"
+$receiverOptions = 'Receiver SavePng ShowGui NoIsarRender ViewerPhaseComp ComputeBackend'
 $allowed = @{
     init='Tag TargetsJson TargetIndices'; preflight='SkipJtag SkipInstruments Preset'; boot='Target SkipUartCheck BootSettleSec UartWatchSec'
     bias='Com'; arm='Target RcmcRadius DelayUs Samples StatusOnly'; dds='ModelFile SilenceMs Subframes CycleMode'
@@ -571,7 +597,7 @@ $allowed = @{
     ila='Target TimeoutSec Immediate'; uxr='Channels Assess Waveform AllowWithoutRelay Process TargetsJson NoPlots'
     'eval-single'='BinIndex BinFile Waveform RcmcRadius PhaseComp NoPlots TargetsJson'
     awg='Waveform Background TargetsJson'
-    'eval-md'='TargetIds TipGateBounds TipGateOffset HrrpFrameIds Epochs RcmcRadius LoOffsetUs NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
+    'eval-md'='Sessions BatchFrameSelection TrackGateM EpochStepSec TargetIds TipGateBounds TipGateOffset HrrpFrameIds Epochs RcmcRadius LoOffsetUs NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
     'run-preset'="Preset Tag ColdBoot SkipAwg NoEval RcmcRadius DelayUs WaitTimeoutSec Yes TargetIndices $receiverOptions $liveOptions"
 }
 if ($Command -eq 'awg' -and $Waveform -eq 'multiframe') {
@@ -599,7 +625,7 @@ if ($Command -eq 'run-preset') {
             selftest_count { $allowed['run-preset'] += ' ColdBoot WithIla SkipAwg RvMatchGateM' }
             selftest_dds { $allowed['run-preset'] += ' LoOffsetUs Channel SampleRateGSa CaptureDurationMs TimebaseDelayMs SkipAwg' }
             selftest_hrrp {
-                $allowed['run-preset'] += ' ColdBoot RcmcRadius DelayUs WaitTimeoutSec MaxCpiFrames CountSelfTestSession DdsSelfTestSession SkipPrereqCheck LoOffsetUs RangeOffsetM RvMatchGateM'
+                $allowed['run-preset'] += " ColdBoot RcmcRadius DelayUs WaitTimeoutSec MaxCpiFrames $calibrationOptions SkipPrereqCheck LoOffsetUs RangeOffsetM RvMatchGateM ShowGui"
                 if (!$PSBoundParameters.ContainsKey('MaxCpiFrames')) { $MaxCpiFrames = 20 }
             }
         }
@@ -623,6 +649,11 @@ $valid = ('Command SubCommand Profile SessionRoot Session Mode DryRun Verbose De
 foreach ($option in $PSBoundParameters.Keys) {
     if ($option -notin $valid) { throw "Invalid option -$option for $key" }
 }
+if ($AutoCalibrate -and !$CountSelfTestSession -and !$DdsSelfTestSession) {
+    throw '-AutoCalibrate requires at least one self-test session directory: -CountSelfTestSession or -DdsSelfTestSession'
+}
+if ($ShowGui -and $Receiver -ne 'viewer') { throw 'ShowGui requires -Receiver viewer' }
+if ($ShowGui -and $NoIsarRender) { throw 'ShowGui conflicts with NoIsarRender' }
 if ($TargetsJson -and $TargetIndices) { throw 'TargetsJson conflicts with TargetIndices' }
 if ($NoIsarRender -and $SavePng) { throw 'NoIsarRender conflicts with SavePng' }
 if ($Receiver -eq 'udp' -and ($NoIsarRender -or $SavePng -or $PSBoundParameters.ContainsKey('ViewerPhaseComp') -or
@@ -632,14 +663,60 @@ if ($Receiver -eq 'udp' -and ($NoIsarRender -or $SavePng -or $PSBoundParameters.
 if ($CyclicPlayback -and ($UseSchedule -or $PSBoundParameters.ContainsKey('DtSec'))) {
     throw 'CyclicPlayback conflicts with UseSchedule or DtSec'
 }
-if (!$CyclicPlayback -and $PSBoundParameters.ContainsKey('EpochStepSec')) { throw 'EpochStepSec requires CyclicPlayback' }
+$mergeMd = $Command -eq 'eval-md' -and $PSBoundParameters.ContainsKey('Sessions')
+if (!$mergeMd -and $PSBoundParameters.ContainsKey('BatchFrameSelection')) { throw 'BatchFrameSelection requires -Sessions' }
+if (!$CyclicPlayback -and !$mergeMd -and $PSBoundParameters.ContainsKey('EpochStepSec')) {
+    throw 'EpochStepSec requires CyclicPlayback or eval-md -Sessions'
+}
+if ([double]::IsNaN($TrackGateM) -or [double]::IsInfinity($TrackGateM) -or $TrackGateM -lt 0) {
+    throw 'TrackGateM must be finite and nonnegative'
+}
 if ($CyclicPlayback) { $DtSec = $EpochStepSec }
 $p = Import-BenchProfile $Profile
 if (!$SessionRoot) { $SessionRoot = "$($p.RvRoot)\results" }
 if ($Command -in 'init','run-preset' -and $Session) { throw 'Use -SessionRoot for a new session' }
+if ($CountSelfTestSession) { $CountSelfTestSession = Resolve-SelfTestSession $CountSelfTestSession }
+if ($DdsSelfTestSession) { $DdsSelfTestSession = Resolve-SelfTestSession $DdsSelfTestSession }
+if (!$PSBoundParameters.ContainsKey('LoOffsetUs')) { $LoOffsetUs = $p.LoOffsetUs }
+if (!$PSBoundParameters.ContainsKey('RangeOffsetM')) { $RangeOffsetM = $p.RangeOffsetM }
+if ($AutoCalibrate) {
+    $cal = Get-BenchSelfTestCalibration -CountSession $CountSelfTestSession -DdsSession $DdsSelfTestSession
+    $rangeRule = 'profile'
+    $loRule = 'profile'
+    if ($null -ne $cal.rangeOffsetM) {
+        $rangeRule = "countSource='$($cal.countSource)' suggest_range_offset_m (fallback -range_err_m.mean)=$($cal.rangeOffsetM)"
+        if (!$PSBoundParameters.ContainsKey('RangeOffsetM')) { $RangeOffsetM = [double]$cal.rangeOffsetM }
+    }
+    if ($null -ne $cal.loOffsetUs) {
+        $loRule = "ddsSource='$($cal.ddsSource)' -commonOffsetUs=-($($cal.commonOffsetUs))=$($cal.loOffsetUs)"
+        if (!$PSBoundParameters.ContainsKey('LoOffsetUs')) { $LoOffsetUs = [double]$cal.loOffsetUs }
+    }
+    if ($PSBoundParameters.ContainsKey('RangeOffsetM')) { $rangeRule += ' (CLI override)' }
+    if ($PSBoundParameters.ContainsKey('LoOffsetUs')) { $loRule += ' (CLI override)' }
+    Write-Host "AUTO_CAL .3 $rangeRule | .1 $loRule | RangeOffsetM=$RangeOffsetM LoOffsetUs=$LoOffsetUs"
+}
 $meta = $null
 if ($Command -notin 'init','preflight','bias','run-preset') {
-    $Session = Resolve-BenchSession $Session $SessionRoot -DryRun:$DryRun
+    if ($mergeMd) {
+        if (!$Epochs -and !$PSBoundParameters.ContainsKey('EpochStepSec') -and !$PSBoundParameters.ContainsKey('CyclicEpochStepSec')) {
+            throw 'eval-md -Sessions requires -Epochs or -EpochStepSec (or -CyclicEpochStepSec)'
+        }
+        $sessionDirs = @(foreach ($part in ($Sessions -join ',').Split(',')) {
+            $dir = $part.Trim()
+            if (!$dir) { throw 'Empty entry in -Sessions' }
+            if (![IO.Path]::IsPathRooted($dir)) { $dir = [IO.Path]::Combine($SessionRoot,$dir) }
+            Resolve-BenchSession $dir $SessionRoot -DryRun:$DryRun
+        })
+        if (!$Session) {
+            $Session = "$SessionRoot\eval_md_merged_$(Get-Date -Format yyyyMMdd_HHmmssfff)"
+        }
+        $Session = Get-BenchPath $Session
+        if ([IO.Directory]::Exists($Session) -or [IO.File]::Exists($Session)) {
+            throw "Merged output already exists. Specify a new -Session path: $Session"
+        }
+    } else {
+        $Session = Resolve-BenchSession $Session $SessionRoot -DryRun:$DryRun
+    }
     if ([IO.File]::Exists("$Session\session_meta.json")) {
         $meta = Read-BenchSessionMeta $Session
         if (!$Mode) { $Mode = $meta.mode }
@@ -661,7 +738,7 @@ if ($Command -notin 'init','preflight','bias','run-preset') {
         Assert-BenchArchiveSafe $Session
         $logs = "$Session\logs"
         Assert-BenchArchiveSafe $logs
-        if (!$DryRun) { [void][IO.Directory]::CreateDirectory($logs) }
+        if (!$DryRun -and !$mergeMd) { [void][IO.Directory]::CreateDirectory($logs) }
     } else { $logs = "$Session\logs" }
 }
 if (!$Mode) { $Mode = $p.DefaultMode }
@@ -672,8 +749,6 @@ $scripts = "$($p.FpgaRoot)\repo\script"
 $allPorts = @($p.Dds.HostPort,$p.Hrrp.HostPort,$p.Count.HostPort)
 if (!$PSBoundParameters.ContainsKey('DelayUs')) { $DelayUs = $p.DelayUs }
 if (!$PSBoundParameters.ContainsKey('Samples')) { $Samples = $p.Samples }
-if (!$PSBoundParameters.ContainsKey('LoOffsetUs')) { $LoOffsetUs = $p.LoOffsetUs }
-if (!$PSBoundParameters.ContainsKey('RangeOffsetM')) { $RangeOffsetM = $p.RangeOffsetM }
 if (!$PSBoundParameters.ContainsKey('SilenceMs')) { $SilenceMs = $p.SilenceMs }
 if (!$PSBoundParameters.ContainsKey('Subframes')) { $Subframes = $p.Subframes }
 if ($Command -eq 'lo-eval' -or $Preset -eq 'selftest_dds') {
@@ -830,6 +905,14 @@ switch ($Command) {
         if ($Epochs) { $options.frameEpochsSec = @(ConvertTo-BenchEpochs $Epochs) }
         if ($Epochs -and $HrrpFrameIds -and $options.frameEpochsSec.Count -ne $options.hrrpFrameIds.Count) {
             throw 'Epochs and HrrpFrameIds must have equal lengths'
+        }
+        if ($PSBoundParameters.ContainsKey('TrackGateM')) { $options.associationGateM = $TrackGateM }
+        if ($mergeMd) {
+            $options.sessionDirs = $sessionDirs
+            $options.batchFrameSelection = $BatchFrameSelection.ToLowerInvariant()
+            if (!$Epochs -and $PSBoundParameters.ContainsKey('EpochStepSec')) { $options.epochStepSec = $EpochStepSec }
+            # Reserve the new output only after validation. Never update .current_session.
+            if (!$DryRun) { $null = New-Item -ItemType Directory -Path $Session }
         }
         Invoke-MatlabEntry bench_eval_md_zt $options
     }
