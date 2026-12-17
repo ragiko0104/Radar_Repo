@@ -59,8 +59,9 @@ function Test-SelfTestPreviews {
         '"captureDurationSec":0.00125','"timebasePositionSec":0','"captureMatPath"','input data.mat','"pushedTableJson"','"noPlots":true')
     Assert-Preview uxr '' @{Process='both'; NoPlots=$true} @('"processMode":"both"','"noPlots":true','Require running managed relay')
     Assert-Preview ila '' @{Target='count'; Immediate=$true; TimeoutSec=7} @('47DRCOUNT001A','count_ila_export.tcl',
+        "-ltx $($p.CountRoot)\myrftest_udp_vio_v1.ltx",
         '-timeout_ms 7000 -immediate','count_stage_timing.py','--clock-mhz 200.0 --out','--json-out','count_ila_timing.json'
-    ) @('47DRHRRP','-ltx','-program','-timeout_sec')
+    ) @('47DRHRRP','-program','-timeout_sec')
     Assert-Preview eval-latency '' @{} @('latency_summary.json') @('Start-Process','vivado.bat')
     Assert-Rejected { & $cli ila -Target all -DryRun } 'Target'
     Assert-Rejected { & $cli lo-eval -SampleRateGSa 32 -DryRun } 'SampleRateGSa'

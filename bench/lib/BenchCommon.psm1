@@ -227,7 +227,7 @@ function Get-BenchBoardArguments {
     if ($Command -eq 'ila') {
         $cmd += @("$scriptDir\$($Target)_ila_export.tcl",'-tclargs',$Options.Csv,'-device',$device)
         if ($Target -eq 'hrrp') { $cmd += @('-ltx',$Config.Ltx,'-timeout_sec',$Options.TimeoutSec) }
-        else { $cmd += @('-timeout_ms',($Options.TimeoutSec*1000)) }
+        else { $cmd += @('-ltx',"$root\myrftest_udp_vio_v1.ltx",'-timeout_ms',($Options.TimeoutSec*1000)) }
         if ($Options.Immediate) { $cmd += '-immediate' }
         return $cmd
     }
