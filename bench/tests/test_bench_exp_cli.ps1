@@ -46,7 +46,7 @@ function Assert-PresetOrder {
 
 function Test-SelfTestPreviews {
     foreach ($cmd in 'dds-push','eval-latency') { Assert-Preview help $cmd @{} @($cmd) }
-    Assert-Preview help lo-eval @{} @('lo-eval','UXR CH4','-Channel 1..4')
+    Assert-Preview help lo-eval @{} @('lo-eval','UXR CH4','-Channel 1..4','-SampleRateGSa 64')
     Assert-Preview help preflight @{} @('selftest_dds [-SkipAwg]')
     Assert-Preview help run-preset @{} @('selftest_count','selftest_dds [-Channel 1..4] [-SkipAwg]',
         'UXR CH4','zxt4','33.2 ms','selftest_hrrp','SkipPrereqCheck')
@@ -59,7 +59,7 @@ function Test-SelfTestPreviews {
         '--lo-mode step2x10 --lo-pri-sec 0.001 --lo-offset-us -0.095','--lo-sync-status --lo-relock-first --lo-ack-timeout-ms 200'
     ) @('--rv-','--hrrp-','--dry-run')
     Assert-Preview dds-push '' @{Mode='B'; LoOffsetUs=0} @('--lo-mode burst','--lo-offset-us 0')
-    Assert-Preview lo-eval '' @{} @('bench_lo_eval','"channel":4')
+    Assert-Preview lo-eval '' @{} @('bench_lo_eval','"channel":4','"sampleRateHz":64000000000')
     Assert-Preview lo-eval '' @{Channel=1; SampleRateGSa=128; CaptureDurationMs=1.25; TimebaseDelayMs=0; NoPlots=$true
         CaptureMat='input data.mat'; PushedTableJson='table.json'} @('bench_lo_eval','"channel":1','"sampleRateHz":128000000000',
         '"captureDurationSec":0.00125','"timebasePositionSec":0','"captureMatPath"','input data.mat','"pushedTableJson"','"noPlots":true')
@@ -90,7 +90,7 @@ function Test-SelfTestPreviews {
         'init','preflight','arm','uxr','dryrun') @('targets_truth.json') @('192.168.1.102','STEP awg','STEP boot','STEP ila')
     $trace = Assert-PresetOrder @{Preset='selftest_dds'} @('init','preflight','dds','dds-push','awg','lo-eval') @(
         'Test-Connection 192.168.1.102','Test-Connection 192.168.1.100','"waveform":"zxt4"','"channel":4',
-        'chassis18_H.mat','--push-lo-truth','targets_truth.json','"sampleRateHz":40000000000',
+        'chassis18_H.mat','--push-lo-truth','targets_truth.json','"sampleRateHz":64000000000',
         '"captureDurationSec":0.001','"timebasePositionSec":0.0012','"pushedTableJson"','selftest_dds_result.json'
     ) @('xsct.bat','COM23','STEP arm','--rv-port','--hrrp-host')
     Assert-Result ($trace -match '(?s)CONFIRM \.1 SD .*B12.*paused.*attenuator.*UXR CH4.*STEP dds ') 'DDS wiring before configuration'
@@ -114,7 +114,7 @@ function Test-SelfTestOffline {
     $sessionRoot = $root; $tag = ''; $targetIndices = '1'; $targetsJson = ''
     $dryRun = $false; $yes = $true; $coldBoot = $false; $skipAwg = $false; $withIla = $false; $noPlots = $true
     $rvMatchGateM = 500; $loOffsetUs = -0.095; $rangeOffsetM = -90; $delayUs = 1200; $rcmcRadius = 250
-    $channel = 4; $sampleRateGSa = 40; $captureDurationMs = 1; $timebaseDelayMs = 1.2
+    $channel = 4; $sampleRateGSa = 64; $captureDurationMs = 1; $timebaseDelayMs = 1.2
     $waitTimeoutSec = 1; $maxCpiFrames = 1; $skipPrereqCheck = $false; $receiver = 'viewer'
     $state = @{stopped=$false; loOk=$true; failIla=$false; full=10}
     function Get-BenchManagedProcesses { [pscustomobject]@{service='relay'; state='running'} }
@@ -311,11 +311,11 @@ function Test-PushAndIlaOffline {
     $dir = New-BenchSession $root -TargetIndices '1'
     $fake = "$root\offline_tools.cmd"
     $stubProfile = "$root\mock_push.psd1"
-    Write-BenchText $stubProfile ($profileText.Replace('LoChannel = 4',''))
-    Assert-Preview lo-eval '' @{Profile=$stubProfile} @('"channel":4')
-    Write-BenchText $stubProfile ($profileText.Replace('LoChannel = 4','LoChannel = 3'))
-    Assert-Preview lo-eval '' @{Profile=$stubProfile} @('"channel":3')
-    Assert-Preview lo-eval '' @{Profile=$stubProfile; Channel=1} @('"channel":1')
+    Write-BenchText $stubProfile ($profileText.Replace('LoChannel = 4','').Replace('LoSampleRateGSa = 64',''))
+    Assert-Preview lo-eval '' @{Profile=$stubProfile} @('"channel":4','"sampleRateHz":64000000000')
+    Write-BenchText $stubProfile ($profileText.Replace('LoChannel = 4','LoChannel = 3').Replace('LoSampleRateGSa = 64','LoSampleRateGSa = 50'))
+    Assert-Preview lo-eval '' @{Profile=$stubProfile} @('"channel":3','"sampleRateHz":50000000000')
+    Assert-Preview lo-eval '' @{Profile=$stubProfile; Channel=1; SampleRateGSa=40} @('"channel":1','"sampleRateHz":40000000000')
     Write-BenchText $stubProfile ($profileText.Replace($p.Python,$fake).Replace($p.Vivado,$fake).Replace($p.Matlab,$fake))
     # No traffic. The stubs write to the output arguments supplied by the real CLI.
     $cmd = @('@echo off','if "%1"=="-mode" exit /b 0','if "%1"=="-batch" (echo LO_EVAL_FAIL & exit /b 0)',

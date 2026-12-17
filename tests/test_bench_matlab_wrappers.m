@@ -260,6 +260,38 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             end
         end
 
+        function test_dds_busy_recovery(tc)
+            [prepare,history,client] = mock_board("A","busy");
+            cfg = struct('modelFile','unity','prepareFcn',prepare,'clientFcn',client);
+            result = bench_config_dds(cfg);
+            tc.verifyEqual(history(),["prepare","client","preStop","preStatus","preStatus", ...
+                "preClearQueue","preDelete","prepare","status","stop","clearQueue", ...
+                "setMotionCycle","arm","status","burstStatus","delete"]);
+            tc.verifyTrue(result.status.armed);
+        end
+
+        function test_dds_busy_timeout(tc)
+            [prepare,history,client] = mock_board("A","stuck");
+            cfg = struct('modelFile','unity','prepareFcn',prepare,'clientFcn',client);
+            tc.verifyError(@() bench_config_dds(cfg),'bench:DdsBusy');
+            calls = history();
+            tc.verifyEqual(calls(1:3),["prepare","client","preStop"]);
+            tc.verifyGreaterThan(nnz(calls == "preStatus"),1);
+            tc.verifyTrue(all(calls(4:end-1) == "preStatus"));
+            tc.verifyEqual(calls(end),"preDelete");
+        end
+
+        function test_dds_prepare_retry_limit(tc)
+            [prepare,history,client] = mock_board("A","busyAgain");
+            cfg = struct('modelFile','unity','prepareFcn',prepare,'clientFcn',client);
+            tc.verifyError(@() bench_config_dds(cfg),'MultiLFM:Busy');
+            tc.verifyEqual(history(),["prepare","client","preStop","preStatus","preStatus", ...
+                "preClearQueue","preDelete","prepare"]);
+            [cfg.prepareFcn,history,cfg.clientFcn] = mock_board("A","prepare");
+            tc.verifyError(@() bench_config_dds(cfg),'mock:Prepare');
+            tc.verifyEqual(history(),"prepare");
+        end
+
         function test_dds_cycle_override(tc)
             for cycleMode = ["single","burst","motion"]
                 mode = "A";
@@ -545,10 +577,12 @@ output.summaryTable = table([0;3],[9;8],[-12;3],[0.02;0.04],["H2";""], ...
     'VariableNames',{'targetIndex','numFrames','fittedAccelMps2','rangeFitRmsM','selectedMode'});
 end
 
-function [prepare,history] = mock_board(mode,fault)
+function [prepare,history,client] = mock_board(mode,fault)
 calls = strings(1,0);
 prepare = @create;
 history = @read_history;
+client = @connect;
+pollCount = 0;
 silence = 0;
 count = 0;
     function actions = read_history()
@@ -561,11 +595,26 @@ count = 0;
     function board = create(model,local,remote)
         assert(strcmp(model,'unity') && strcmp(local,'192.168.10.100') && strcmp(remote,'192.168.10.1'));
         note("prepare");
+        if fault == "prepare", error('mock:Prepare','mock'); end
+        if fault == "busyAgain" || (ismember(fault,["busy","stuck"]) && numel(calls) == 1)
+            error('MultiLFM:Busy','mock');
+        end
         board = struct('status',@state,'stop',@() note("stop"),'clearQueue',@() note("clearQueue"), ...
             'setMotionCycle',@(a,b) cycle("setMotionCycle",a,b), ...
             'setBurstCycle',@(a,b) cycle("setBurstCycle",a,b), ...
             'setBurstMode',@single_burst, ...
             'arm',@() note("arm"),'burstStatus',@burst,'delete',@() note("delete"));
+    end
+    function board = connect(local,remote)
+        assert(strcmp(local,'192.168.10.100') && strcmp(remote,'192.168.10.1'));
+        note("client");
+        board = struct('stop',@() note("preStop"),'status',@pre_status, ...
+            'clearQueue',@() note("preClearQueue"),'delete',@() note("preDelete"));
+    end
+    function st = pre_status()
+        note("preStatus");
+        pollCount = pollCount + 1;
+        st = struct('busy',fault == "stuck" || pollCount == 1);
     end
     function st = state()
         note("status");

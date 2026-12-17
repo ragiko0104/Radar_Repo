@@ -184,17 +184,22 @@ $ddsDir = Read-Host 'selftest_dds 会话目录'
 .\bench\exp.ps1 ila -Target count
 ```
 
-`selftest_dds` 默认在 `dds-push` 后下发 `zxt4`，将 M8195A 从 `.3` 自测的 1.2 ms 短帧切回 33.2 ms 完整帧。已有外部 33.2 ms 触发或 AWG 已在播放 `zxt4` 时，可给 `run-preset -Preset selftest_dds` 加 `-SkipAwg`。分步执行时给下方 `preflight` 加 `-SkipAwg` 并省略 `awg` 命令，仍需人工确认触发。
+**`.1` 自测前先在 M8195A 面板点 Stop，接好 AWG CH3+ → `.1` B12 并保持连线。** 热插拔 B12 产生的接触抖动沿可能让 `.1` 锁在随机相位。预设提示 `reconnected` 时只需确认连线，切勿拔插。保持 AWG 停止输出，依次运行 `dds` 和 `dds-push`。若旧循环仍在运行（`busy=1`），`dds` 会自动停止旧循环，等板卡空闲后清队列并重试一次配置。
+
+已载入 `zxt4` 时，推荐按下方分步操作，或给 `run-preset -Preset selftest_dds` 加 `-SkipAwg`。确认 `LO_PUSH_PASS` 后在 M8195A 面板点 **Run**，核对 33.2 ms 帧同步，再运行 `lo-eval`。外部 33.2 ms 触发源也可用 `-SkipAwg`，同样在推表成功后才开启。
+
+若 AWG 仍是 `.3` 自测的 1.2 ms 短帧，使用默认 `selftest_dds` 预设。分步时去掉下方 `preflight` 的 `-SkipAwg`，确认 `LO_PUSH_PASS` 后执行 `.\bench\exp.ps1 awg -Waveform zxt4 -Session $s`。该命令自动启动 33.2 ms 输出，无需再点 Run。
+
+UXR CH4 会将 40 GSa/s 请求量化为 64 GSa/s，4000 万点只覆盖 0.625 ms，会截断后半段目标。`lo-eval` 默认按 **64 GSa/s 采集 6400 万点**，覆盖完整的 1.0 ms PRI。
 
 ```powershell
 $s = (.\bench\exp.ps1 init -Tag dds) -replace '^SESSION=', ''
-.\bench\exp.ps1 preflight -Preset selftest_dds
-# 确认 .1 SD 启动完成，B12 保持暂停，衰减后的合路射频已接至 UXR CH4
+.\bench\exp.ps1 preflight -Preset selftest_dds -SkipAwg
+# 确认 .1 SD 启动完成，zxt4 已载入，AWG 为 Stop，B12 保持连接，衰减后的合路射频已接至 UXR CH4
 .\bench\exp.ps1 dds -Session $s
 .\bench\exp.ps1 dds-push -Session $s
-.\bench\exp.ps1 awg -Waveform zxt4 -Session $s
-if ((Read-Host '确认 LO_PUSH_PASS、AWG CH3+ 已接回 .1 B12（33.2 ms）、UXR CH2 负沿 0.4 V 和 CH4 就绪后输入 YES') -ne 'YES') { throw '暂停采集' }
-.\bench\exp.ps1 lo-eval -Session $s -SampleRateGSa 40 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson "$s\lo_pushed_table.json"
+if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 负沿 0.4 V 和 CH4 就绪后输入 YES') -ne 'YES') { throw '暂停采集' }
+.\bench\exp.ps1 lo-eval -Session $s -SampleRateGSa 64 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson "$s\lo_pushed_table.json"
 ```
 
 ```powershell

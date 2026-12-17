@@ -273,11 +273,12 @@ for delayUs = delaysUs
 end
 % 模拟示波器位置与设定值相差 37.5 ns，绝对误差应保留该偏差。
 wave = struct('voltageV',v,'xorg',1.2e-3+37.5e-9,'xinc',1/fs);
-opts = struct('sessionDir',tmp.Folder,'pushedTableJson',file,'noPlots',true, ...
+opts = struct('sessionDir',tmp.Folder,'pushedTableJson',file,'noPlots',true,'sampleRateHz',fs, ...
     'useMock',true,'mockWaveform',wave,'targetsJson',fullfile(tmp.Folder,'unused.json'));
 log = evalc('r = bench_lo_eval(opts);');
 tc.verifySubstring(log,'LO_EVAL_PASS');
 tc.verifyEqual(r.channel,4);
+tc.verifyEqual(r.sampleRateHz,fs,'AbsTol',eps(fs));
 tc.verifyTrue(r.passed);
 tc.verifyEqual([r.expectedCount r.matchedCount r.missingCount r.extraCount],[10 10 0 0]);
 tc.verifyEqual(r.expectedDelaysUs,delaysUs.','AbsTol',1e-10);
@@ -298,6 +299,11 @@ cfg = struct('sessionDir',tmp.Folder,'useMock',true,'noPlots',true);
 log = evalc('[r,scpiLog] = bench_lo_eval(cfg);');
 tc.verifySubstring(log,'LO_EVAL_FAIL');
 tc.verifyEqual(r.channel,4);
+% 只用默认的 1024 点零波形，按 SCPI 命令核对完整 PRI 的请求点数。
+tc.verifyEqual(r.samples,1024);
+tc.verifyEqual(r.sampleRateHz,64e9,'AbsTol',eps(64e9));
+tc.verifyTrue(any(scpiLog == ":ACQuire:SRATe:ANALog 64000000000"));
+tc.verifyTrue(any(scpiLog == ":ACQuire:POINts:ANALog 64000000"));
 tc.verifyEqual(scpiLog(startsWith(scpiLog,":WAVeform:SOURce")),":WAVeform:SOURce CHANnel4");
 tc.verifyEqual([r.expectedCount r.matchedCount r.missingCount r.extraCount],[10 0 10 0]);
 tc.verifyEqual(r.expectedDelaysUs(1:2),[67-1/3;401/3-0.75],'AbsTol',1e-9);

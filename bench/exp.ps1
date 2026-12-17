@@ -94,7 +94,7 @@ selftest_dds 默认检查 AWG 和 UXR，-SkipAwg 仅检查 UXR。
 @dds-push 独立向 .1 下发真值本振表，保存 lo_pushed_table.json。保持 B12 暂停。
 .\exp.ps1 dds-push [-TargetsJson 路径] [-LoOffsetUs -0.095]
 @lo-eval 默认在 UXR CH4 直采经衰减的本振并脉压测时延。可用 -CaptureMat 离线重算。
-.\exp.ps1 lo-eval [-Channel 1..4] -SampleRateGSa 40 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson 路径 [-NoPlots]
+.\exp.ps1 lo-eval [-Channel 1..4] -SampleRateGSa 64 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson 路径 [-NoPlots]
 @dryrun 接收 RV 数据并验证打包，不向 .1 或 .2 发包。
 .\exp.ps1 dryrun -MaxFrames 3 -DtSec 0 -RangeOffsetM -90 -LoOffsetUs -0.095
 .\exp.ps1 dryrun -TargetsJson .\motion.json -RvMatchGateM 500 -RvErrorInterval 1
@@ -678,7 +678,9 @@ if (!$PSBoundParameters.ContainsKey('SilenceMs')) { $SilenceMs = $p.SilenceMs }
 if (!$PSBoundParameters.ContainsKey('Subframes')) { $Subframes = $p.Subframes }
 if ($Command -eq 'lo-eval' -or $Preset -eq 'selftest_dds') {
     if (!$PSBoundParameters.ContainsKey('Channel')) { $Channel = if ($p.ContainsKey('LoChannel')) { $p.LoChannel } else { 4 } }
-    if (!$PSBoundParameters.ContainsKey('SampleRateGSa')) { $SampleRateGSa = $p.LoSampleRateGSa }
+    if (!$PSBoundParameters.ContainsKey('SampleRateGSa')) {
+        $SampleRateGSa = if ($p.ContainsKey('LoSampleRateGSa')) { $p.LoSampleRateGSa } else { 64 }
+    }
     if (!$PSBoundParameters.ContainsKey('CaptureDurationMs')) { $CaptureDurationMs = $p.LoCaptureDurationMs }
     if (!$PSBoundParameters.ContainsKey('TimebaseDelayMs')) { $TimebaseDelayMs = $p.LoTimebaseDelayMs }
     if ($CaptureDurationMs -le 0) { throw 'CaptureDurationMs must be positive' }

@@ -3,6 +3,7 @@ function result = bench_config_dds(cfg)
 %
 % 功能说明：
 %   调用已有驱动装载标定，在 RF 就绪后停止、清队列、设周期、使能和回读。
+%   首次装载遇到 MultiLFM:Busy 时，停止旧循环，等待空闲并清队列后重试一次。
 %   调用前应暂停 B12 触发。退出时销毁客户端，释放 UDP 12000。
 %
 % 输入参数：
@@ -12,6 +13,8 @@ function result = bench_config_dds(cfg)
 %         采用无静默单次突发，板卡使用固定的子帧数。
 %         localAddress / boardAddress 默认 192.168.10.100 / 192.168.10.1。
 %         可选 prepareFcn 为同 prepare_chassis18 签名的函数句柄。
+%         可选 clientFcn 默认为 @multilfm.Client，仅在停旧循环时用
+%         localAddress 和 boardAddress 创建临时客户端。
 %         可选 resultJsonPath 为摘要保存路径。
 %
 % 输出参数：
@@ -47,11 +50,35 @@ ticks = round(cfg.silenceMs*400000);
 assert(cycleMode == "single" || (ticks >= 1 && ticks < 2^24), ...
     'bench:Silence','静默窗超出硬件范围。');
 assert(isa(cfg.prepareFcn,'function_handle'),'bench:Prepare','prepareFcn 必须是函数句柄。');
+if isfield(cfg,'clientFcn')
+    assert(isa(cfg.clientFcn,'function_handle'),'bench:Client','clientFcn 必须是函数句柄。');
+end
 if isfield(cfg,'cycleMethod')
     assert(strcmp(cfg.cycleMethod,method),'bench:Cycle','模式与周期方法不一致。');
 end
 
-board = cfg.prepareFcn(cfg.modelFile,cfg.localAddress,cfg.boardAddress);
+try
+    board = cfg.prepareFcn(cfg.modelFile,cfg.localAddress,cfg.boardAddress);
+catch ME
+    if ~strcmp(ME.identifier,'MultiLFM:Busy'), rethrow(ME); end
+    if ~isfield(cfg,'clientFcn'), cfg.clientFcn = @multilfm.Client; end
+    preBoard = cfg.clientFcn(cfg.localAddress,cfg.boardAddress);
+    releasePreBoard = onCleanup(@() release_board(preBoard));
+    preBoard.stop();
+    started = tic;
+    st = preBoard.status();
+    while st.busy
+        remainingSec = 0.2 - toc(started);
+        if remainingSec <= 0
+            error('bench:DdsBusy','DDS 停止旧循环后等待 0.2 s 仍忙，请确认 B12 触发已暂停。');
+        end
+        pause(min(0.02,remainingSec));
+        st = preBoard.status();
+    end
+    preBoard.clearQueue();
+    clear releasePreBoard  % 重试前释放 UDP 12000。
+    board = cfg.prepareFcn(cfg.modelFile,cfg.localAddress,cfg.boardAddress);
+end
 release = onCleanup(@() release_board(board));
 check_rf(board.status());
 board.stop();

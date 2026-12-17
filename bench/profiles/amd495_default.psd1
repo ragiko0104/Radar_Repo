@@ -72,7 +72,7 @@
     LoPriSec = 0.001
     LoAckTimeoutMs = 200
     LoChannel = 4
-    LoSampleRateGSa = 40
+    LoSampleRateGSa = 64
     LoCaptureDurationMs = 1.0
     LoTimebaseDelayMs = 1.2
     DefaultModelFile = 'build\compress_20261207_232359\chassis18_H.mat'

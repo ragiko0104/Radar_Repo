@@ -214,21 +214,27 @@ $count = (.\bench\exp.ps1 init -Mode A -Tag count) -replace '^SESSION=', ''
 
 **默认将 `.1` 合路 12–18 GHz 射频经衰减器接至 UXR CH4，无需拆 CH1 拍频抽头。** 按仪器输入限值核对衰减量与输入量程。若 CH4 原接 DAC0 包络，先换成衰减后的合路射频。改采其他通道时，在 `lo-eval` 或 `run-preset -Preset selftest_dds` 中传 `-Channel 1..4`（如 `-Channel 1`），同步调整接线。本项无需 `.3` 提供 RV。
 
-一键执行 `.\bench\exp.ps1 run-preset -Preset selftest_dds -Mode A`。第一次确认 `.1` 已从 SD 启动、B12 保持暂停、射频接线就绪。预设使用默认 `chassis18_H.mat` 标定，在 `dds-push` 后执行 `awg -Waveform zxt4`，将 M8195A 从 `.3` 自测的 1.2 ms 短帧切回 **33.2 ms 帧同步**（1.2 ms 静默窗加 32 个 1 ms PRI）。
+1. **在 M8195A 面板点 Stop，接好 AWG CH3+ → `.1` B12 并保持连线。** 热插拔 B12 产生的接触抖动沿可能让 `.1` 锁在随机相位。预设提示 `reconnected` 时只需确认连线，切勿拔插。确认 `.1` 已从 SD 启动、射频接线就绪。
+2. 保持 AWG 停止输出，依次运行 `dds` 和 `dds-push`。`dds` 使用默认 `chassis18_H.mat` 标定。若板卡仍在自循环（`busy=1`），`dds` 会自动停止旧循环，等板卡空闲后清队列并重试一次配置。
+3. **确认 `LO_PUSH_PASS` 后**，若已载入 `zxt4`，在 M8195A 面板点 **Run**。核对 33.2 ms 帧同步（1.2 ms 静默窗加 32 个 1 ms PRI）、UXR CH2 负沿 0.4 V 和采集通道，再运行 `lo-eval`。
 
-第二次确认 `LO_PUSH_PASS`、AWG CH3+ 已接回 `.1` 的 B12、UXR CH2 负沿 0.4 V 和采集通道就绪，再执行 `lo-eval`。已有外部 33.2 ms 触发或 AWG 已在播放 `zxt4` 时，可给预设加 `-SkipAwg`。分步执行时给 `preflight` 加 `-SkipAwg` 并省略 `awg` 命令，仍需确认触发。
+已载入 `zxt4` 时，推荐按下方分步操作，或一键执行 `.\bench\exp.ps1 run-preset -Preset selftest_dds -Mode A -SkipAwg`。外部 33.2 ms 触发源也可用 `-SkipAwg`，同样在推表成功后才开启。
+
+若 AWG 仍是 `.3` 自测的 1.2 ms 短帧，执行 `.\bench\exp.ps1 run-preset -Preset selftest_dds -Mode A`。分步时去掉下方 `preflight` 的 `-SkipAwg`，确认 `LO_PUSH_PASS` 后执行 `.\bench\exp.ps1 awg -Waveform zxt4 -Session $dds`。该命令自动启动 33.2 ms 输出，无需再点 Run。
 
 ```powershell
 $dds = (.\bench\exp.ps1 init -Mode A -Tag dds) -replace '^SESSION=', ''
-.\bench\exp.ps1 preflight -Preset selftest_dds
+.\bench\exp.ps1 preflight -Preset selftest_dds -SkipAwg
+# zxt4 已载入，AWG 为 Stop，B12 保持连接
 .\bench\exp.ps1 dds -Session $dds
 .\bench\exp.ps1 dds-push -Session $dds
-.\bench\exp.ps1 awg -Waveform zxt4 -Session $dds
-if ((Read-Host '确认 LO_PUSH_PASS、AWG CH3+ 已接回 .1 B12（33.2 ms）、UXR CH2 负沿 0.4 V 和 CH4 就绪后输入 YES') -ne 'YES') { throw '暂停采集' }
-.\bench\exp.ps1 lo-eval -Session $dds -SampleRateGSa 40 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson "$dds\lo_pushed_table.json"
+if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 负沿 0.4 V 和 CH4 就绪后输入 YES') -ne 'YES') { throw '暂停采集' }
+.\bench\exp.ps1 lo-eval -Session $dds -SampleRateGSa 64 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson "$dds\lo_pushed_table.json"
 ```
 
-**验收**　核对 `LO_PUSH_PASS`、`lo_pushed_table.json` 中 10 个活动槽和 `LO_EVAL_PASS`。UXR 跳过静默窗，从 PRI 0 采 4000 万点。以已下发的 `lo_quantized_delays_us` 为准，`lo_eval_*.json` 应有 `matchedCount=10`、缺峰和多峰均为 0，最大绝对误差 ≤ 0.5 µs，扣除公共偏置后的最大相对误差 ≤ 0.05 µs，`passed=true`。一键结果见 `selftest_dds_result.json`。
+**采样窗口**　UXR CH4 会将 40 GSa/s 请求量化为 64 GSa/s，4000 万点只覆盖 0.625 ms，会截断后半段目标。`lo-eval` 默认跳过 1.2 ms 静默窗，按 **64 GSa/s 采集 6400 万点**，覆盖 PRI 0 的完整 1.0 ms。
+
+**验收**　核对 `LO_PUSH_PASS`、`lo_pushed_table.json` 中 10 个活动槽和 `LO_EVAL_PASS`。以已下发的 `lo_quantized_delays_us` 为准，`lo_eval_*.json` 应有 `matchedCount=10`、缺峰和多峰均为 0，最大绝对误差 ≤ 0.5 µs，扣除公共偏置后的最大相对误差 ≤ 0.05 µs，`passed=true`。一键结果见 `selftest_dds_result.json`。
 
 已有 MAT 可在 `lo-eval` 命令后追加 `-CaptureMat` 和文件路径离线重算。无静默窗的单次突发另开 `init -Mode B` 会话，使用 `dds -CycleMode single`、`dds-push` 和 `lo-eval -TimebaseDelayMs 0`，按第 0.2 节同步调整触发。
 
