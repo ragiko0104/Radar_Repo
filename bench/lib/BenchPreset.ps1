@@ -118,14 +118,16 @@ function Invoke-CountSelfTest {
 }
 
 function Invoke-DdsSelfTest {
-    Confirm-PresetStep '.1 SD BOOT.BIN ready, B12 paused, combined RF connected via attenuator to UXR CH1'
+    Confirm-PresetStep ".1 SD boot complete, B12 still paused, combined RF connected via attenuator to UXR CH$Channel"
     Invoke-PresetStep dds
     Invoke-PresetStep dds-push @{LoOffsetUs=$LoOffsetUs}
-    Confirm-PresetStep 'External B12 / AWG CH3 trigger ready at 33.2 ms frame period, UXR CH2 negative edge at 0.4 V'
+    if (!$SkipAwg) { Invoke-PresetStep awg @{Waveform='zxt4'} }
+    $trigger = if ($SkipAwg) { 'AWG CH3+ or external trigger' } else { 'AWG CH3+' }
+    Confirm-PresetStep "LO_PUSH_PASS, $trigger (33.2 ms frame period) reconnected to .1 B12, UXR CH2 negative edge at 0.4 V, UXR CH$Channel ready"
     $table = "$presetSession\lo_pushed_table.json"
     $testResult.pushedTableJson = $table
     try {
-        Invoke-PresetStep lo-eval @{SampleRateGSa=$SampleRateGSa; CaptureDurationMs=$CaptureDurationMs
+        Invoke-PresetStep lo-eval @{Channel=$Channel; SampleRateGSa=$SampleRateGSa; CaptureDurationMs=$CaptureDurationMs
             TimebaseDelayMs=$TimebaseDelayMs; PushedTableJson=$table; NoPlots=[bool]$NoPlots}
     } finally {
         # LO_EVAL_FAIL also writes measurements. Keep them in the failed self-test.
@@ -193,7 +195,8 @@ function Invoke-BenchSelfTest {
             $testResult.expectedCount = $expectedCount
         }
         $checks = @{Preset=$Preset}
-        if ($Preset -eq 'selftest_count') { $checks += @{WithIla=[bool]$WithIla; SkipAwg=[bool]$SkipAwg} }
+        if ($Preset -eq 'selftest_count') { $checks.WithIla = [bool]$WithIla }
+        if ($Preset -in 'selftest_count','selftest_dds') { $checks.SkipAwg = [bool]$SkipAwg }
         Invoke-PresetStep preflight $checks
         switch ($Preset) {
             selftest_count { Invoke-CountSelfTest }

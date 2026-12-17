@@ -153,8 +153,8 @@ $plan = ".\results\plan_6us_$(Get-Date -Format 'yyyyMMdd_HHmmss_fff')"
 | 步骤 | 接线与触发差异 | 默认 10 目标的验收判据 |
 |---|---|---|
 | 1 · `.3` | RV 中频抽头接 UXR CH3，AWG CH4 经功分至 `.3`。隔离 B12，连续播放 1.2 ms 短帧 | CH3 检出并匹配 10/10。UDP 连收 10 帧全部全检、无跳号，有 9 个帧间隔、10 个处理时延。选抓 ILA 时还须 `COUNT_ILA_TIMING_PASS` |
-| 2 · `.1` | **将 `.1` 合路射频经衰减器直连 UXR CH1**，按输入限值核对衰减。SD 启动，B12 暂停至推表完成，再提供 33.2 ms 帧同步 | `LO_PUSH_PASS` 和 `LO_EVAL_PASS`，10 峰全匹配，无多峰，最大绝对误差 ≤ 0.5 µs、去公共偏置后最大相对误差 ≤ 0.05 µs |
-| 3 · `.2` 联调 | 恢复 `.1` 合路 RF 至混频器 LO 口，UXR CH1 接回拍频 −20 dB 抽头，CH4 功分至两块接收板。手动核对 COM23，DDS 配置前停 B12 | 默认 ≥ 20 个完整 CPI，无 LO 错误。CH1 有效成像与逐目标 2D NCC 均齐全。RV、主机、HRRP 到达和 `.2` ILA 均有测时，处理至 MAC 最大值 ≤ 33.2 ms |
+| 2 · `.1` | **默认将 `.1` 合路 12–18 GHz 射频经衰减器接至 UXR CH4**，无需拆 CH1 拍频抽头。核对衰减量与输入量程。SD 启动后保持 B12 暂停，推表后用 `zxt4` 恢复 33.2 ms 帧同步 | `LO_PUSH_PASS` 和 `LO_EVAL_PASS`，10 峰全匹配，无多峰，最大绝对误差 ≤ 0.5 µs、去公共偏置后最大相对误差 ≤ 0.05 µs |
+| 3 · `.2` 联调 | 从 UXR CH4 拆下 `.1` 合路 RF，接回混频器 LO 口，核对 UXR CH1 仍接拍频 −20 dB 抽头。AWG CH4 功分至两块接收板。手动核对 COM23，DDS 配置前停 B12 | 默认 ≥ 20 个完整 CPI，无 LO 错误。CH1 有效成像与逐目标 2D NCC 均齐全。RV、主机、HRRP 到达和 `.2` ILA 均有测时，处理至 MAC 最大值 ≤ 33.2 ms |
 
 ### 一键自测
 
@@ -184,12 +184,16 @@ $ddsDir = Read-Host 'selftest_dds 会话目录'
 .\bench\exp.ps1 ila -Target count
 ```
 
+`selftest_dds` 默认在 `dds-push` 后下发 `zxt4`，将 M8195A 从 `.3` 自测的 1.2 ms 短帧切回 33.2 ms 完整帧。已有外部 33.2 ms 触发或 AWG 已在播放 `zxt4` 时，可给 `run-preset -Preset selftest_dds` 加 `-SkipAwg`。分步执行时给下方 `preflight` 加 `-SkipAwg` 并省略 `awg` 命令，仍需人工确认触发。
+
 ```powershell
 $s = (.\bench\exp.ps1 init -Tag dds) -replace '^SESSION=', ''
 .\bench\exp.ps1 preflight -Preset selftest_dds
+# 确认 .1 SD 启动完成，B12 保持暂停，衰减后的合路射频已接至 UXR CH4
 .\bench\exp.ps1 dds -Session $s
 .\bench\exp.ps1 dds-push -Session $s
-# 看到 LO_PUSH_PASS 后恢复外部帧触发
+.\bench\exp.ps1 awg -Waveform zxt4 -Session $s
+if ((Read-Host '确认 LO_PUSH_PASS、AWG CH3+ 已接回 .1 B12（33.2 ms）、UXR CH2 负沿 0.4 V 和 CH4 就绪后输入 YES') -ne 'YES') { throw '暂停采集' }
 .\bench\exp.ps1 lo-eval -Session $s -SampleRateGSa 40 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson "$s\lo_pushed_table.json"
 ```
 
@@ -217,6 +221,8 @@ try {
 ```
 
 `uxr -Process none` 保留原采集速度，`rv` 处理 CH3，`isar` 处理 CH1，`both` 处理所选通道。`uxr\uxr_*.json` 记录 `processing.rv`、`processing.isar`。逐目标查看图像质量和 NCC，脚本不设统一 NCC 分值门槛。
+
+`lo-eval` 默认使用 **UXR CH4**。改采其他通道时，在 `lo-eval` 或 `run-preset -Preset selftest_dds` 中传 `-Channel 1..4`（如 `-Channel 1`），同步调整接线。`lo_eval_*.json` 的 `channel` 记录所选通道。
 
 `lo-eval` 支持 40、50、64、80、128 GSa/s。`-CaptureMat` 离线读取，`-NoPlots` 关闭预览。无静默窗的单次突发可在模式 B 用 `dds -CycleMode single`，配合稀疏触发和 `lo-eval -TimebaseDelayMs 0`。`eval-latency` 输出 `latency_summary.json`，详见[分步流程与时延口径](../docs/THREE_CHASSIS_SCRIPTED_EXPERIMENT_WORKFLOW.md#三机箱分步自测流程)。
 

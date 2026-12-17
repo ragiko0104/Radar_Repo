@@ -71,6 +71,7 @@
     LoOffsetUs = -0.095
     LoPriSec = 0.001
     LoAckTimeoutMs = 200
+    LoChannel = 4
     LoSampleRateGSa = 40
     LoCaptureDurationMs = 1.0
     LoTimebaseDelayMs = 1.2

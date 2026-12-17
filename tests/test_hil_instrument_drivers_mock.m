@@ -277,6 +277,7 @@ opts = struct('sessionDir',tmp.Folder,'pushedTableJson',file,'noPlots',true, ...
     'useMock',true,'mockWaveform',wave,'targetsJson',fullfile(tmp.Folder,'unused.json'));
 log = evalc('r = bench_lo_eval(opts);');
 tc.verifySubstring(log,'LO_EVAL_PASS');
+tc.verifyEqual(r.channel,4);
 tc.verifyTrue(r.passed);
 tc.verifyEqual([r.expectedCount r.matchedCount r.missingCount r.extraCount],[10 10 0 0]);
 tc.verifyEqual(r.expectedDelaysUs,delaysUs.','AbsTol',1e-10);
@@ -287,20 +288,44 @@ tc.verifyEqual(r.samples,40e6);
 tc.verifyEqual(r.pngPath,"");
 saved = jsondecode(fileread(r.jsonPath));
 tc.verifyTrue(saved.passed);
+tc.verifyEqual(saved.channel,4);
 tc.verifyEqual(saved.matchedCount,10);
 end
 
 function test_lo_eval_default_no_peaks(tc)
 tmp = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
 cfg = struct('sessionDir',tmp.Folder,'useMock',true,'noPlots',true);
-log = evalc('r = bench_lo_eval(cfg);');
+log = evalc('[r,scpiLog] = bench_lo_eval(cfg);');
 tc.verifySubstring(log,'LO_EVAL_FAIL');
+tc.verifyEqual(r.channel,4);
+tc.verifyEqual(scpiLog(startsWith(scpiLog,":WAVeform:SOURce")),":WAVeform:SOURce CHANnel4");
 tc.verifyEqual([r.expectedCount r.matchedCount r.missingCount r.extraCount],[10 0 10 0]);
 tc.verifyEqual(r.expectedDelaysUs(1:2),[67-1/3;401/3-0.75],'AbsTol',1e-9);
 tc.verifyFalse(r.passed);
 tc.verifyTrue(all(r.status == "MISSING"));
 tc.verifyTrue(isnan(r.maxAbsErrUs));
 tc.verifyTrue(isfile(r.jsonPath));
+end
+
+function test_lo_eval_channel_override(tc)
+tmp = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+cfg = struct('sessionDir',tmp.Folder,'channel',1,'useMock',true,'noPlots',true);
+evalc('[r,scpiLog] = bench_lo_eval(cfg);');
+tc.verifyEqual(r.channel,1);
+tc.verifyEqual(scpiLog(startsWith(scpiLog,":WAVeform:SOURce")),":WAVeform:SOURce CHANnel1");
+saved = jsondecode(fileread(r.jsonPath));
+tc.verifyEqual(saved.channel,1);
+end
+
+function test_lo_eval_invalid_channel(tc)
+tmp = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+% 离线分支不经过示波器驱动，须在读取文件前由入口拒绝非法通道。
+cfg = struct('sessionDir',tmp.Folder,'channel',0,'captureMatPath',fullfile(tmp.Folder,'unused.mat'));
+tc.verifyError(@() bench_lo_eval(cfg),'MATLAB:notGreaterEqual');
+cfg.channel = 5;
+tc.verifyError(@() bench_lo_eval(cfg),'MATLAB:notLessEqual');
+cfg.channel = 1.5;
+tc.verifyError(@() bench_lo_eval(cfg),'MATLAB:expectedInteger');
 end
 
 function test_lo_eval_offline_priors_and_verdict(tc)
@@ -317,7 +342,8 @@ cfg = struct('sessionDir',tmp.Folder,'captureMatPath',matFile,'targetsJson',trut
     'timebasePositionSec',0,'noPlots',false);
 path = fullfile(tmp.Folder,'input.json');
 writelines(jsonencode(cfg),path);
-r = bench_lo_eval(path);
+[r,scpiLog] = bench_lo_eval(path);
+tc.verifyEmpty(scpiLog);
 tc.verifyTrue(r.passed);
 tc.verifyEqual(r.expectedDelaysUs,5,'AbsTol',1e-10);
 tc.verifyTrue(isfile(r.pngPath));

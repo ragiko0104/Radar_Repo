@@ -1,4 +1,4 @@
-function result = bench_lo_eval(cfg)
+function [result,scpiLog] = bench_lo_eval(cfg)
 %BENCH_LO_EVAL 直采或回放一个 PRI 的合路本振，脉压评估各路起始时延。
 %
 % 功能说明：
@@ -9,8 +9,8 @@ function result = bench_lo_eval(cfg)
 % 输入参数：
 %   cfg - JSON 路径或 1×1 struct。必填 sessionDir 为会话目录。
 %     可选 pushedTableJson 优先于 targetsJson 路径，两者均空时用默认 10 目标。
-%     dsoIp 默认 192.168.1.100，channel 默认 1，sampleRateHz 默认 40e9 Hz，
-%     另支持 50/64/80/128 GSa/s。captureDurationSec 默认 1 ms，
+%     dsoIp 默认 192.168.1.100，channel 默认 4，支持 1..4。
+%     sampleRateHz 默认 40e9 Hz，另支持 50/64/80/128 GSa/s。captureDurationSec 默认 1 ms，
 %     timebasePositionSec 默认 1.2 ms（无静默窗设 0）。triggerSource 默认
 %     CHAN2，triggerSlope 默认 NEG，triggerLevelV 默认 0.4 V。
 %     absToleranceUs / relToleranceUs 默认 0.5 / 0.05 µs。
@@ -19,8 +19,9 @@ function result = bench_lo_eval(cfg)
 %     模拟或离线记录首点为 0 时，视为已从 PRI 0 起点截取。
 %
 % 输出参数：
-%   result - 1×1 struct，含匹配、漏检、多检计数，误差 (µs)、逐槽状态、
+%   result - 1×1 struct，含配置通道 channel、匹配、漏检、多检计数，误差 (µs)、逐槽状态、
 %            passed、jsonPath 及可选 pngPath。漏检的数值在 JSON 中为 null。
+%   scpiLog - N×1 string，可选的示波器命令记录，离线回放时为空。
 
 if ~isstruct(cfg)
     mustBeTextScalar(cfg);
@@ -29,7 +30,7 @@ end
 validateattributes(cfg,{'struct'},{'scalar'});
 mustBeNonzeroLengthText(cfg.sessionDir);
 defaults = struct('pushedTableJson',"",'targetsJson',"",'captureMatPath',"", ...
-    'dsoIp',"192.168.1.100",'channel',1,'sampleRateHz',40e9, ...
+    'dsoIp',"192.168.1.100",'channel',4,'sampleRateHz',40e9, ...
     'captureDurationSec',1e-3,'timebasePositionSec',1.2e-3, ...
     'triggerSource',"CHAN2",'triggerSlope',"NEG",'triggerLevelV',0.4, ...
     'absToleranceUs',0.5,'relToleranceUs',0.05,'noPlots',false, ...
@@ -41,6 +42,7 @@ for key = ["pushedTableJson","targetsJson","captureMatPath"]
     mustBeTextScalar(cfg.(key));
     cfg.(key) = string(cfg.(key));
 end
+validateattributes(cfg.channel,{'numeric'},{'scalar','integer','>=',1,'<=',4});
 validateattributes(cfg.sampleRateHz,{'numeric'},{'scalar','real','finite'});
 mustBeMember(cfg.sampleRateHz,[40e9 50e9 64e9 80e9 128e9]);
 validateattributes(cfg.captureDurationSec,{'numeric'},{'scalar','real','positive','finite'});
@@ -58,8 +60,10 @@ evalCfg.relToleranceSec = cfg.relToleranceUs*1e-6;
 evalCfg.enablePlot = ~cfg.noPlots;
 if cfg.captureMatPath ~= ""
     capture = hil_load_dso_waveform(cfg.captureMatPath);
+    scpiLog = strings(0,1);
 else
     capture = read_scope(cfg);
+    scpiLog = capture.scpiLog;
 end
 originSec = capture.timeOriginSec;
 % 保留实测首点与设定位置的偏差，避免以记录首点代替真实触发基准。
@@ -79,7 +83,7 @@ result = struct('expectedCount',height(t),'matchedCount',p.matchedCount, ...
     'rmsRelErrUs',sqrt(mean(t.relErrorSec.^2,'omitnan'))*1e6, ...
     'commonOffsetUs',p.commonOffsetSec*1e6,'passed',report.passed, ...
     'absToleranceUs',cfg.absToleranceUs,'relToleranceUs',cfg.relToleranceUs, ...
-    'sampleRateHz',capture.sampleRateHz,'samples',numel(capture.voltageV), ...
+    'channel',cfg.channel,'sampleRateHz',capture.sampleRateHz,'samples',numel(capture.voltageV), ...
     'timeOriginSec',originSec,'timebasePositionSec',cfg.timebasePositionSec, ...
     'analysisOriginSec',capture.timeOriginSec,'captureMatPath',cfg.captureMatPath, ...
     'pushedTableJson',cfg.pushedTableJson,'targetsJson',cfg.targetsJson, ...

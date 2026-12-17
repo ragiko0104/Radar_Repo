@@ -17,6 +17,7 @@ param(
     [ValidateSet(0,200000,240000)][int]$Samples, [switch]$StatusOnly,
     [string]$ModelFile, [double]$SilenceMs, [ValidateRange(1,32)][int]$Subframes,
     [ValidateSet('motion','burst','single')][string]$CycleMode,
+    [ValidateRange(1,4)][int]$Channel,
     [ValidateSet(40,50,64,80,128)][int]$SampleRateGSa, [double]$CaptureDurationMs, [double]$TimebaseDelayMs,
     [ValidateNotNullOrEmpty()][string]$PushedTableJson, [ValidateNotNullOrEmpty()][string]$CaptureMat,
     [ValidateRange(1,2147483647)][int]$MaxFrames = 3, [double]$DtSec = 0,
@@ -76,7 +77,8 @@ awg、dds-push、lo-eval、启用处理的 uxr、dryrun、rv-error、capture sta
 @preflight 检查服务器接口、10GbE、仪器、串口、JTAG 和端口占用。
 .\exp.ps1 preflight [-SkipJtag] [-SkipInstruments]
 .\exp.ps1 preflight -Preset selftest_count [-WithIla] [-SkipAwg]
-.\exp.ps1 preflight -Preset selftest_dds
+.\exp.ps1 preflight -Preset selftest_dds [-SkipAwg]
+selftest_dds 默认检查 AWG 和 UXR，-SkipAwg 仅检查 UXR。
 @boot 仅启动 count 和 hrrp。.1 手工确认 SD 卡冷启动，.2 COM23 仅手动调偏。
 .\exp.ps1 boot -Target all -BootSettleSec 15 -UartWatchSec 65 [-SkipUartCheck]
 @bias 仅显式控制 .3 COM13。支持 start 和 stop。
@@ -91,8 +93,8 @@ awg、dds-push、lo-eval、启用处理的 uxr、dryrun、rv-error、capture sta
 .\exp.ps1 dds -CycleMode single -Mode B
 @dds-push 独立向 .1 下发真值本振表，保存 lo_pushed_table.json。保持 B12 暂停。
 .\exp.ps1 dds-push [-TargetsJson 路径] [-LoOffsetUs -0.095]
-@lo-eval 在 UXR CH1 直采经衰减的本振并脉压测时延。可用 -CaptureMat 离线重算。
-.\exp.ps1 lo-eval -SampleRateGSa 40 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson 路径 [-NoPlots]
+@lo-eval 默认在 UXR CH4 直采经衰减的本振并脉压测时延。可用 -CaptureMat 离线重算。
+.\exp.ps1 lo-eval [-Channel 1..4] -SampleRateGSa 40 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson 路径 [-NoPlots]
 @dryrun 接收 RV 数据并验证打包，不向 .1 或 .2 发包。
 .\exp.ps1 dryrun -MaxFrames 3 -DtSec 0 -RangeOffsetM -90 -LoOffsetUs -0.095
 .\exp.ps1 dryrun -TargetsJson .\motion.json -RvMatchGateM 500 -RvErrorInterval 1
@@ -141,7 +143,8 @@ viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu�
 .\exp.ps1 eval-md -TargetIds "0,3,7" -HrrpFrameIds "4..6" -Epochs "0,0.2,0.4" -DryRun
 @run-preset 新建会话，预检并依次配置、采集、评估。仅 -ColdBoot 烧录，-Yes 跳过确认。
 .\exp.ps1 run-preset -Preset selftest_count [-ColdBoot] [-SkipAwg] [-WithIla] -DryRun
-.\exp.ps1 run-preset -Preset selftest_dds -DryRun
+.\exp.ps1 run-preset -Preset selftest_dds [-Channel 1..4] [-SkipAwg] -DryRun
+selftest_dds 默认使用 UXR CH4，推表后用 zxt4 恢复 33.2 ms 帧同步。已有外部 33.2 ms 触发或已播放 zxt4 时可用 -SkipAwg 跳过 AWG 预检与下发。
 .\exp.ps1 run-preset -Preset selftest_hrrp -CountSelfTestSession 目录 -DdsSelfTestSession 目录 -DryRun
 前置结果缺省时须确认两项自测均已通过，可用 -SkipPrereqCheck 显式跳过。
 .\exp.ps1 run-preset -Preset single_zxt4 -Mode A -Tag uxr -WithIla -WithUxr -MaxCpiFrames 20 -DryRun
@@ -233,7 +236,7 @@ function Invoke-Preflight {
         $ports = @()
         $boards = @()
         $udpPorts = @($p.Dds.HostPort)
-        $instruments = @($p.UxrIp)
+        if ($SkipAwg) { $instruments = @($p.UxrIp) }
         $checks = @{$relayPath = @('--push-lo-truth','--lo-push-out','LO_PUSH_PASS','lo_quantized_delays_us')}
     } elseif ($Preset -eq 'selftest_hrrp') {
         $checks.Remove("$($p.MdRoot)\functions\md_zt_eval_measured_session.m")
@@ -506,7 +509,7 @@ function Invoke-DdsPush {
 }
 
 function Invoke-LoEval {
-    $options = @{dsoIp=$p.UxrIp; sampleRateHz=$SampleRateGSa*1e9; captureDurationSec=$CaptureDurationMs/1000
+    $options = @{dsoIp=$p.UxrIp; channel=$Channel; sampleRateHz=$SampleRateGSa*1e9; captureDurationSec=$CaptureDurationMs/1000
                  timebasePositionSec=$TimebaseDelayMs/1000; noPlots=[bool]$NoPlots}
     if ($PushedTableJson) { $options.pushedTableJson = Get-BenchPath $PushedTableJson }
     if ($CaptureMat) { $options.captureMatPath = Get-BenchPath $CaptureMat }
@@ -559,7 +562,7 @@ $allowed = @{
     init='Tag TargetsJson TargetIndices'; preflight='SkipJtag SkipInstruments Preset'; boot='Target SkipUartCheck BootSettleSec UartWatchSec'
     bias='Com'; arm='Target RcmcRadius DelayUs Samples StatusOnly'; dds='ModelFile SilenceMs Subframes CycleMode'
     'dds-push'='TargetsJson LoOffsetUs'
-    'lo-eval'='TargetsJson SampleRateGSa CaptureDurationMs TimebaseDelayMs PushedTableJson CaptureMat NoPlots'
+    'lo-eval'='TargetsJson Channel SampleRateGSa CaptureDurationMs TimebaseDelayMs PushedTableJson CaptureMat NoPlots'
     'eval-latency'=''
     dryrun="MaxFrames DtSec $liveOptions"
     'rv-error'="RvCsv JsonOut $rvOptions"
@@ -585,6 +588,7 @@ if ($Command -eq 'ila') {
 if ($Command -eq 'preflight' -and $Preset) {
     if ($Preset -notlike 'selftest_*') { throw 'preflight -Preset requires a selftest preset' }
     if ($Preset -eq 'selftest_count') { $allowed.preflight += ' WithIla SkipAwg' }
+    if ($Preset -eq 'selftest_dds') { $allowed.preflight += ' SkipAwg' }
 }
 if ($Command -eq 'run-preset') {
     if (!$Preset) { throw 'Specify -Preset. See help run-preset' }
@@ -593,7 +597,7 @@ if ($Command -eq 'run-preset') {
         $allowed['run-preset'] = 'Preset Tag Yes TargetsJson TargetIndices NoPlots'
         switch ($Preset) {
             selftest_count { $allowed['run-preset'] += ' ColdBoot WithIla SkipAwg RvMatchGateM' }
-            selftest_dds { $allowed['run-preset'] += ' LoOffsetUs SampleRateGSa CaptureDurationMs TimebaseDelayMs' }
+            selftest_dds { $allowed['run-preset'] += ' LoOffsetUs Channel SampleRateGSa CaptureDurationMs TimebaseDelayMs SkipAwg' }
             selftest_hrrp {
                 $allowed['run-preset'] += ' ColdBoot RcmcRadius DelayUs WaitTimeoutSec MaxCpiFrames CountSelfTestSession DdsSelfTestSession SkipPrereqCheck LoOffsetUs RangeOffsetM RvMatchGateM'
                 if (!$PSBoundParameters.ContainsKey('MaxCpiFrames')) { $MaxCpiFrames = 20 }
@@ -673,6 +677,7 @@ if (!$PSBoundParameters.ContainsKey('RangeOffsetM')) { $RangeOffsetM = $p.RangeO
 if (!$PSBoundParameters.ContainsKey('SilenceMs')) { $SilenceMs = $p.SilenceMs }
 if (!$PSBoundParameters.ContainsKey('Subframes')) { $Subframes = $p.Subframes }
 if ($Command -eq 'lo-eval' -or $Preset -eq 'selftest_dds') {
+    if (!$PSBoundParameters.ContainsKey('Channel')) { $Channel = if ($p.ContainsKey('LoChannel')) { $p.LoChannel } else { 4 } }
     if (!$PSBoundParameters.ContainsKey('SampleRateGSa')) { $SampleRateGSa = $p.LoSampleRateGSa }
     if (!$PSBoundParameters.ContainsKey('CaptureDurationMs')) { $CaptureDurationMs = $p.LoCaptureDurationMs }
     if (!$PSBoundParameters.ContainsKey('TimebaseDelayMs')) { $TimebaseDelayMs = $p.LoTimebaseDelayMs }

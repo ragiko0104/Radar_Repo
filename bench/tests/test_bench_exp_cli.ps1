@@ -45,8 +45,13 @@ function Assert-PresetOrder {
 }
 
 function Test-SelfTestPreviews {
-    foreach ($cmd in 'lo-eval','dds-push','eval-latency') { Assert-Preview help $cmd @{} @($cmd) }
-    Assert-Preview help run-preset @{} @('selftest_count','selftest_dds','selftest_hrrp','SkipPrereqCheck')
+    foreach ($cmd in 'dds-push','eval-latency') { Assert-Preview help $cmd @{} @($cmd) }
+    Assert-Preview help lo-eval @{} @('lo-eval','UXR CH4','-Channel 1..4')
+    Assert-Preview help preflight @{} @('selftest_dds [-SkipAwg]')
+    Assert-Preview help run-preset @{} @('selftest_count','selftest_dds [-Channel 1..4] [-SkipAwg]',
+        'UXR CH4','zxt4','33.2 ms','selftest_hrrp','SkipPrereqCheck')
+    Assert-Preview preflight '' @{Preset='selftest_dds'} @('Test-Connection 192.168.1.102','Test-Connection 192.168.1.100')
+    Assert-Preview preflight '' @{Preset='selftest_dds'; SkipAwg=$true} @('Test-Connection 192.168.1.100') @('192.168.1.102')
     Assert-Preview awg '' @{Waveform='rv_rf'; ApplyMicroMotion=$true} @('"waveform":"rv_rf"','"applyMicroMotion":true')
     Assert-Preview dds '' @{Mode='B'; CycleMode='single'} @('"cycleMode":"single"','"silenceMs":0') @('setBurstCycle')
     Assert-Preview dds-push '' @{} @('--push-lo-truth default10','--lo-push-out','lo_pushed_table.json',
@@ -54,8 +59,9 @@ function Test-SelfTestPreviews {
         '--lo-mode step2x10 --lo-pri-sec 0.001 --lo-offset-us -0.095','--lo-sync-status --lo-relock-first --lo-ack-timeout-ms 200'
     ) @('--rv-','--hrrp-','--dry-run')
     Assert-Preview dds-push '' @{Mode='B'; LoOffsetUs=0} @('--lo-mode burst','--lo-offset-us 0')
-    Assert-Preview lo-eval '' @{SampleRateGSa=128; CaptureDurationMs=1.25; TimebaseDelayMs=0; NoPlots=$true
-        CaptureMat='input data.mat'; PushedTableJson='table.json'} @('bench_lo_eval','"sampleRateHz":128000000000',
+    Assert-Preview lo-eval '' @{} @('bench_lo_eval','"channel":4')
+    Assert-Preview lo-eval '' @{Channel=1; SampleRateGSa=128; CaptureDurationMs=1.25; TimebaseDelayMs=0; NoPlots=$true
+        CaptureMat='input data.mat'; PushedTableJson='table.json'} @('bench_lo_eval','"channel":1','"sampleRateHz":128000000000',
         '"captureDurationSec":0.00125','"timebasePositionSec":0','"captureMatPath"','input data.mat','"pushedTableJson"','"noPlots":true')
     Assert-Preview uxr '' @{Process='both'; NoPlots=$true} @('"processMode":"both"','"noPlots":true','Require running managed relay')
     Assert-Preview ila '' @{Target='count'; Immediate=$true; TimeoutSec=7} @('47DRCOUNT001A','count_ila_export.tcl',
@@ -64,6 +70,10 @@ function Test-SelfTestPreviews {
     ) @('47DRHRRP','-program','-timeout_sec')
     Assert-Preview eval-latency '' @{} @('latency_summary.json') @('Start-Process','vivado.bat')
     Assert-Rejected { & $cli ila -Target all -DryRun } 'Target'
+    Assert-Rejected { & $cli lo-eval -Channel 0 -DryRun } 'Channel'
+    Assert-Rejected { & $cli lo-eval -Channel 5 -DryRun } 'Channel'
+    Assert-Rejected { & $cli lo-eval -Channels CH1 -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli uxr -Channel 1 -DryRun } 'Invalid option'
     Assert-Rejected { & $cli lo-eval -SampleRateGSa 32 -DryRun } 'SampleRateGSa'
     Assert-Rejected { & $cli lo-eval -CaptureDurationMs 0 -DryRun } 'CaptureDurationMs'
     Assert-Rejected { & $cli dds-push -RangeOffsetM 1 -DryRun } 'Invalid option'
@@ -78,11 +88,16 @@ function Test-SelfTestPreviews {
         '--max-frames 10','count_stage_timing.py','selftest_count_result.json') @('47DRHRRP','STEP dds','Require running managed relay')
     $null = Assert-PresetOrder @{Preset='selftest_count'; SkipAwg=$true} @(
         'init','preflight','arm','uxr','dryrun') @('targets_truth.json') @('192.168.1.102','STEP awg','STEP boot','STEP ila')
-    $trace = Assert-PresetOrder @{Preset='selftest_dds'} @('init','preflight','dds','dds-push','lo-eval') @(
+    $trace = Assert-PresetOrder @{Preset='selftest_dds'} @('init','preflight','dds','dds-push','awg','lo-eval') @(
+        'Test-Connection 192.168.1.102','Test-Connection 192.168.1.100','"waveform":"zxt4"','"channel":4',
         'chassis18_H.mat','--push-lo-truth','targets_truth.json','"sampleRateHz":40000000000',
         '"captureDurationSec":0.001','"timebasePositionSec":0.0012','"pushedTableJson"','selftest_dds_result.json'
     ) @('xsct.bat','COM23','STEP arm','--rv-port','--hrrp-host')
-    Assert-Result ($trace -match '(?s)CONFIRM .*SD .*attenuator.*STEP dds .*STEP dds-push .*CONFIRM .*B12.*STEP lo-eval') 'DDS manual checks'
+    Assert-Result ($trace -match '(?s)CONFIRM \.1 SD .*B12.*paused.*attenuator.*UXR CH4.*STEP dds ') 'DDS wiring before configuration'
+    Assert-Result ($trace -match '(?s)STEP awg .*CONFIRM LO_PUSH_PASS.*AWG CH3\+.*33\.2 ms.*B12.*UXR CH2 negative edge at 0\.4 V.*UXR CH4.*STEP lo-eval') 'DDS trigger before capture'
+    $null = Assert-PresetOrder @{Preset='selftest_dds'; SkipAwg=$true; Channel=1} @(
+        'init','preflight','dds','dds-push','lo-eval') @('Test-Connection 192.168.1.100','attenuator to UXR CH1',
+        'CONFIRM LO_PUSH_PASS','33.2 ms','UXR CH1 ready','"channel":1') @('STEP awg','192.168.1.102','UXR CH4')
     $steps = @('init','preflight','boot','arm','dds','awg','dryrun','capture start','uxr','ila','capture stop','eval-single','eval-latency')
     $trace = Assert-PresetOrder @{Preset='selftest_hrrp'; ColdBoot=$true; Mode='B'} $steps @(
         'CONFIRM selftest_count','CONFIRM selftest_dds','"waveform":"zxt4"','"channels":["CH1"]','"processMode":"isar"',
@@ -99,7 +114,7 @@ function Test-SelfTestOffline {
     $sessionRoot = $root; $tag = ''; $targetIndices = '1'; $targetsJson = ''
     $dryRun = $false; $yes = $true; $coldBoot = $false; $skipAwg = $false; $withIla = $false; $noPlots = $true
     $rvMatchGateM = 500; $loOffsetUs = -0.095; $rangeOffsetM = -90; $delayUs = 1200; $rcmcRadius = 250
-    $sampleRateGSa = 40; $captureDurationMs = 1; $timebaseDelayMs = 1.2
+    $channel = 4; $sampleRateGSa = 40; $captureDurationMs = 1; $timebaseDelayMs = 1.2
     $waitTimeoutSec = 1; $maxCpiFrames = 1; $skipPrereqCheck = $false; $receiver = 'viewer'
     $state = @{stopped=$false; loOk=$true; failIla=$false; full=10}
     function Get-BenchManagedProcesses { [pscustomobject]@{service='relay'; state='running'} }
@@ -296,6 +311,11 @@ function Test-PushAndIlaOffline {
     $dir = New-BenchSession $root -TargetIndices '1'
     $fake = "$root\offline_tools.cmd"
     $stubProfile = "$root\mock_push.psd1"
+    Write-BenchText $stubProfile ($profileText.Replace('LoChannel = 4',''))
+    Assert-Preview lo-eval '' @{Profile=$stubProfile} @('"channel":4')
+    Write-BenchText $stubProfile ($profileText.Replace('LoChannel = 4','LoChannel = 3'))
+    Assert-Preview lo-eval '' @{Profile=$stubProfile} @('"channel":3')
+    Assert-Preview lo-eval '' @{Profile=$stubProfile; Channel=1} @('"channel":1')
     Write-BenchText $stubProfile ($profileText.Replace($p.Python,$fake).Replace($p.Vivado,$fake).Replace($p.Matlab,$fake))
     # No traffic. The stubs write to the output arguments supplied by the real CLI.
     $cmd = @('@echo off','if "%1"=="-mode" exit /b 0','if "%1"=="-batch" (echo LO_EVAL_FAIL & exit /b 0)',
