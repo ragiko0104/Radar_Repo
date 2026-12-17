@@ -59,7 +59,7 @@ Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 if (!$Profile) { $Profile = "$PSScriptRoot\profiles\amd495_default.psd1" }
 foreach ($module in 'BenchCommon','BenchParsers','BenchProcess') {
-    Import-Module "$PSScriptRoot\lib\$module.psm1" -DisableNameChecking
+    Import-Module "$PSScriptRoot\lib\$module.psm1" -DisableNameChecking -Force
 }
 
 # Read the UTF-8 help explicitly, since Windows PowerShell assumes ANSI for BOM-less scripts.
