@@ -247,6 +247,34 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 
 `-PushedTableJson` 优先使用活动槽的量化起点，已含偏置。省略时按初距、交替频偏与调频斜率推算。`-CaptureMat` 读取离线波形，首点时间为 0 的离线记录按已截到 PRI 0 处理。无静默窗需另开模式 B 会话，使用 `dds -CycleMode single`、`dds-push`、稀疏外触发及 `lo-eval -TimebaseDelayMs 0`。`-SampleRateGSa` 可取 40、50、64、80、128。
 
+#### MATLAB 手动直采 1 ms 本振与时频/脉压对比
+
+[`code/hil_lo_live_debug.m`](../code/hil_lo_live_debug.m)
+
+手动采集一个 1 ms 射频合路本振周期（PRI 0），也可回放 `.mat` 或复用内存中的同一帧。查看局部时域波形、10–20 GHz 时频图和 8–22 GHz 分段功率谱，直接核对 12.0–14.8 GHz（DAC1 第二奈奎斯特区）与 14.8–18.0 GHz（DAC0 第一奈奎斯特区）的平均功率及差值 `loBandDiffDb`（DAC1 − DAC0）。在全带脉压包络上对照实测峰与理想起始时延，用 `loDelayTable` 逐目标核对绝对误差和扣除公共偏置后的相对误差。
+
+- `captureSource='live'` 默认直采，`'file'` 回放文件，`'workspace'` 复用工作区中的 `dsoCapture`。`sessionDir` 可填绝对路径或 `results/` 下的短目录名。脚本优先读取会话内的 `lo_pushed_table.json`，没有量化表时自动读取 `targets_truth.json`。
+- 示波器默认 `dsoChannel=4`、`dsoSampleRateHz=64e9`、`dsoCaptureDurationSec=1e-3`（6400 万点）。`dsoTimebasePositionSec=1.2e-3` 跳过静默窗，单次突发无静默窗时设为 `0`。
+- 触发默认 `dsoTriggerSource='CHAN2'`、`dsoTriggerSlope='NEG'`、`dsoTriggerLevelV=0.4`（CH2 负沿，0.4 V）。
+- 6400 万点单精度波形约占 256 MB，默认 `enableSaveCapture=false`。需归档原始 `.mat` 时，在实采前设为 `true`。
+- 默认 `enableSaveOutputs=false`，设为 `true` 导出 `lo_tf_spectrum.png`、`lo_pulse_compression_eval.png`、`lo_delay_table.csv` 和 `lo_band_power.csv`。指定会话后默认输出到 `uxr\lo_debug\<时间戳>`，重复导出遇到同名文件时另建时间戳子目录，不覆盖历史结果。
+
+**桌面 MATLAB**　打开 `code/hil_lo_live_debug.m`，将 `sessionDir` 设为本轮会话路径，确认 `captureSource='live'`，按 `Ctrl+Enter` 依次运行第 1–4 节完成一帧实采。仅第 2 节的 `'live'` 分支连接示波器。
+
+采完后可调脉压窗 `loWindowType`（`'hamming'`、`'hann'` 或 `'rect'`）、时延容差 `loAbsToleranceUs` 和 `loRelToleranceUs`、硬件时延 `loHardwareDelaySec`，以及时频窗起点 `stftStartUs` 和时长 `stftDurationUs`。工作区已有值优先，改值后选中赋值语句按 `F9`，再**只重跑第 3、4 节**，即可对比同一帧的结果，无需重采。
+
+**SSH 无头实采并导出 PNG/CSV**　在服务器工程根目录用 Windows PowerShell 5.1 执行。沿用上面的 `$s`，一键自测时先将其设为打印的 `SESSION=` 右侧路径。
+
+```powershell
+& 'M:\Software\Matlab2026b\bin\matlab.exe' -batch "sessionDir='$s'; captureSource='live'; figVisible='off'; enableSaveOutputs=true; run('$PWD\code\hil_lo_live_debug.m')"
+```
+
+**SSH 离线回放已保存的 `.mat`**　将 `captureSource` 改为 `'file'`，默认读取会话内本通道最新的 `.mat`。要回放指定帧，在 `run` 前将 `captureMatPath` 设为该文件的绝对路径。
+
+```powershell
+& 'M:\Software\Matlab2026b\bin\matlab.exe' -batch "sessionDir='$s'; captureSource='file'; figVisible='off'; enableSaveOutputs=true; run('$PWD\code\hil_lo_live_debug.m')"
+```
+
 ### 3. 匹配滤波机箱 `.2` 与三机箱联调
 
 **从 UXR CH4 拆下 `.1` 合路 RF，接回混频器 LO 口，核对 UXR CH1 仍接拍频 −20 dB 抽头。** 恢复 AWG CH4 功分至 `.3` 和 `.2`，手动确认 COM23 偏压，DDS 配置完成前暂停 B12。此轮用 33.2 ms 的完整 `zxt4`。
