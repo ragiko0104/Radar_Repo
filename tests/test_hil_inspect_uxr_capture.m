@@ -62,6 +62,32 @@ for folder = {root,codeDir}
 end
 end
 
+function test_short_session_dir(tc)
+%TEST_SHORT_SESSION_DIR 检查 results 下的会话短目录名补全。
+% 功能说明：从独立工作目录运行脚本，利用空 uxr 目录在查找采集记录时停止。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查结果由 tc 记录。
+root = fileparts(fileparts(mfilename('fullpath')));
+tc.applyFixture(matlab.unittest.fixtures.CurrentFolderFixture(tc.TestData.folder));
+sessionPath = tempname(fullfile(root,'results'));
+[~,sessionDir] = fileparts(sessionPath);
+[created,msg] = mkdir(sessionPath);
+tc.assertTrue(created && isempty(msg),msg);
+tc.addTeardown(@rmdir,sessionPath,'s');
+mkdir(fullfile(sessionPath,'uxr'));
+tc.assertFalse(isfolder(sessionDir));
+
+errorId = '';
+try
+    hil_inspect_uxr_capture;
+catch err
+    errorId = err.identifier;
+end
+tc.assertEqual(errorId,'hil:MissingCapture');
+tc.verifyEqual(inspectSessionDir,string(sessionPath));
+tc.verifyEqual(uxrDir,fullfile(string(sessionPath),'uxr'));
+end
+
 function test_ch3_auto_selection(tc)
 %TEST_CH3_AUTO_SELECTION 检查 CH3 自动选取和六段 CFAR 标记。
 % 功能说明：以相同回波在台架入口的距速误差为参考，校验脚本和 PNG。

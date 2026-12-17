@@ -47,7 +47,11 @@ if inspectSessionDir == ""
     inspectSessionDir = strip(erase(string(fileread(sessionPointer,'Encoding','UTF-8')),char(65279)));
     assert(inspectSessionDir ~= "",'hil:MissingSession','会话指针 %s 为空。',sessionPointer);
 end
-assert(isfolder(inspectSessionDir),'hil:MissingSession','会话目录不存在，请检查 %s。',inspectSessionDir);
+if ~isfolder(inspectSessionDir) && isfolder(fullfile(inspectRoot,'results',inspectSessionDir))
+    inspectSessionDir = fullfile(inspectRoot,'results',inspectSessionDir);
+end
+assert(isfolder(inspectSessionDir),'hil:MissingSession', ...
+    '会话目录 %s 不存在，请将 sessionDir 设为绝对路径或 results/ 下的会话目录名。',inspectSessionDir);
 uxrDir = fullfile(inspectSessionDir,'uxr');
 inspectMatPath = string(captureMatPath);
 autoSelect = inspectMatPath == "";
