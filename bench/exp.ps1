@@ -251,7 +251,7 @@ function Invoke-Preflight {
         }
     }
     Write-Host "Get-NetIPAddress $($p.HostIp)/24 Preferred, Get-NetAdapter 10 Gbps, Get-NetIPInterface MTU >= 9000"
-    if ($ports.Count) { Write-Host "Read-only Get-CimInstance Win32_SerialPort $ports" }
+    if ($ports.Count) { Write-Host "Read-only [IO.Ports.SerialPort]::GetPortNames() $ports" }
     if (!$DryRun) {
         $ip = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $p.HostIp
         $nic = Get-NetAdapter -InterfaceIndex $ip.InterfaceIndex
@@ -260,7 +260,7 @@ function Invoke-Preflight {
             $nic.TransmitLinkSpeed -lt 10000000000 -or $nic.ReceiveLinkSpeed -lt 10000000000 -or
             $net.NlMtu -lt 9000) { throw '10GbE check failed' }
         if ($ports.Count) {
-            $serialIds = @(Get-CimInstance Win32_SerialPort | ForEach-Object { $_.DeviceID })
+            $serialIds = @([IO.Ports.SerialPort]::GetPortNames())
             foreach ($port in $ports) { if ($port -notin $serialIds) { throw "Missing $port" } }
         }
     }
@@ -272,7 +272,7 @@ function Invoke-Preflight {
         }
     }
     if (!$SkipJtag -and $boards.Count) {
-        $out = Invoke-Tool $p.Xsct @('-eval','connect; jtag targets; exit')
+        $out = Invoke-Tool $p.Xsct @('-eval','connect; puts [jtag targets]; exit')
         foreach ($board in $boards) {
             $sn = $board.JtagSn + 'A'
             Write-Host "Check JTAG $sn"

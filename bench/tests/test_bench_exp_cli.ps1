@@ -326,8 +326,12 @@ function Test-EmptySerialOffline {
     function Get-NetIPAddress { [pscustomobject]@{AddressState='Preferred'; PrefixLength=24; InterfaceIndex=1} }
     function Get-NetAdapter { [pscustomobject]@{Status='Up'; TransmitLinkSpeed=1e10; ReceiveLinkSpeed=1e10} }
     function Get-NetIPInterface { [pscustomobject]@{NlMtu=9000} }
-    function Get-CimInstance {}
-    Assert-Rejected { & $cli preflight -Profile $stubProfile -SkipJtag -SkipInstruments } 'Missing COM11'
+    # Stub the static call in memory, preserving $PSScriptRoot for module imports.
+    $source = [IO.File]::ReadAllText($cli)
+    $stub = $source.Replace('@([IO.Ports.SerialPort]::GetPortNames())', '@()')
+    Assert-Result ($stub -cne $source) 'read-only serial enumeration'
+    $offlineCli = [Management.Automation.Language.Parser]::ParseInput($stub, $cli, [ref]$null, [ref]$null).GetScriptBlock()
+    Assert-Rejected { & $offlineCli preflight -Profile $stubProfile -SkipJtag -SkipInstruments } 'Missing COM11'
 }
 
 $root = [IO.Path]::Combine([IO.Path]::GetTempPath(),('bench test ' + [guid]::NewGuid().ToString('N')))
@@ -380,7 +384,8 @@ try {
     # A new powershell.exe -File binds script parameter defaults before PSScriptRoot is set.
     $external = & "$PSHOME\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $cli capture start -SessionRoot $preview -Mode B -RangeOffsetM -90 -LoOffsetUs -0.095 -DryRun
     Assert-Result ($LASTEXITCODE -eq 0 -and ($external -join ' ') -match '--lo-mode burst.*--range-offset-m -90 --lo-offset-us -0.095') 'standalone -File'
-    Assert-Preview preflight '' @{} @('10 Gbps','9000','47DRHRRP0002A','47DRCOUNT001A','COM23','192.168.1.102','192.168.1.100','tipGateSearchBoundsM')
+    Assert-Preview preflight '' @{} @('10 Gbps','9000','47DRHRRP0002A','47DRCOUNT001A','192.168.1.102','192.168.1.100','tipGateSearchBoundsM',
+        'Read-only [IO.Ports.SerialPort]::GetPortNames() COM11 COM13 COM21 COM23','connect; puts [jtag targets]; exit')
     Assert-Preview preflight '' @{SkipJtag=$true; SkipInstruments=$true} @('12000,12001,12002') @('xsct.bat','Test-Connection')
     Assert-Preview boot '' @{Target='count'; SkipUartCheck=$true} @('count_rvudp_vio_init.elf') @('47DRHRRP','UART COM11')
     Assert-Preview arm '' @{Mode='B'} @('dly_d3') @('-rcmc_radius','-program')
