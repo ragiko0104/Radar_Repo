@@ -96,19 +96,19 @@ Set-Location 'M:\MatlabProj\lms\FPGA_HRRP_UDP_opticalInjection\RV_ISAR_Path'
 **默认 10 目标**
 
 ```powershell
-.\bench\exp.ps1 init -Mode A -Tag full10
+$s = (.\bench\exp.ps1 init -Mode A -Tag full10) -replace '^SESSION=', ''
 ```
 
 **从默认列表选择 3 个目标**
 
 ```powershell
-.\bench\exp.ps1 init -Mode A -Tag subset -TargetIndices "1,3,5"
+$s = (.\bench\exp.ps1 init -Mode A -Tag subset -TargetIndices "1,3,5") -replace '^SESSION=', ''
 ```
 
 **自定义运动参数**，先按下方模板保存 `motion.json`。
 
 ```powershell
-.\bench\exp.ps1 init -Mode A -Tag custom -TargetsJson .\motion.json
+$s = (.\bench\exp.ps1 init -Mode A -Tag custom -TargetsJson .\motion.json) -replace '^SESSION=', ''
 ```
 
 [默认 10 目标](../bench/profiles/targets_default10.json)按文件顺序如下。`-TargetIndices` 使用 **一基** 索引，不可重复，也可写 `"1..4"`。`"1,3,5"` 保留真值标签 `0,2,4`。该参数与 `-TargetsJson` 互斥。
@@ -136,10 +136,13 @@ Set-Location 'M:\MatlabProj\lms\FPGA_HRRP_UDP_opticalInjection\RV_ISAR_Path'
 
 ### 2.3 固定会话
 
-正式 `init` 或 `run-preset` 打印 `SESSION=...`，在新目录补齐两种单位并归档 `SESSION\targets_truth.json`。`session_meta.json` 记录 `mode`、`targets_truth` 和 `target_count`。每个手工窗口粘贴同一个等号右侧的绝对路径，不带引号。
+正式 `init` 或 `run-preset` 打印 `SESSION=...`，在新目录补齐两种单位并归档 `SESSION\targets_truth.json`。`session_meta.json` 记录 `mode`、`targets_truth` 和 `target_count`。各手工窗口应使用同一个会话目录。若当前窗口尚未设置 `$s`，以下命令会从 `.\results\.current_session` 读取路径。请核对回显的路径和两个 JSON 文件的内容。
+
+**多开第二个 SSH 窗口**时，若担心他人同时新建会话，请先在第二个窗口执行 `$s = 'M:\...\session_xxx'`，将单引号内的示例路径替换为首窗口打印的 `SESSION=` 等号右侧的绝对路径，无需 `Read-Host`。
 
 ```powershell
-$s = Read-Host 'SESSION'
+if (-not $s) { $s = (Get-Content -LiteralPath '.\results\.current_session' -Raw).Trim() }
+Write-Host "SESSION=$s"
 Get-Content -LiteralPath "$s\session_meta.json" -Encoding UTF8
 Get-Content -LiteralPath "$s\targets_truth.json" -Encoding UTF8
 ```
