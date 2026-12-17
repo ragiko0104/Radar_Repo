@@ -39,6 +39,29 @@ tc.TestData.truthPath = fullfile(fixture.Folder,'targets_truth.json');
 writelines(jsonencode(struct('targets',truth)),tc.TestData.truthPath);
 end
 
+function test_temporary_editor_section(tc)
+%TEST_TEMPORARY_EDITOR_SECTION 检查 Ctrl+Enter 执行临时脚本时的工程定位。
+% 功能说明：复制第一节到临时文件，分别从工程根目录和 code 目录执行。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查结果由 tc 记录。
+root = fileparts(fileparts(mfilename('fullpath')));
+codeDir = fullfile(root,'code');
+lines = readlines(fullfile(codeDir,'hil_inspect_uxr_capture.m'),'Encoding','UTF-8');
+sections = find(startsWith(lines,"%%"),2);
+editorDir = fullfile(tc.TestData.folder,'Editor_uxr');
+mkdir(editorDir);
+writelines(lines(1:sections(2)-1),fullfile(editorDir,'LiveEditorEvaluationHelperUxr.m'), ...
+    'Encoding','UTF-8');
+tc.applyFixture(matlab.unittest.fixtures.PathFixture(editorDir));
+for folder = {root,codeDir}
+    tc.applyFixture(matlab.unittest.fixtures.CurrentFolderFixture(folder{1}));
+    % 按名称调用，避免 run(完整路径) 将当前目录切换到临时目录。
+    LiveEditorEvaluationHelperUxr;
+    tc.verifyEqual(inspectRoot,root);
+    tc.verifyEqual(project_root,root);
+end
+end
+
 function test_ch3_auto_selection(tc)
 %TEST_CH3_AUTO_SELECTION 检查 CH3 自动选取和六段 CFAR 标记。
 % 功能说明：以相同回波在台架入口的距速误差为参考，校验脚本和 PNG。

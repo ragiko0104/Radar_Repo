@@ -13,11 +13,21 @@ if ~exist('figVisible','var'),       figVisible = 'on'; end
 if ~exist('enableSave','var'),       enableSave = false; end
 if ~exist('saveSubdir','var'),       saveSubdir = 'manual_inspect'; end
 
-inspectFile = mfilename('fullpath');
-if isempty(inspectFile)  % 在编辑器内按 F9 时没有脚本调用栈
-    inspectFile = matlab.desktop.editor.getActiveFilename;
+% Ctrl+Enter 可能返回编辑器临时脚本的路径，须以启动文件确认工程根目录。
+inspectRoot = fileparts(fileparts(mfilename('fullpath')));
+if isempty(inspectRoot) || ~isfile(fullfile(inspectRoot,'startup_project.m'))
+    try
+        inspectEditorRoot = fileparts(fileparts(matlab.desktop.editor.getActiveFilename));
+    catch
+        inspectEditorRoot = '';  % 无头模式下编辑器可能不可用
+    end
+    inspectRoots = {inspectEditorRoot,pwd,fileparts(pwd)};
+    inspectRoots = inspectRoots(~cellfun('isempty',inspectRoots));
+    inspectIdx = find(isfile(fullfile(inspectRoots,'startup_project.m')),1);
+    assert(~isempty(inspectIdx),'hil:MissingStartup', ...
+        '未找到 startup_project.m，请先 cd 到 RV_ISAR_Path 根目录，再运行第 1 节。');
+    inspectRoot = inspectRoots{inspectIdx};
 end
-inspectRoot = fileparts(fileparts(inspectFile));
 run(fullfile(inspectRoot,'startup_project.m'));
 addpath(fullfile(inspectRoot,'bench','matlab'));
 
