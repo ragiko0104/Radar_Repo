@@ -6,8 +6,8 @@
 
 | 本轮目的 | 手工路线 | 预设入口 |
 |---|---|---|
-| 采集中调 `.2` 缩放、查溢出 | [第 3.3 节](#33-在线调节三路-fft-缩放) | 独立 Tcl，不重跑 `arm` |
-| 已知目标距离、速度，免 `.3` 回放 6 µs 回波 | [第 3.4 节](#34-双机箱宽带回放) | 独立 Tcl + Python，跳过三机箱预设和 RV 验包 |
+| 采集中调 `.2` 缩放、查溢出 | [第 3.3 节](#33-在线调节三路-fft-缩放) | `fft-scale`，直接看实时图或快采对比 |
+| 已知目标距离、速度，免 `.3` 回放 6 µs 回波 | [第 3.4 节](#34-双机箱宽带回放) | `boot`、`arm` 指定 `-Image 6us_d1`，再用 Python 直推 |
 | 分机定位故障，再三机联调 | [三机箱分步自测流程](#三机箱分步自测流程) | `selftest_count` → `selftest_dds` → `selftest_hrrp` |
 | P0-1 单帧闭环、P0-2 拍频居中 | 第 2–5 节 | 第 5.3 节，单帧连续回放 |
 | P0-3 已有多帧循环源 | 第 2–3 节，按第 4 节校准后走第 6.1 节 | 第 6.1 节，外部循环播放 |
@@ -366,13 +366,22 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag hrrp) -replace '^SESSION=', ''
 
 1. 暂停 AWG 输出和 B12 触发，按第 1 节核对接线、参考时钟和供电。`.1` 插好正确的 SD 卡，选择 SD 启动，上电等 **5–10 s**。不要对 `.1` 做 JTAG 下载。
 2. 确认 `.2` 偏压板拨码在手动模式，人工调好并确认偏置点。释放 COM11、COM21 的串口监视器。
-3. 需要冷启动时执行 `boot`。已确认两板初始化正常且镜像匹配时，可直接检查状态。
+3. 仅冷启动时执行 `boot`。默认按会话选 `.2` 镜像，Mode A → `fixg5_d2`，Mode B → `dly_d3`。也可用 `-Image fixg5_d2|dly_d3|6us_d1` 指定其中一套。已确认初始化正常且镜像匹配时直接查状态。
 
 ```powershell
+# 三机箱按模式依次烧录 .3 和 .2
 .\bench\exp.ps1 boot -Target all -Session $s
 ```
 
-默认依次启动 `count`、`hrrp`，下载 BIT 并执行 FSBL、初始化 ELF。`logs` 下保存 XSCT 和 UART 日志。默认 `-BootSettleSec 15`、`-UartWatchSec 65`，后者须大于前者。
+若只烧录 `.2`，改用下行（以第 3.4 节的 6 µs 回放为例）。
+
+```powershell
+.\bench\exp.ps1 boot -Target hrrp -Image 6us_d1 -Session $s
+```
+
+`-Image` 只覆盖本次的 `.2` 镜像，不改变会话模式。后续 `arm`、`ila` 和 `fft-scale` 读写板卡时也要选同一镜像以匹配 LTX。`6us_d1` 烧录通过后转第 3.4 节，跳过第 3.2 节。需要抓取板内时延时用 `.\bench\exp.ps1 ila -Target hrrp -Image 6us_d1 -Session $s`。
+
+`boot` 下载 BIT 并执行 FSBL、初始化 ELF。`logs` 下保存 XSCT 和 UART 日志。默认 `-BootSettleSec 15`、`-UartWatchSec 65`，后者须大于前者。
 
 | 板卡 | 继续条件 |
 |---|---|
@@ -407,49 +416,67 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag hrrp) -replace '^SESSION=', ''
 
 ### 3.3 在线调节三路 FFT 缩放
 
-**初始化和在线调节分开。** `repo/script/hrrp_board_arm.tcl` 会先停触发再配置，新增的三个缩放参数见下表。采集中另开 PowerShell，在 RV 工程根目录直接调用 `repo/script/hrrp_fft_scale.tcl`，不停触发、不改网络。两个 Tcl 放在 FPGA 工程的同一目录。下列参数直接传给 Vivado，`exp.ps1 arm` 未封装这些开关。
+采集中用 `fft-scale`，不停触发、不改网络。`arm` 用于初始化，只写显式传入的缩放项，**省略三路参数不会覆盖已设值**。只有冷启动 `boot` 重烧 BIT 才自动恢复上电默认值。
 
-| 观察到的溢出 | 调节参数 | `6us_d1` 离线起始值 |
-|---|---|---|
-| G4 距离 FFT 任一通道 | `-range_fft_scale`，两通道共用，4096 点核取低 12 位 | `0x0aaa` |
-| G6 正向 FFT | `-rcmc_fft_scale` | `0x000` |
-| G6 逆向 IFFT | `-rcmc_ifft_scale` | `0x2aa` |
-
-**先核对所加载的 BIT，按版本读状态。** 下面选择和 BIT 同目录的 LTX。旧版要独占 `u_isar_ila`，先结束其他 ILA 抓取。
+#### 选镜像、读状态和调参
 
 ```powershell
-$cfg = Import-PowerShellDataFile .\bench\profiles\amd495_default.psd1
-$image = Read-Host '板上镜像目录名（6us_d1、fixg5_d2 或 dly_d3）'
-$ltxName = switch ($image) {
-    '6us_d1'   { 'myrftest_dual_6us.ltx' }
-    'fixg5_d2' { 'myrftest_dual_trig_delay_fixed_g5.ltx' }
-    'dly_d3'   { 'myrftest_dual_trig_delay.ltx' }
-    default    { throw '请先确认板上 BIT 版本' }
-}
-$ltx = "$($cfg.FpgaRoot)\exports\$image\$ltxName"
-$fft = "$($cfg.FpgaRoot)\repo\script\hrrp_fft_scale.tcl"
-$fftArgs = @('-mode','batch','-nolog','-nojournal','-source',$fft,'-tclargs',
-             '-device','*/47DRHRRP0002A/xczu47dr*','-ltx',$ltx)
-if ($image -eq '6us_d1') {
-    & $cfg.Vivado @fftArgs -status_only
-} else {
-    & $cfg.Vivado @fftArgs -status_only -check_ila
-}
+.\bench\exp.ps1 fft-scale -Session $s
 ```
 
-- **`6us_d1`** 直接读 VIO `probe_in4[9:5]`。位 5–8 依次为 G4 lane 0、G4 lane 1、G6 FFT、G6 IFFT，任一置位即 `overflow_detected=1`。位 9 是 G9 总错误，单独检查。先记下三路缩放和所有状态，再清零。
-- **`fixg5_d2` / `dly_d3`** 可写缩放。加 `-check_ila` 读 `u_isar_ila` 的 `isar_status[48]` 总错误位，不能据此定位溢出核。`unknown` 不能按无溢出放行，旧版不支持在线清零。
+默认进入交互向导，也可显式加 `-Interactive`。按板上 BIT 选 `1`（`fixg5_d2`）、`2`（`dly_d3`）、`3`（`6us_d1`），回车沿用模式默认值。传入 `-Image` 可跳过选镜像。
 
-**只在 `6us_d1` 执行下例。** 强回波报溢出时增加报错级的右移量，弱回波持续无溢出时可减少右移量。每轮只改一路。例如原值为 `0x000` 且仅 `g6_fft_overflow=1` 时，可试调为 `0x001`，保持 G4 和 G6 IFFT 不变。逐条执行并比较同一回波。
+- `[S]` 刷新状态，`[W]` 依次修改三路，回车保留该路。`6us_d1` 写入后等 50 ms 让旧 CPI 结束，再清零并观察 250 ms 后复读。旧版写入后直接复读，不清零。
+- `[C]` 清零溢出并复读（仅 `6us_d1`），`[G]` 快采并评估 ISAR，`[M]` 运行 MATLAB 精细评估，`[Q]` 退出。
+
+**非交互单行**　下例仅用于 `6us_d1`。先读状态，若仅 G6 FFT 溢出，再执行第二行增加 1 bit 右移。每轮只改一路，保存原值以便回退。
 
 ```powershell
-& $cfg.Vivado @fftArgs -rcmc_fft_scale 0x001
-# 新值从新接收的 CPI 生效。等旧 CPI 处理完，再清零并等 250 ms 读一次
-& $cfg.Vivado @fftArgs -clear_overflow -watch_ms 250
-& $cfg.Vivado @fftArgs -status_only
+.\bench\exp.ps1 fft-scale -Image 6us_d1 -StatusOnly -Session $s
+.\bench\exp.ps1 fft-scale -Image 6us_d1 -RcmcFftScale +1 -ClearOverflow -WatchMs 250 -Session $s
 ```
 
-`-clear_overflow` 不带数值，通过 `probe_out0[7]` 同时清除溢出、触发与主机参数粘滞状态。确认观察期间收到了新 CPI，再对照峰值、噪声底和各错误位。需要回退时单独写回 `-rcmc_fft_scale 0x000`。`HRRP_FFT_SCALE_PASS` 不能单独证明没有溢出。
+| PowerShell 参数 | 对应核 | `fixg5_d2` / `dly_d3` 默认值 | `6us_d1` 默认值 |
+|---|---|---|---|
+| `-RangeFftScale` | G4 距离 FFT，lane 0/1 共用 | `0x6AAA`（32768 点） | `0x0AAA`（4096 点，取低 12 位） |
+| `-RcmcFftScale` | G6 RCMC 正向 FFT，2048 点 | `0x000` | `0x000` |
+| `-RcmcIfftScale` | G6 RCMC 逆向 IFFT，2048 点 | `0x2AA` | `0x2AA` |
+
+**XFFT 右移规则**　从最低位开始，每 2 bit 编码一级，第 0 级取 `[1:0]`。`00/01/10/11` 分别右移 0/1/2/3 bit，各级相加得到总右移量。例如 `0x2AA` 从第 0 级起为 `[2,2,2,2,2,0]`，合计 10 bit。
+
+绝对值可用 `0x` 十六进制或纯数字十进制。`fft-scale` 的 `+N/-N` 按当前**总右移量**增减，增加从输入端开始，减少从末级开始。32768 / 4096 / 2048 点的相对调节上限依次为 15 / 12 / 11 bit。
+
+**按镜像判读溢出**
+
+- `6us_d1` 读 VIO `probe_in4[9:5]`。位 5、6、7、8 依次为 G4 lane 0、G4 lane 1、G6 FFT、G6 IFFT，任一为 1 即 `overflow_detected=1`，可用 `-FailOnOverflow` 让命令在溢出时报错。位 9 是 G9 总错误锁存，须单独排查。`-ClearOverflow` 也清触发和主机参数粘滞状态。`-WatchMs 250` 等待 250 ms 后读一次，确认期间有新 CPI。`HRRP_FFT_SCALE_PASS` 只表示脚本执行成功。
+- `fixg5_d2` / `dly_d3` 可调缩放，读状态自动带 Tcl `-check_ila`（PowerShell 可显式加 `-CheckIla`）。`isar_status[48]` 只报汇总错误，无法逐核定位或在线清零。`unknown` 不能视为无溢出，勿并发抓取同一 ILA。
+
+#### 改完直接看 ISAR
+
+**无需重跑 `init`、`arm`、`dds`、`awg`。** 三机箱连续回放时保持本会话的 `relay` 运行，持续给 `.2` 下发参数。上位机模式下 4 级 FIFO 为空时，`.2` 会忽略触发。以下两种接收方式二选一。
+
+**桌面实时刷新**　首次启动采集时执行下行，已有实时窗口就保持运行。在另一终端用同一 `$s` 调 `fft-scale`。新值从下一个 CPI 生效，窗口随完整帧刷新（帧周期约 33 ms）。
+
+```powershell
+.\bench\exp.ps1 capture start -ShowGui -MaxCpiFrames 0 -Session $s
+```
+
+**SSH 无头快照**　若接收器仍占用 UDP 12001，先只停 `receiver`。随后在向导选 `[G]`（1–1000 帧，默认 3 帧并保存 PNG），或执行第二行。也可把快采参数直接加到调参命令末尾。
+
+```powershell
+.\bench\exp.ps1 capture stop -Service receiver -Session $s
+.\bench\exp.ps1 fft-scale -GrabFrames 3 -SavePng -ComputeBackend opencl -Session $s
+```
+
+快照保存在 `$s\fft_scale_snap_<yyyyMMdd_HHmmssfff>_<8位随机串>`，包含 `viewer.log`、完整帧和所选 PNG。终端列出最后一个完整 CPI 的逐目标信噪比、熵等指标。连续来帧时，默认 10 目标的 OpenCL 快采 3 帧预计不到 1 秒，实际耗时取决于启动和成像速度。省略 `-ComputeBackend opencl` 时默认 `auto`，可回退 CPU。
+
+**MATLAB 16 列精评**　在同一向导中 `[G]` 后选 `[M]`，或在快采命令加 `-RunMatlabEval`。下例一次完成快采和精评。
+
+```powershell
+.\bench\exp.ps1 fft-scale -GrabFrames 3 -SavePng -ComputeBackend opencl -RunMatlabEval -Session $s
+```
+
+精评在快照的 `hrrp_eval\<时间戳>` 下导出 `hrrp_isar_metrics.csv` 和两张图。单独运行 `.\bench\exp.ps1 fft-scale -RunMatlabEval -Session $s` 取会话根目录最新完整 CPI，不会自动搜索快照子目录。
 
 ### 3.4 双机箱宽带回放
 
@@ -457,27 +484,21 @@ if ($image -eq '6us_d1') {
 
 1. **匹配波形。** 6 µs / 10–18 GHz 回波与 4.5 µs / 12–18 GHz 本振的斜率均为 1333.33 MHz/µs。回波扫到 12 GHz 的时刻为到达后 +1.5 µs。推荐 +50 MHz 偏置，实际本振相对起点为 +1.4625 µs，由 Python 自动计算。200 MS/s 下 4096 点 FFT 截取 1024 个 bin，距离窗宽 5.625 m。
 2. **准备 `.1`。** 暂停 B12，沿用 SD 卡固件，无需重编。MATLAB 侧仅把 `compileChassis18` 的脉宽配置为 4.5 µs，再装载波形与标定表。纯 ISAR 单次触发可选 `setBurstMode(true)` 配 `--lo-mode burst`。步进本振用 `step2x10`，若保留 1.2 ms 静默窗，须让 B12 提前相应时间。两种方式的 CH4 都对齐 ISAR 起点。退出 MATLAB 释放 12000。
-3. **初始化 `.2`。** 手动调偏，勿向 COM23 发命令。冷启动选 `exports/6us_d1/` 的 `myrftest_dual_6us.bit`、`myrftest_dual_6us.ltx`、`47DR_ISAR_HRRP_UDP.xsa`，配 `exports/6us_d1_init/` 的 `ISAR_PL_UDP_init.elf` 和 `fsbl_a53.elf`。按完整指南第 2.3 节验收 XSCT 和 COM21 后，在 RV 工程根目录执行下段。
+3. **初始化 `.2`。** 暂停触发，手动调偏，勿向 COM23 发命令。第一行仅冷启动时执行，已按第 3.1 节烧好 `6us_d1` 可跳过。核对 XSCT、COM21 和 `hrrp boot PASS` 后再执行第二行。
 
 ```powershell
-$cfg = Import-PowerShellDataFile .\bench\profiles\amd495_default.psd1
-$scripts = "$($cfg.FpgaRoot)\repo\script"
-$ltx6 = "$($cfg.FpgaRoot)\exports\6us_d1\myrftest_dual_6us.ltx"
-& $cfg.Vivado -mode batch -nolog -nojournal -source "$scripts\hrrp_board_arm.tcl" `
-    -tclargs -device "*/47DRHRRP0002A/xczu47dr*" -ltx $ltx6 `
-    -local_ip 192.168.10.2 -local_mac 02:00:00:00:00:02 -local_port 5000 `
-    -peer_ip 192.168.10.100 -peer_port 12001 -board_id 2 -host_params 1 -mode continuous `
-    -delay_us 0 -bias_khz 50000 -rcmc_radius 80 `
-    -range_fft_scale 0x0aaa -rcmc_fft_scale 0x000 -rcmc_ifft_scale 0x2aa -clear_overflow
+.\bench\exp.ps1 boot -Target hrrp -Image 6us_d1 -Session $s
+.\bench\exp.ps1 arm -Target hrrp -Image 6us_d1 -DelayUs 0 -BiasKhz 50000 -RcmcRadius 80 -RangeFftScale 0x0AAA -RcmcFftScale 0x000 -RcmcIfftScale 0x2AA -ClearOverflow -Session $s
 ```
 
-`-bias_khz 50000` 统一 16 槽，省略会沿用 20/45 MHz 交替值。核对 `ready=3`、`host_mode=1`、`ARP_peer_ready=1` 和缩放回读。`delay_us=0 enabled=0` 表示延迟门旁路。不要再运行第 3.2 节的 1200 µs 配置。
+`arm -Image 6us_d1` 调用 `hrrp_board_arm.tcl`，默认延时 0 µs、16 槽统一偏频 50000 kHz、半径 80 bin。上例显式写入三路缩放并清零。核对 `ready=3`、`host_mode=1`、`ARP_peer_ready=1`、`effective_radius=80` 和缩放回读。`delay_us=0 enabled=0` 表示延迟门旁路。
 
 **先离线预演推表。** 下面用内置十目标检查步进本振报文，重复两帧的间隔仅作打包示例。每次用新目录。
 
 ```powershell
+$cfg = Import-PowerShellDataFile .\bench\profiles\amd495_default.psd1
 $plan = ".\results\plan_6us_$(Get-Date -Format 'yyyyMMdd_HHmmss_fff')"
-& $cfg.Python "$scripts\rv_hrrp_host_relay.py" --push-rv default10 --push-to both `
+& $cfg.Python "$($cfg.FpgaRoot)\repo\script\rv_hrrp_host_relay.py" --push-rv default10 --push-to both `
     --waveform-profile 6us_8ghz_lo4p5us --lo-mode step2x10 `
     --lo-bind 192.168.10.100 --lo-local-port 12000 --lo-sync-status --lo-relock-first `
     --push-frames 2 --push-period-ms 32 --dry-run --output $plan

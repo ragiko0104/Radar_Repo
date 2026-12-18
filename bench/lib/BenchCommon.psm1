@@ -46,12 +46,20 @@ function Import-BenchProfile {
     $p
 }
 
-function Resolve-BenchModeConfig {
-    param([hashtable]$Profile, [string]$Mode = $Profile.DefaultMode)
-    if ($Mode -notin 'A','B') { throw 'Mode must be A or B' }
-    $mode = $mode.ToUpperInvariant()
-    $cfg = $Profile.Modes[$mode].Clone()
-    $cfg.Mode = $mode
+function Resolve-BenchImageConfig {
+    param([hashtable]$Profile, [ValidateSet('fixg5_d2','dly_d3','6us_d1')][string]$Image,
+          [hashtable]$ModeDefaults = @{})
+    $images = $Profile['Images']
+    if (!$images) {
+        # Older profiles use the bundled image definitions, but keep their own FPGA root.
+        $images = (Import-PowerShellDataFile -LiteralPath "$PSScriptRoot\..\profiles\amd495_default.psd1").Images
+    }
+    if (!$images[$Image]) { throw "Missing image configuration: $Image" }
+    $cfg = $images[$Image].Clone()
+    foreach ($key in $ModeDefaults.Keys) {
+        if ($cfg.ContainsKey($key)) { $cfg[$key] = $ModeDefaults[$key] }
+    }
+    $cfg.ImageName = $cfg.ExportDir
     $export = "$($Profile.FpgaRoot)\exports\$($cfg.ExportDir)"
     $init = "$($Profile.FpgaRoot)\exports\$($cfg.InitDir)"
     $cfg.Bit = "$export\$($cfg.ImageBase).bit"
@@ -59,7 +67,22 @@ function Resolve-BenchModeConfig {
     $cfg.Xsa = "$export\$($cfg.XsaName)"
     $cfg.Fsbl = "$init\$($cfg.FsblName)"
     $cfg.Elf = "$init\$($cfg.ElfName)"
-    if ($cfg.PassRcmcRadius -ne ($mode -eq 'A')) { throw 'Invalid radius policy' }
+    $cfg
+}
+
+function Resolve-BenchModeConfig {
+    param([hashtable]$Profile, [string]$Mode = $Profile.DefaultMode, [string]$Image)
+    if ($Mode -notin 'A','B') { throw 'Mode must be A or B' }
+    $mode = $mode.ToUpperInvariant()
+    $cfg = $Profile.Modes[$mode].Clone()
+    $cfg.Mode = $mode
+    if ($Image) {
+        $hardware = Resolve-BenchImageConfig $Profile $Image
+    } else {
+        $hardware = Resolve-BenchImageConfig $Profile $cfg.ExportDir $cfg
+        if ($hardware.PassRcmcRadius -ne ($mode -eq 'A')) { throw 'Invalid radius policy' }
+    }
+    foreach ($key in $hardware.Keys) { $cfg[$key] = $hardware[$key] }
     $cfg
 }
 
@@ -239,6 +262,29 @@ function Get-BenchBoardArguments {
     if ($Target -eq 'count') { return $cmd + @('-samples',$Options.Samples,'-run_enable',1) }
     $cmd += @('-delay_us',$Options.DelayUs,'-host_params',1,'-mode','continuous','-clear_sticky',1)
     if ($Config.PassRcmcRadius) { $cmd += @('-rcmc_radius',$Options.RcmcRadius) }
+    if ($Options['BiasKhz']) { $cmd += @('-bias_khz',$Options.BiasKhz) }
+    $cmd + @(Get-ScaleWriteArguments $Options)
+}
+
+function Get-ScaleWriteArguments {
+    param([hashtable]$Options)
+    $flags = [ordered]@{RangeFftScale='-range_fft_scale'; RcmcFftScale='-rcmc_fft_scale'; RcmcIfftScale='-rcmc_ifft_scale'}
+    foreach ($key in $flags.Keys) {
+        if ($null -ne $Options[$key]) { $flags[$key]; $Options[$key] }
+    }
+    if ($Options['ClearOverflow']) { '-clear_overflow' }
+}
+
+function Get-BenchFftScaleArguments {
+    param([hashtable]$Profile, [hashtable]$Config, [hashtable]$Options = @{})
+    $writes = @(Get-ScaleWriteArguments $Options)
+    if ($Options['StatusOnly'] -and $writes.Count) { throw '-StatusOnly conflicts with scale writes or -ClearOverflow' }
+    $cmd = @('-mode','batch','-nolog','-nojournal','-source',"$($Profile.FpgaRoot)\repo\script\hrrp_fft_scale.tcl",
+        '-tclargs','-device',"*/$($Profile.Hrrp.JtagSn)A/xczu47dr*",'-ltx',$Config.Ltx)
+    if (!$writes.Count) { $cmd += '-status_only' } else { $cmd += $writes }
+    if ($Options['WatchMs']) { $cmd += @('-watch_ms',$Options.WatchMs) }
+    if ($Options['CheckIla'] -or (!$writes.Count -and !$Config.SupportsPerCoreOverflow)) { $cmd += '-check_ila' }
+    if ($Options['FailOnOverflow']) { $cmd += '-fail_on_overflow' }
     $cmd
 }
 
@@ -283,15 +329,10 @@ function Get-BenchRelayArguments {
 
 function Get-BenchMatlabArguments {
     param([hashtable]$Profile, [string]$Session,
-          [ValidateSet('bench_config_dds','bench_uxr_capture','bench_eval_single_frame','bench_awg_tx','bench_eval_md_zt','bench_lo_eval')][string]$Entry,
+          [ValidateSet('bench_config_dds','bench_uxr_capture','bench_eval_single_frame','bench_awg_tx','bench_eval_md_zt','bench_lo_eval','hil_hrrp_udp_eval')][string]$Entry,
           [hashtable]$Config, [switch]$DryRun)
-    $names = @{bench_config_dds='dds'; bench_uxr_capture='uxr'; bench_eval_single_frame='eval-single'
-               bench_awg_tx='awg'; bench_eval_md_zt='eval-md'; bench_lo_eval='lo-eval'}
-    $suffix = $names[$Entry] + '_' + (Get-Date -Format yyyyMMdd_HHmmssfff) + '_' + [guid]::NewGuid().ToString('N').Substring(0,8)
-    $path = "$Session\logs\matlab_cfg_$suffix.json"
     $paths = @([IO.Path]::GetFullPath("$PSScriptRoot\..\matlab"))
     $batch = ''
-    if ($Entry -in 'bench_config_dds','bench_awg_tx') { $Config.resultJsonPath = "$Session\logs\result_$suffix.json" }
     if ($Entry -eq 'bench_config_dds') {
         $paths += @("$($Profile.DdsRoot)\MATLAB","$($Profile.DdsRoot)\MATLAB\reference")
     } else {
@@ -300,12 +341,29 @@ function Get-BenchMatlabArguments {
         # Set the fallback only inside MATLAB. Each startup gives its local_config.m priority.
         $batch = "if isfolder('$lib') || isempty(getenv('MATLAB_RESEARCH_LIB_ROOT')), setenv('MATLAB_RESEARCH_LIB_ROOT','$lib'); end; "
         $batch += "run('$rv\startup_project.m'); "
+        if ($Entry -eq 'hil_hrrp_udp_eval') {
+            $index = "'all'"
+            if ($Config.plotTargetIndex -ne 'all') {
+                $ids = @(ConvertTo-BenchIds $Config.plotTargetIndex plotTargetIndex)
+                if (@($ids | Where-Object { $_ -notin 1..10 }).Count) { throw 'plotTargetIndex must be all or 1..10' }
+                $index = "[$($ids -join ' ')]"
+            }
+            $batch += "sessionDir='$($Session.Replace("'","''"))'; plotTargetIndex=$index; figVisible='off'; enableSaveOutputs=true; "
+            $batch += "fpgaRoot='$($Profile.FpgaRoot.Replace("'","''"))'; mode='$($Config.mode)'; "
+            if ($Config['targetsJson']) { $batch += "targetsJson='$($Config.targetsJson.Replace("'","''"))'; " }
+            return @('-batch', "$batch run('$rv\code\hil_hrrp_udp_eval.m')")
+        }
         if ($Entry -eq 'bench_eval_md_zt') {
             $md = $Profile.MdRoot.Replace("'","''")
             $batch += "setenv('RV_ISAR_PATH_ROOT','$rv'); run('$md\startup_project.m'); "
         }
         if ($Entry -eq 'bench_eval_single_frame') { $paths += "$($Profile.FpgaRoot)\repo\script" }
     }
+    $names = @{bench_config_dds='dds'; bench_uxr_capture='uxr'; bench_eval_single_frame='eval-single'
+               bench_awg_tx='awg'; bench_eval_md_zt='eval-md'; bench_lo_eval='lo-eval'}
+    $suffix = $names[$Entry] + '_' + (Get-Date -Format yyyyMMdd_HHmmssfff) + '_' + [guid]::NewGuid().ToString('N').Substring(0,8)
+    $path = "$Session\logs\matlab_cfg_$suffix.json"
+    if ($Entry -in 'bench_config_dds','bench_awg_tx') { $Config.resultJsonPath = "$Session\logs\result_$suffix.json" }
     $quoted = foreach ($folder in $paths) { "'" + $folder.Replace("'","''") + "'" }
     $batch += "addpath($($quoted -join ',')); "
     $batch += "$Entry('$($path.Replace("'","''"))')"

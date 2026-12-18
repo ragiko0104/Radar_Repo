@@ -110,14 +110,149 @@ function Test-BenchCountArmLog {
 
 function Test-BenchHrrpArmLog {
     param([string]$Log, [hashtable]$Profile, [ValidateSet('A','B')][string]$Mode = 'A',
-          [int]$DelayUs = $Profile.DelayUs, [int]$RcmcRadius = $Profile.Modes[$Mode].DefaultRcmcRadius)
+          [int]$DelayUs = $Profile.DelayUs, [int]$RcmcRadius = $Profile.Modes[$Mode].DefaultRcmcRadius,
+          [string]$Image, [bool]$PassRcmcRadius = $Profile.Modes[$Mode].PassRcmcRadius)
+    if ($Image) {
+        $defaults = if ($Profile['Images']) { $Profile.Images[$Image] }
+        if (!$PSBoundParameters.ContainsKey('PassRcmcRadius')) {
+            $PassRcmcRadius = if ($defaults) { $defaults.PassRcmcRadius } else { $Image -ne 'dly_d3' }
+        }
+        if (!$PSBoundParameters.ContainsKey('DelayUs')) {
+            if ($defaults) { $DelayUs = $defaults.DefaultDelayUs } elseif ($Image -eq '6us_d1') { $DelayUs = 0 }
+        }
+        if (!$PSBoundParameters.ContainsKey('RcmcRadius')) {
+            if ($defaults) { $RcmcRadius = $defaults.DefaultRcmcRadius }
+            elseif ($Image -eq '6us_d1') { $RcmcRadius = 80 }
+        }
+    }
     $f = Get-LogFields $Log
     $ready = ($f['DDR'] -eq '3' -and !$f.ContainsKey('ready')) -or ($f['ready'] -eq '3' -and
               (!$f.ContainsKey('DDR') -or $f['DDR'] -match '^(3|0x[0-9a-f]+)$'))
     return $ready -and (Test-NetworkReadback $f $Profile.Hrrp $Profile.HostIp -RequireLinkFlags) -and
-        $f['host_mode'] -eq '1' -and $f['delay_us'] -eq $DelayUs -and $f['enabled'] -eq '1' -and
-        (!$Profile.Modes[$Mode].PassRcmcRadius -or
+        $f['host_mode'] -eq '1' -and $f['delay_us'] -eq $DelayUs -and
+        ($f['enabled'] -eq '1' -or ($DelayUs -eq 0 -and $f['enabled'] -eq '0')) -and
+        ((!$PassRcmcRadius -and $Image -ne '6us_d1') -or
             ($f['rcmc_radius'] -eq $RcmcRadius -and $f['effective_radius'] -eq $RcmcRadius))
+}
+
+function ConvertFrom-BenchFftScale {
+    param([Parameter(Mandatory)][int]$Value, [Parameter(Mandatory)][ValidateSet(32768,4096,2048)][int]$Points)
+    # Same low-group-first order as fpga.compare.decode_scale_schedule.
+    $groups = if ($Points -eq 32768) { 8 } else { 6 }
+    $limit = (1 -shl (2 * $groups)) - 1
+    if ($Value -lt 0 -or $Value -gt $limit) { throw "FFT scale for $Points points must be in range 0..$limit" }
+    $hex = if ($groups -eq 8) { '0x{0:x4}' -f $Value } else { '0x{0:x3}' -f $Value }
+    $total = 0
+    $stages = for ($i=0; $i -lt $groups; $i++) {
+        $shift = ($Value -shr (2 * $i)) -band 3
+        $total += $shift
+        $shift
+    }
+    [pscustomobject]@{Value=$Value; Hex=$hex; Stages=$stages; TotalShift=$total
+        MaxTotalShift=[int][math]::Log($Points,2); Points=$Points}
+}
+
+function Resolve-BenchFftScaleInput {
+    param([string]$InputText, [int]$CurrentValue, [ValidateSet(32768,4096,2048)][int]$Points)
+    $token = $InputText.Trim()
+    if ($token -match '^[+-][1-9][0-9]*$') {
+        if (!$PSBoundParameters.ContainsKey('CurrentValue')) { throw "Relative FFT step $token requires CurrentValue" }
+        $current = ConvertFrom-BenchFftScale $CurrentValue $Points
+        $step = 0
+        if (![int]::TryParse($token,[ref]$step) -or $current.TotalShift + $step -notin (0..$current.MaxTotalShift)) {
+            throw "FFT step $token exceeds total shift range 0..$($current.MaxTotalShift) (current $($current.TotalShift))"
+        }
+        # Add at the input first. On a decrease preserve input headroom as long as possible.
+        $value = $CurrentValue
+        $last = $current.Stages.Count - 1
+        for ($i=0; $i -le $last -and $step; $i++) {
+            $stage = if ($step -gt 0) { $i } else { $last - $i }
+            $max = if ($stage -eq $last -and $current.MaxTotalShift % 2) { 1 } else { 2 }
+            $old = $current.Stages[$stage]
+            $delta = if ($step -gt 0) { [math]::Min($step,[math]::Max(0,$max-$old)) }
+                     else { [math]::Max($step,-$old) }
+            $value += $delta * (1 -shl (2 * $stage))
+            $step -= $delta
+        }
+    } elseif ($token -match '^(?:0x)?[0-9a-f]+$') {
+        $base = if ($token -match '^[0-9]+$') { 10 } else { 16 }
+        try { $value = [Convert]::ToInt32($token,$base) }
+        catch { throw "FFT scale out of range: $token" }
+    } else { throw "Invalid FFT scale '$token'. Use hex, decimal or a relative step (+1/-1)." }
+    ConvertFrom-BenchFftScale $value $Points
+}
+
+function Parse-BenchFftScaleLog {
+    param([string]$Log, [ValidateSet('fixg5_d2','dly_d3','6us_d1')][string]$Image)
+    $f = Get-LogFields $Log
+    $ok = $Log -cmatch '(?m)^\s*HRRP_FFT_SCALE_PASS\s*$'
+    $scales = @{}
+    foreach ($key in 'range_fft_scale','rcmc_fft_scale','rcmc_ifft_scale','effective_range_fft_scale') {
+        if ($f[$key] -match '^0x[0-9a-f]{1,4}$') { $scales[$key] = [Convert]::ToInt32($f[$key],16) }
+        elseif ($key -ne 'effective_range_fft_scale') { $ok = $false }
+    }
+    $effective = $scales['range_fft_scale']
+    if ($Image -eq '6us_d1' -and $null -ne $effective) {
+        $effective = $effective -band 0xfff
+        if ($scales.ContainsKey('effective_range_fft_scale')) { $effective = $scales.effective_range_fft_scale }
+    }
+    $bits = @{}
+    $perCore = $f['overflow_detected'] -match '^[01]$'
+    foreach ($key in 'g4_lane0_overflow','g4_lane1_overflow','g6_fft_overflow','g6_ifft_overflow','g9_error_sticky') {
+        if ($f[$key] -match '^[01]$') { $bits[$key] = [int]$f[$key] }
+        else { $perCore = $false }
+    }
+    $detected = if ($perCore) { $f.overflow_detected -eq '1' }
+    $ila = if ($Log -match 'isar_status\[48\]=([01])\b') { [int]$Matches[1] }
+    [pscustomobject]@{
+        Passed=$ok; Image=$Image; RangeFftScale=$scales['range_fft_scale']; EffectiveRangeFftScale=$effective
+        RcmcFftScale=$scales['rcmc_fft_scale']; RcmcIfftScale=$scales['rcmc_ifft_scale']
+        OverflowDetected=$detected; PerCoreAvailable=$perCore
+        G4Lane0Overflow=$bits['g4_lane0_overflow']; G4Lane1Overflow=$bits['g4_lane1_overflow']
+        G6FftOverflow=$bits['g6_fft_overflow']; G6IfftOverflow=$bits['g6_ifft_overflow']
+        G9ErrorSticky=$bits['g9_error_sticky']; IlaStatusBit48=$ila
+    }
+}
+
+function ConvertFrom-ViewerMetric {
+    param([string]$Value)
+    # Python emits inf for disabled phase compensation and -inf for zero-power SNR.
+    switch ($Value) {
+        'inf'  { [double]::PositiveInfinity }
+        '-inf' { [double]::NegativeInfinity }
+        'nan'  { [double]::NaN }
+        default { [double]$Value }
+    }
+}
+
+function Parse-BenchViewerIsarSummary {
+    param([string]$Log)
+    $last = $null
+    $rows = [ordered]@{}
+    $cpi = $null
+    foreach ($line in $Log -split '\r?\n') {
+        if ($line -notmatch '^\s*ISAR(_TIMING)?\s+cpi=(\d+)\b') { continue }
+        $timing = [bool]$Matches[1]
+        if ($cpi -ne $Matches[2]) { $rows.Clear(); $cpi = $Matches[2] }
+        $f = Get-LogFields $line
+        if ($timing) {
+            if ($rows.Count -and $f['targets'] -eq "$($rows.Count)" -and $f['backend'] -and
+                $f['compute_ms'] -and $f['plot_ms']) {
+                $last = [pscustomobject]@{Cpi=[long]$cpi; Backend=$f.backend; ComputeMs=[double]$f.compute_ms
+                    Targets=@($rows.Values)}
+            }
+            $rows.Clear()
+        } elseif ($f['target'] -match '^\d+$' -and $f['phase_valid'] -match '^[01]$' -and
+            $f['peak_power'] -and $f['snr_db'] -and $f['entropy'] -and $f['dominant_bin'] -and $f['min_norm_var']) {
+            $rows[$f.target] = [pscustomobject][ordered]@{
+                Target=[int]$f.target; PeakPower=ConvertFrom-ViewerMetric $f.peak_power
+                SnrDb=ConvertFrom-ViewerMetric $f.snr_db; Entropy=ConvertFrom-ViewerMetric $f.entropy
+                DominantBin=[int]$f.dominant_bin; MinNormVar=ConvertFrom-ViewerMetric $f.min_norm_var
+                PhaseValid=[int]$f.phase_valid
+            }
+        }
+    }
+    $last
 }
 
 # RV logs use frame_id. The relay writes rv_frame_id and LO outcomes to the manifest.

@@ -35,14 +35,35 @@
     UartBaud = 115200
 
     DefaultMode = 'A'
+    Images = @{
+        fixg5_d2 = @{
+            ExportDir = 'fixg5_d2'; InitDir = 'fixg5_d2_init'
+            ImageBase = 'myrftest_dual_trig_delay_fixed_g5'
+            XsaName = '47DR_ISAR_HRRP_UDP.xsa'; FsblName = 'fsbl_a53.elf'; ElfName = 'ISAR_PL_UDP_init.elf'
+            RangeFftPoints = 32768; RangeFftBits = 16; SupportsPerCoreOverflow = $false
+            PassRcmcRadius = $true; DefaultRcmcRadius = 250
+            DefaultDelayUs = 1200; DefaultBiasKhz = $null
+        }
+        dly_d3 = @{
+            ExportDir = 'dly_d3'; InitDir = 'dly_d3_init'
+            ImageBase = 'myrftest_dual_trig_delay'
+            XsaName = '47DR_ISAR_HRRP_UDP.xsa'; FsblName = 'fsbl_a53.elf'; ElfName = 'ISAR_PL_UDP_init.elf'
+            RangeFftPoints = 32768; RangeFftBits = 16; SupportsPerCoreOverflow = $false
+            PassRcmcRadius = $false; DefaultRcmcRadius = 80
+            DefaultDelayUs = 1200; DefaultBiasKhz = $null
+        }
+        '6us_d1' = @{
+            ExportDir = '6us_d1'; InitDir = '6us_d1_init'
+            ImageBase = 'myrftest_dual_6us'
+            XsaName = '47DR_ISAR_HRRP_UDP.xsa'; FsblName = 'fsbl_a53.elf'; ElfName = 'ISAR_PL_UDP_init.elf'
+            RangeFftPoints = 4096; RangeFftBits = 12; SupportsPerCoreOverflow = $true
+            PassRcmcRadius = $true; DefaultRcmcRadius = 80
+            DefaultDelayUs = 0; DefaultBiasKhz = '50000'
+        }
+    }
     Modes = @{
         A = @{
             ExportDir = 'fixg5_d2'
-            InitDir = 'fixg5_d2_init'
-            ImageBase = 'myrftest_dual_trig_delay_fixed_g5'
-            XsaName = '47DR_ISAR_HRRP_UDP.xsa'
-            FsblName = 'fsbl_a53.elf'
-            ElfName = 'ISAR_PL_UDP_init.elf'
             DdsCycleMethod = 'setMotionCycle'
             RelayLoMode = 'step2x10'
             DefaultRcmcRadius = 250
@@ -52,11 +73,6 @@
         }
         B = @{
             ExportDir = 'dly_d3'
-            InitDir = 'dly_d3_init'
-            ImageBase = 'myrftest_dual_trig_delay'
-            XsaName = '47DR_ISAR_HRRP_UDP.xsa'
-            FsblName = 'fsbl_a53.elf'
-            ElfName = 'ISAR_PL_UDP_init.elf'
             DdsCycleMethod = 'setBurstCycle'
             RelayLoMode = 'burst'
             DefaultRcmcRadius = 80

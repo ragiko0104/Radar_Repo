@@ -512,7 +512,16 @@ if ($xsctRc -ne 0) { throw "count XSCT boot failed with $xsctRc" }
 
 ### 2.3 `.2` 匹配滤波机箱（`HRRP_UDP`）通过 SSH → PowerShell 完整烧录与冷启动
 
-`.2` 机箱复用 `launch_count_ps_init.tcl` 按 `-cable "*47DRHRRP0002A*"` 冷启动，后台抓取 **`COM21`（115200）** 串口日志。`$HRRP_MODE` 是本节的镜像选择变量。第 12 节使用 `6us_d1` 时，先确认五个配套文件已部署到服务器，烧录后返回第 12 节，跳过常规 A/B 配置。
+**脚本烧录**　在 RV 工程根目录使用第 1.2 节的本轮目录。`boot -Target hrrp` 默认按模式选镜像，Mode A → `fixg5_d2`，Mode B → `dly_d3`。手工目录没有模式记录时默认 A，B 模式请加 `-Mode B`。也可显式传 `-Image fixg5_d2|dly_d3|6us_d1`，下例仅用于第 12 节。
+
+```powershell
+$s = $env:SESSION
+.\bench\exp.ps1 boot -Target hrrp -Image 6us_d1 -Session $s
+```
+
+确认 `hrrp boot PASS` 并核对 `$s\logs` 下的 XSCT、COM21 日志。`-Image` 仅对当次 `.2` 操作生效，后续 `arm`、`ila`、`fft-scale` 也要选与 BIT 匹配的镜像。`6us_d1` 烧录后返回第 12 节，跳过常规 A/B 配置。
+
+**手工 XSCT 参考**　`.2` 复用 `launch_count_ps_init.tcl`，按 `-cable "*47DRHRRP0002A*"` 冷启动，后台抓取 **COM21（115200）**。若已用脚本烧录，后续手工 Vivado 只需运行下方变量选择段，勿重复烧录。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -540,7 +549,11 @@ if ($HRRP_MODE -eq "A") {
 } else {
     throw '请选择 A、B 或 6us_d1'
 }
+```
 
+仅手工烧录时继续执行。
+
+```powershell
 $uartLog = "$env:SESSION\hrrp_coldboot_com21.log"
 Remove-Item $uartLog -Force -ErrorAction SilentlyContinue
 
@@ -646,15 +659,38 @@ Get-NetNeighbor -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '192.168
 
 ### 3.3 在线调节三路 FFT 缩放
 
-新版 `repo/script/hrrp_board_arm.tcl` 支持在初始化时写入下表参数。独立的 `repo/script/hrrp_fft_scale.tcl` 复用同目录的 arm 脚本，只操作 `u_isar_vio` 的缩放与状态，**不停触发、不改网络**。两份脚本须一起部署。始终用与板上 BIT 配套的 `-ltx`。
+**脚本入口**　在 RV 工程根目录沿用 `$s = $env:SESSION`。`arm` 只写显式指定的缩放项，未传时保留板上值。只有冷启动 `boot` 重烧 BIT 才自动恢复默认值。采集中使用 `fft-scale`，不停触发、不改网络。
 
-| 参数 | 寄存器与用途 | `6us_d1` 离线基线 |
-|---|---|---|
-| `-range_fft_scale` | `probe_out1`，G4 两路共用的距离 FFT 缩放，16 位，4096 点核只用低 12 位 | `0x0aaa` |
-| `-rcmc_fft_scale` | `probe_out2`，G6 RCMC 正向 FFT，12 位 | `0x000` |
-| `-rcmc_ifft_scale` | `probe_out3`，G6 RCMC 逆向 IFFT，12 位 | `0x2aa` |
-| `-clear_overflow` | 无值开关。新版通过 `probe_out0[7]` 清粘滞状态，与 arm 默认的 `-clear_sticky 1` 共用清零脉冲 | 清前先保存读数 |
-| `-bias_khz 50000` | 仅 arm 支持。单值写满 16 个频偏槽，省略时仍交替写 20000 / 45000 kHz | 统一 +50 MHz |
+**交互向导**　运行 `.\bench\exp.ps1 fft-scale -Session $s`（可加 `-Interactive`），按板上 BIT 选镜像。`[S]` 刷新，`[W]` 改缩放（回车保留），`[C]` 清零复读，`[G]` 快采，`[M]` MATLAB 精评，`[Q]` 退出。仅 `6us_d1` 支持在线清零，`[W]` 写入后等 50 ms 再清零并观察 250 ms。旧版读状态自动加 Tcl `-check_ila`，也可显式传 `-CheckIla`。
+
+**非交互单行**　以下仅用于 `6us_d1`。先查状态，确认 G6 FFT 溢出后再执行第二行。
+
+```powershell
+.\bench\exp.ps1 fft-scale -Image 6us_d1 -StatusOnly -Session $s
+.\bench\exp.ps1 fft-scale -Image 6us_d1 -RcmcFftScale +1 -ClearOverflow -WatchMs 250 -Session $s
+```
+
+**改完直接看 ISAR**　三机箱持续回放时无需重跑 `init`、`arm`、`dds`、`awg`。保持 `relay` 持续下发参数，`.2` 上位机模式的 4 级 FIFO 为空会忽略触发。
+
+- **桌面**　按第 7 节用 `capture start -ShowGui -MaxCpiFrames 0` 持续接收，另开终端调 `fft-scale`。下一个完整 CPI 到达时窗口刷新（帧周期约 33 ms）。
+- **SSH**　保留本会话 `capture start` 启动的 `relay`，只停 `receiver` 释放 UDP 12001。选 `[G]`（默认 3 帧并存 PNG，后端默认 `auto`）或执行下方第二行。默认 10 目标连续来帧时，OpenCL 快采 3 帧预计不到 1 秒。终端显示最后完整 CPI 的逐目标指标，PNG 和 `viewer.log` 存入 `$s\fft_scale_snap_<yyyyMMdd_HHmmssfff>_<8位随机串>`。
+
+```powershell
+.\bench\exp.ps1 capture stop -Service receiver -Session $s
+.\bench\exp.ps1 fft-scale -GrabFrames 3 -SavePng -ComputeBackend opencl -Session $s
+```
+
+同一向导中 `[G]` 后选 `[M]`，或在快采行追加 `-RunMatlabEval`，可对快照做 MATLAB 16 列精评。单用 `-RunMatlabEval` 取会话根目录最新完整 CPI。手工启动的中继不在受管进程列表中，确认外部已持续下发参数时可加 `-AllowWithoutRelay` 直收。
+
+**手工 Vivado 参考**　`repo/script/hrrp_board_arm.tcl` 负责初始化，`hrrp_fft_scale.tcl` 复用同目录的 arm 脚本，在线只操作 `u_isar_vio` 的缩放与状态。两份脚本须一起部署。
+
+| PowerShell / Tcl 参数 | 寄存器与用途 | `fixg5_d2` / `dly_d3` 默认值 | `6us_d1` 默认值 |
+|---|---|---|---|
+| `-RangeFftScale` / `-range_fft_scale` | `probe_out1`，G4 两路共用的距离 FFT，4096 点核只用低 12 位 | `0x6AAA` | `0x0AAA` |
+| `-RcmcFftScale` / `-rcmc_fft_scale` | `probe_out2`，G6 RCMC 正向 FFT，12 位 | `0x000` | `0x000` |
+| `-RcmcIfftScale` / `-rcmc_ifft_scale` | `probe_out3`，G6 RCMC 逆向 IFFT，12 位 | `0x2AA` | `0x2AA` |
+
+XFFT 自低位起每 2 bit 编码一级，`00/01/10/11` 分别右移 0/1/2/3 bit，总右移量为各级之和。`fft-scale` 的 `+N/-N` 调整总右移量。`-ClearOverflow` 对应 Tcl `-clear_overflow`，通过 `probe_out0[7]` 与 `-clear_sticky 1` 共用清零脉冲。
 
 **先读回。** 沿用第 1.2、2.3 节变量。`6us_d1` 直接读 VIO。`fixg5_d2` 和 `dly_d3` 需要 `-check_ila`，不要与第 7 节的 ILA 抓取并发。
 
@@ -1189,7 +1225,14 @@ $$
 ### 12.2 准备固件和触发
 
 1. 按第 1.2 节初始化环境并新建 `$env:SESSION`。暂停 AWG 和 B12，保留第 0 节的共参考、电平与 `.2` 手动调偏。核对 10GbE、`.2` JTAG、COM21 及本机 UDP 12000、12001。
-2. `.2` 在第 2.3 节把赋值行改为 `$HRRP_MODE = "6us_d1"` 再执行该节。`exports/6us_d1/` 提供 `myrftest_dual_6us.bit`、`myrftest_dual_6us.ltx`、`47DR_ISAR_HRRP_UDP.xsa`，`exports/6us_d1_init/` 提供 `ISAR_PL_UDP_init.elf` 和 `fsbl_a53.elf`。核对 XSCT 与 COM21 后保留同版 `$LTX_HRRP`，后续禁止再次 `-program`。
+2. `.2` 冷启动用下方 `boot`，也可按第 2.3 节手工选择 `$HRRP_MODE = "6us_d1"` 烧录，二选一。`exports/6us_d1/` 提供 `myrftest_dual_6us.bit`、`myrftest_dual_6us.ltx`、`47DR_ISAR_HRRP_UDP.xsa`，`exports/6us_d1_init/` 提供 `ISAR_PL_UDP_init.elf` 和 `fsbl_a53.elf`。核对 XSCT 与 COM21 后禁止再次 `-program`。
+
+   ```powershell
+   Set-Location $env:RV_ROOT
+   $s = $env:SESSION
+   .\bench\exp.ps1 boot -Target hrrp -Image 6us_d1 -Session $s
+   ```
+
 3. `.1` 沿用 SD 卡 `BOOT.BIN`，**无需重编固件**。在第 4 节所用 MATLAB 驱动的 `compileChassis18` 波形配置中保留 12–18 GHz，仅把脉宽设为 4.5 µs（秒制 `4.5e-6`），重新编译并装载波形和标定表。核对 `configured=1`、`rfReady=1`、`rfFault=0`，退出 MATLAB 释放 12000。Python 的 `--waveform-profile` 只决定推表时序与占用检查，不会改写 DDS 波形。
 
 **以 ISAR 首个 PRI 起点为 `.2` 的外触发时刻。** 没有 RV 前段时，CH4 不再提前 1200 µs 触发。`.1` 的 B12 时刻要和所选出波模式配对，先用示波器核对首尾脉冲。
@@ -1201,7 +1244,13 @@ $$
 
 ### 12.3 零延迟初始化 HRRP
 
-保持触发暂停。在第 2.3 节的窗口执行，显式覆盖旧的交替频偏和缩放。`-rcmc_radius 80` 对应离线低速用例。
+保持触发暂停，确认 `.2` 已烧录 `6us_d1`。在 RV 工程根目录将 `$s` 设为 `$env:SESSION` 后执行下行。该镜像默认延时 0 µs、16 槽统一偏频 50000 kHz、半径 80 bin（离线低速用例）。这里显式写入三路缩放并清零。
+
+```powershell
+.\bench\exp.ps1 arm -Target hrrp -Image 6us_d1 -DelayUs 0 -BiasKhz 50000 -RcmcRadius 80 -RangeFftScale 0x0AAA -RcmcFftScale 0x000 -RcmcIfftScale 0x2AA -ClearOverflow -Session $s
+```
+
+**手工 Vivado 等效命令**　仅在未执行上面的 `arm` 时使用，沿用第 2.3 节的变量。直接调用 Tcl 需显式传 `-bias_khz 50000`，否则沿用 20/45 MHz 交替值。
 
 ```powershell
 if ($HRRP_MODE -ne '6us_d1') { throw '先核对第 2.3 节所选镜像' }
@@ -1246,6 +1295,8 @@ Get-Content -Raw -Encoding UTF8 "$env:SESSION\live\rv_push_summary.json" | Conve
 ```
 
 看到 `RV_PUSH_PASS` 后核对 `dry_run=false`、`lo_result=0` 和 `hrrp_sent_frames`。`.2` 无参数 ACK，发送计数只能证明主机已发出。按计划恢复触发，核对 `queue` 消耗、`reject_sticky`、完整 `cpi_*.bin` 与第 3.3 节溢出位。每轮使用新路径，已有摘要不会被覆盖。
+
+在线调节用 `.\bench\exp.ps1 fft-scale -Image 6us_d1 -Session $s`。双机箱由 `--push-rv` 下发参数，改完按本节继续推送和触发。若用第 3.3 节快采代替独立接收器，须独占 UDP 12001，加 `-AllowWithoutRelay` 并确保推送与触发帧数足够。
 
 ### 12.5 离线复核与实测边界
 

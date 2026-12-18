@@ -577,6 +577,288 @@ function Test-PushAndIlaOffline {
     Assert-Rejected { & $cli eval-md -Profile $stubProfile -Session $job.sessionDir -Sessions $dir -EpochStepSec 0.2 } 'already exists'
 }
 
+function Test-ImageAndFftPreviews {
+    $bases = @{fixg5_d2='myrftest_dual_trig_delay_fixed_g5'; dly_d3='myrftest_dual_trig_delay'; '6us_d1'='myrftest_dual_6us'}
+    foreach ($image in $bases.Keys) {
+        $cfg = Resolve-BenchImageConfig $p $image
+        $fallback = Resolve-BenchImageConfig @{FpgaRoot='D:\test'} $image
+        $prefix = "$($p.FpgaRoot)\exports\$image"
+        $base = $bases[$image]
+        $short = $image -eq '6us_d1'
+        $points = if ($short) { 4096 } else { 32768 }
+        $bits = if ($short) { 12 } else { 16 }
+        $delay = if ($short) { 0 } else { 1200 }
+        $radius = if ($image -eq 'fixg5_d2') { 250 } else { 80 }
+        Assert-Result ($cfg.ImageName -eq $image -and $cfg.RangeFftPoints -eq $points -and $cfg.RangeFftBits -eq $bits -and
+            $cfg.SupportsPerCoreOverflow -eq $short -and $cfg.PassRcmcRadius -eq ($image -ne 'dly_d3') -and
+            $cfg.DefaultRcmcRadius -eq $radius -and $cfg.DefaultDelayUs -eq $delay -and
+            ($cfg.DefaultBiasKhz -eq '50000') -eq $short) "$image capabilities"
+        foreach ($field in 'Bit','Ltx','Xsa','Fsbl','Elf') {
+            Assert-Result ($fallback[$field] -eq $cfg[$field].Replace($p.FpgaRoot,'D:\test')) "$image fallback $field"
+        }
+        $mode = if ($image -eq 'dly_d3') { 'A' } else { 'B' }
+        $original = Resolve-BenchModeConfig $p $mode
+        $override = Resolve-BenchModeConfig $p $mode $image
+        Assert-Result ($override.ImageName -eq $image -and $override.RelayLoMode -eq $original.RelayLoMode -and
+            $override.MatlabCropWindowMode -eq $original.MatlabCropWindowMode -and $original.RangeFftBits -eq 16 -and
+            $original.RangeFftPoints -eq 32768 -and !$original.SupportsPerCoreOverflow -and
+            $original.DefaultDelayUs -eq 1200 -and $null -eq $original.DefaultBiasKhz) "preserve mode $mode for $image"
+        Assert-Preview boot '' @{Mode=$mode; Image=$image; Target='all'} @('myrftest_udp_vio_v1.bit',"$prefix\$base.bit",
+            "$prefix\47DR_ISAR_HRRP_UDP.xsa","$($prefix)_init\fsbl_a53.elf","$($prefix)_init\ISAR_PL_UDP_init.elf")
+        Assert-Preview ila '' @{Mode=$mode; Image=$image; Target='hrrp'} @('-device */47DRHRRP0002A/xczu47dr*',"-ltx $prefix\$base.ltx")
+        $required = @('count_board_arm.tcl','hrrp_board_arm.tcl',"-ltx $prefix\$base.ltx","-delay_us $delay")
+        $absent = @()
+        if ($short) { $required += '-bias_khz 50000' } else { $absent += '-bias_khz' }
+        if ($image -eq 'dly_d3') { $absent += '-rcmc_radius' } else { $required += "-rcmc_radius $radius" }
+        Assert-Preview arm '' @{Mode=$mode; Image=$image} $required $absent
+        $expect = @('hrrp_fft_scale.tcl','-device */47DRHRRP0002A/xczu47dr*',"-ltx $prefix\$base.ltx",'-status_only')
+        $absent = @('-clear_overflow','-range_fft_scale','-watch_ms')
+        if ($short) { $absent += '-check_ila' } else { $expect += '-check_ila' }
+        Assert-Preview fft-scale '' @{Mode=$mode; Image=$image; StatusOnly=$true} $expect $absent
+    }
+    foreach ($cmd in 'boot','arm','ila') {
+        Assert-Rejected { & $cli $cmd -Target count -Image 6us_d1 -DryRun } 'Image.*hrrp'
+        Assert-Preview help $cmd @{} @('-Image')
+    }
+    Assert-Preview ila '' @{Target='all'; Image='6us_d1'} @('count_ila_export.tcl','hrrp_ila_export.tcl','myrftest_dual_6us.ltx')
+    Assert-Preview arm '' @{Image='6us_d1'; Target='hrrp'; StatusOnly=$true} @('6us_d1','-status_only') @('-bias_khz','-rcmc_radius')
+    $csv = (1..15 -join ',') + ',100000'
+    Assert-Preview arm '' @{Image='6us_d1'; Target='hrrp'; DelayUs=33; BiasKhz=$csv; RcmcRadius=21; RangeFftScale='0x0aaa'
+        RcmcFftScale='0'; RcmcIfftScale='2AA'; ClearOverflow=$true} @("-bias_khz $csv",'-delay_us 33','-rcmc_radius 21',
+        '-range_fft_scale 0xaaa -rcmc_fft_scale 0x000 -rcmc_ifft_scale 0x2aa -clear_overflow') @('count_board_arm')
+    foreach ($bad in '0','1.5','100001','1,2','-1','1,',(1..15 -join ','),((1..15 -join ',')+',0')) {
+        Assert-Rejected { & $cli arm -Image 6us_d1 -BiasKhz $bad -DryRun } 'BiasKhz'
+    }
+    Assert-Rejected { & $cli arm -Image dly_d3 -RcmcRadius 80 -DryRun } 'RcmcRadius'
+    Assert-Rejected { & $cli arm -Image 6us_d1 -RangeFftScale 4096 -DryRun } 'range'
+    Assert-Rejected { & $cli arm -RcmcFftScale +1 -DryRun } 'CurrentValue'
+    Assert-Preview help fft-scale @{} @('-Interactive','-WatchMs','-GrabFrames','-RunMatlabEval','-FailOnOverflow')
+    Assert-Preview fft-scale '' @{Image='6us_d1'; RangeFftScale='2730'; RcmcFftScale='1'; RcmcIfftScale='0x2aa'
+        ClearOverflow=$true; WatchMs=60000; CheckIla=$true; FailOnOverflow=$true} @(
+        '-range_fft_scale 0xaaa -rcmc_fft_scale 0x001 -rcmc_ifft_scale 0x2aa','-clear_overflow','-watch_ms 60000',
+        '-check_ila','-fail_on_overflow') @('-status_only')
+    Assert-Preview fft-scale '' @{RangeFftScale='-1'; RcmcFftScale='+2'} @('-status_only -check_ila','<current-1>','<current+2>')
+    Assert-Preview fft-scale '' @{GrabFrames=1000; SavePng=$true; ViewerPhaseComp='none'; ComputeBackend='opencl'
+        RunMatlabEval=$true} @('Check UDP ports 12001','fft_scale_snap_','hrrp_realtime_isar_viewer.py','--bind 192.168.10.100',
+        '--port 12001 --peer 192.168.10.2 --board 2 --output','--no-gui --max-frames 1000 --save-png',
+        '--phase-comp none --compute-backend opencl','matlab.exe -batch','MATLAB_RESEARCH_LIB_ROOT','startup_project.m',
+        "plotTargetIndex='all'; figVisible='off'; enableSaveOutputs=true;",'code\hil_hrrp_udp_eval.m') @('vivado.bat')
+    Assert-Preview fft-scale '' @{RunMatlabEval=$true; GrabFrames=0; Session="$preview\O'Brien"} @(
+        "sessionDir='$preview\O''Brien'",'hil_hrrp_udp_eval.m') @('viewer.py','fft_scale_snap_')
+    foreach ($option in 'RangeFftScale','RcmcFftScale','RcmcIfftScale','ClearOverflow') {
+        $conflict = @{}
+        $conflict[$option] = if ($option -eq 'ClearOverflow') { $true } else { '0' }
+        Assert-Rejected { & $cli fft-scale -StatusOnly @conflict -DryRun } 'StatusOnly'
+    }
+    foreach ($bad in -1,60001) { Assert-Rejected { & $cli fft-scale -WatchMs $bad -DryRun } 'WatchMs' }
+    foreach ($bad in -1,1001) { Assert-Rejected { & $cli fft-scale -GrabFrames $bad -DryRun } 'GrabFrames' }
+    foreach ($bad in '+0','-01','0x1000','abcg') { Assert-Rejected { & $cli fft-scale -RcmcIfftScale $bad -DryRun } 'scale|range' }
+    Assert-Rejected { & $cli fft-scale -Image other -DryRun } 'Image'
+    Assert-Rejected { & $cli fft-scale -Target hrrp -DryRun } 'Target'
+    Assert-Rejected { & $cli fft-scale -BiasKhz 50000 -DryRun } 'BiasKhz'
+    Assert-Rejected { & $cli fft-scale -Image fixg5_d2 -ClearOverflow -DryRun } 'ClearOverflow'
+    Assert-Rejected { & $cli capture start -Image dly_d3 -DryRun } 'Image'
+    Assert-Result (![IO.Directory]::Exists($preview)) 'image and FFT previews leave no files'
+}
+
+function Test-FftParsers {
+    foreach ($case in @(
+        @{points=32768; hex='0x6aaa'; stages='22222221'; max=15; before=0x2aaa; limit=65535}
+        @{points=4096; hex='0xaaa'; stages='222222'; max=12; before=0x6aa; limit=4095}
+        @{points=2048; hex='0x6aa'; stages='222221'; max=11; before=0x2aa; limit=4095}
+    )) {
+        $n = $case.points
+        $decoded = ConvertFrom-BenchFftScale ([int]$case.hex) $n
+        Assert-Result ($decoded.Hex -ceq $case.hex -and $decoded.Points -eq $n -and
+            ($decoded.Stages -join '') -eq $case.stages -and $decoded.TotalShift -eq $case.max -and
+            $decoded.MaxTotalShift -eq $case.max) "decode $n"
+        Assert-Result ((Resolve-BenchFftScaleInput +1 $case.before $n).Hex -ceq $case.hex) "final stage $n"
+        Assert-Result ((Resolve-BenchFftScaleInput -1 $decoded.Value $n).Value -eq $case.before) "remove high stage $n"
+        Assert-Result ((Resolve-BenchFftScaleInput +2 1 $n).Value -eq 6) "add across stages $n"
+        Assert-Result ((Resolve-BenchFftScaleInput -2 6 $n).Value -eq 1) "subtract across stages $n"
+        Assert-Result ((Resolve-BenchFftScaleInput "$($case.limit)" 0 $n).Value -eq $case.limit) "accept packed bits $n"
+        Assert-Rejected { ConvertFrom-BenchFftScale ($case.limit+1) $n } 'range'
+        Assert-Rejected { Resolve-BenchFftScaleInput +1 $decoded.Value $n } 'total shift'
+        Assert-Rejected { Resolve-BenchFftScaleInput -1 0 $n } 'total shift'
+    }
+    Assert-Result ((ConvertFrom-BenchFftScale 0 2048).TotalShift -eq 0 -and
+        (ConvertFrom-BenchFftScale 0x2aa 2048).TotalShift -eq 10) '2048 default schedules'
+    foreach ($token in '0x0AAA','aaa','2730','02730') {
+        Assert-Result ((Resolve-BenchFftScaleInput $token 0 4096).Hex -ceq '0xaaa') "scale token $token"
+    }
+    Assert-Result ((Resolve-BenchFftScaleInput 10 0 32768).Hex -ceq '0x000a') 'plain digits are decimal'
+    foreach ($token in '0x1000','4096','65536','+0','-0','+01','+99999999999999','1.2','0x','xyz','') {
+        Assert-Rejected { Resolve-BenchFftScaleInput $token 0 4096 } 'scale|shift'
+    }
+    Assert-Rejected { ConvertFrom-BenchFftScale -1 32768 } 'range'
+    Assert-Rejected { ConvertFrom-BenchFftScale 0 1024 } 'Points'
+    $vio = 'VIO range_fft_scale=0x6aaa rcmc_fft_scale=0x000 rcmc_ifft_scale=0x2aa'
+    $new = @($vio,'probe_in4[9:5]=0x04 effective_range_fft_scale=0xaaa overflow_detected=1',
+        'g4_lane0_overflow=0 g4_lane1_overflow=0 g6_fft_overflow=1 g6_ifft_overflow=0 g9_error_sticky=1',
+        'HRRP_FFT_SCALE_PASS') -join [Environment]::NewLine
+    $r = Parse-BenchFftScaleLog $new 6us_d1
+    Assert-Result ($r.Passed -and $r.Image -eq '6us_d1' -and $r.PerCoreAvailable -and $r.OverflowDetected -and
+        $r.RangeFftScale -eq 0x6aaa -and $r.EffectiveRangeFftScale -eq 0xaaa -and $r.RcmcFftScale -eq 0 -and
+        $r.RcmcIfftScale -eq 0x2aa -and $r.G4Lane0Overflow -eq 0 -and $r.G4Lane1Overflow -eq 0 -and
+        $r.G6FftOverflow -eq 1 -and $r.G6IfftOverflow -eq 0 -and $r.G9ErrorSticky -eq 1 -and
+        $null -eq $r.IlaStatusBit48) '6us raw and effective scale, G6 overflow'
+    $r = Parse-BenchFftScaleLog ($new.Replace('=1','=0').Replace('0x04','0x00')) 6us_d1
+    Assert-Result ($r.Passed -and $r.PerCoreAvailable -and $false -eq $r.OverflowDetected -and
+        $r.G6FftOverflow -eq 0 -and $r.G9ErrorSticky -eq 0) '6us clean readback'
+    $old = @($vio,'fft_overflow_flags=unavailable (LTX lacks per-core VIO overflow probes) overflow_detected=unknown',
+        'ILA isar_status[48]=0 g9_error_sticky=0 (aggregate error only, FFT source unknown)','HRRP_FFT_SCALE_PASS') -join [Environment]::NewLine
+    $r = Parse-BenchFftScaleLog $old fixg5_d2
+    Assert-Result ($r.Passed -and !$r.PerCoreAvailable -and $null -eq $r.OverflowDetected -and
+        $r.EffectiveRangeFftScale -eq 0x6aaa -and $r.G9ErrorSticky -eq 0 -and $null -eq $r.G6FftOverflow -and
+        $r.IlaStatusBit48 -eq 0) 'legacy ILA aggregate only'
+    Assert-Result (!(Parse-BenchFftScaleLog $vio dly_d3).Passed) 'missing pass marker'
+    Assert-Result (!(Parse-BenchFftScaleLog 'HRRP_FFT_SCALE_PASS' 6us_d1).Passed) 'missing VIO'
+
+    $row = 'ISAR cpi=17 target=0 peak_power=2.5e+05 snr_db=-1.75 entropy=0.25 dominant_bin=123 min_norm_var=1e-6 phase_valid=1'
+    $timing = 'ISAR_TIMING cpi=17 targets=2 backend=opencl phase_comp=dominant read_ms=0.15 compute_ms=1.234 plot_ms=0'
+    $log = @($row.Replace('17','16'),$timing.Replace('17','16').Replace('targets=2','targets=1'),
+        $row,'viewer diagnostics',$row.Replace('target=0','target=1'),$timing,$row.Replace('17','18'),
+        $timing.Replace('17','18'),$row.Replace('17','19')) -join [Environment]::NewLine
+    $summary = Parse-BenchViewerIsarSummary $log
+    Assert-Result ($summary.Cpi -eq 17 -and $summary.Backend -eq 'opencl' -and $summary.ComputeMs -eq 1.234 -and
+        $summary.Targets.Count -eq 2 -and $summary.Targets[1].Target -eq 1) 'skip incomplete later CPIs'
+    $t = $summary.Targets[0]
+    Assert-Result ($t.PeakPower -eq 250000 -and $t.SnrDb -eq -1.75 -and $t.Entropy -eq 0.25 -and
+        $t.DominantBin -eq 123 -and $t.MinNormVar -eq 1e-6 -and $t.PhaseValid -eq 1) 'ISAR per-target metrics'
+    $none = $row.Replace('1e-6','inf').Replace('-1.75','-inf').Replace('123','-1').Replace('phase_valid=1','phase_valid=0')
+    $single = Parse-BenchViewerIsarSummary (@($none,$timing.Replace('targets=2','targets=1').Replace('dominant','none')) -join [Environment]::NewLine)
+    Assert-Result ($single.Targets.Count -eq 1 -and $single.Targets[0].DominantBin -eq -1 -and
+        [double]::IsPositiveInfinity($single.Targets[0].MinNormVar) -and
+        [double]::IsNegativeInfinity($single.Targets[0].SnrDb) -and !$single.Targets[0].PhaseValid) 'phase off and zero-power SNR'
+    Assert-Result ($null -eq (Parse-BenchViewerIsarSummary $row)) 'missing timing'
+}
+
+function Test-FftOffline {
+    [void][IO.Directory]::CreateDirectory($root)
+    $base = "$root\fft"
+    $fake = "$root\mock fft.cmd"
+    $mock = "$root\mock_fft.psd1"
+    Write-BenchText $mock ($profileText.Replace($p.Python,$fake).Replace($p.Vivado,$fake).Replace($p.Matlab,$fake))
+    $stub = @'
+@echo off
+setlocal
+if "%~1"=="-batch" goto matlab
+if "%~1"=="-mode" goto vivado
+if not "%~nx1"=="hrrp_realtime_isar_viewer.py" exit /b 10
+:viewer
+if "%~1"=="" exit /b 11
+if "%~1"=="--output" set "dest=%~2"
+if "%~1"=="--save-png" echo PNG>"%dest%\cpi_42.png"
+if "%~1"=="--compute-backend" goto summary
+shift
+goto viewer
+:summary
+echo ISAR cpi=42 target=0 peak_power=53.25 snr_db=8.5 entropy=0.1 dominant_bin=7 min_norm_var=2e-3 phase_valid=1
+echo ISAR_TIMING cpi=42 targets=1 backend=opencl phase_comp=dominant read_ms=0 compute_ms=1.75 plot_ms=2
+exit /b 0
+:matlab
+echo MATLAB_STUB %2
+exit /b 0
+:vivado
+if not "%~nx6"=="hrrp_fft_scale.tcl" exit /b 12
+if not "%~9"=="*/47DRHRRP0002A/xczu47dr*" exit /b 13
+set "rcmc=0x000"
+set "range=0x6aaa"
+set "inverse=0x2aa"
+echo VIVADO_STUB %*
+:options
+if "%~1"=="" goto status
+if "%~1"=="-ltx" set "image=%~nx2"
+if "%~1"=="-range_fft_scale" set "range=%~2"
+if "%~1"=="-rcmc_fft_scale" set "rcmc=%~2"
+if "%~1"=="-rcmc_ifft_scale" set "inverse=%~2"
+if "%~1"=="-check_ila" set "ila=1"
+if "%~1"=="-fail_on_overflow" set "fail=1"
+shift
+goto options
+:status
+echo VIO range_fft_scale=%range% rcmc_fft_scale=%rcmc% rcmc_ifft_scale=%inverse%
+if not "%image%"=="myrftest_dual_6us.ltx" goto legacy
+if "%range%"=="0x6aaa" set "range=0xaaa"
+echo probe_in4[9:5]=0x04 effective_range_fft_scale=%range% overflow_detected=1
+echo g4_lane0_overflow=0 g4_lane1_overflow=0 g6_fft_overflow=1 g6_ifft_overflow=0 g9_error_sticky=1
+if defined fail exit /b 2
+goto pass
+:legacy
+echo fft_overflow_flags=unavailable overflow_detected=unknown
+if defined ila echo ILA isar_status[48]=1 g9_error_sticky=1
+:pass
+echo HRRP_FFT_SCALE_PASS
+'@
+    Write-BenchText $fake $stub
+    $common = @{Profile=$mock; SessionRoot=$base}
+    $trace = & $cli fft-scale @common -StatusOnly 6>&1 | Out-String -Width 8192
+    Assert-Result ($trace -match 'VIVADO_STUB .*fixed_g5.ltx -status_only -check_ila' -and
+        $trace -match 'RangeFftScale\s+0x6aaa.*15/15' -and $trace -match 'ILA isar_status\[48\]=1') 'standalone legacy status'
+    Assert-Result (@([IO.Directory]::GetFiles("$base\fft_scale_logs",'*.log')).Count -eq 1 -and
+        ![IO.File]::Exists("$base\.current_session")) 'sessionless log only'
+    $trace = & $cli fft-scale @common -Image 6us_d1 -RangeFftScale -1 -RcmcFftScale +1 -RcmcIfftScale 0x6aa -ClearOverflow -WatchMs 250 6>&1 |
+        Out-String -Width 8192
+    Assert-Result ($trace -match '(?s)VIVADO_STUB [^\r\n]+-status_only.*VIVADO_STUB [^\r\n]+-range_fft_scale 0x6aa -rcmc_fft_scale 0x001 -rcmc_ifft_scale 0x6aa -clear_overflow -watch_ms 250' -and
+        [regex]::Matches($trace,'VIVADO_STUB').Count -eq 2 -and [regex]::Matches($trace,'VIVADO_STUB .*-watch_ms').Count -eq 1 -and
+        $trace -notmatch '-check_ila') 'read once then write computed schedules'
+    Assert-Result ($trace -match 'RangeFftScale\s+0xaaa.*\[2,2,2,2,2,2\].*12/12' -and
+        $trace -match 'RcmcFftScale\s+0x001.*1/11' -and $trace -match 'G6 FFT=1' -and $trace -match 'RcmcFftScale .*\+1') '6us status and advice'
+    $trace = & $cli fft-scale @common -Image 6us_d1 -RcmcFftScale 2AA 6>&1 | Out-String -Width 8192
+    Assert-Result ($trace -match 'VIVADO_STUB .*-rcmc_fft_scale 0x2aa' -and $trace -notmatch '-status_only') 'absolute write skips pre-read'
+    Assert-Result (@([IO.Directory]::GetFiles("$base\fft_scale_logs",'*.log')).Count -eq 4) 'preserve read/write logs'
+    Assert-Rejected { & $cli fft-scale @common -Image 6us_d1 -RangeFftScale +1 6>$null } 'total shift'
+    $failedRead = [Collections.Generic.List[string]]::new()
+    Assert-Rejected {
+        & $cli fft-scale @common -Image 6us_d1 -StatusOnly -FailOnOverflow 6>&1 | ForEach-Object { $failedRead.Add("$_") }
+    } 'overflow detected'
+    Assert-Result (($failedRead -join ' ') -match 'G6 FFT=1') 'show diagnostic probes on Tcl failure'
+    Assert-Rejected { & $cli fft-scale @common -RunMatlabEval } 'Session'
+    Assert-Rejected { & $cli fft-scale @common -GrabFrames 3 6>$null } 'relay.*-AllowWithoutRelay'
+    $trace = & $cli fft-scale @common -GrabFrames 3 -SavePng -AllowWithoutRelay -ComputeBackend opencl -RunMatlabEval 6>&1 |
+        Out-String -Width 8192
+    $snap = [IO.Directory]::GetDirectories($base,'fft_scale_snap_*')[0]
+    Assert-Result ($trace -match 'CPI=42\s+backend=opencl\s+compute_ms=1.75' -and
+        $trace -match 'Target\s+PeakPower\s+SnrDb\s+Entropy\s+DominantBin\s+MinNormVar\s+PhaseValid' -and
+        $trace -match '0\s+53.25\s+8.5\s+0.1\s+7\s+0.002\s+1' -and $trace.Contains("PNG $snap\cpi_42.png") -and
+        [IO.File]::Exists("$snap\viewer.log")) 'OpenCL summary and PNG'
+    Assert-Result ($trace.Contains("sessionDir='$snap'") -and $trace -match 'MATLAB_STUB .*hil_hrrp_udp_eval.m' -and
+        $trace -notmatch 'VIVADO_STUB') 'MATLAB operates on the snapshot'
+    $null = & $cli fft-scale @common -GrabFrames 1 -AllowWithoutRelay 6>$null
+    Assert-Result ([IO.Directory]::GetDirectories($base,'fft_scale_snap_*').Count -eq 2 -and
+        [IO.File]::Exists("$snap\cpi_42.png")) 'snapshots never overwrite'
+
+    $dir = New-BenchSession $base B
+    Write-BenchText "$dir\session_meta.json" '{"mode":"B","rcmcRadius":200}'
+    Assert-Preview arm '' @{Session=$dir; Image='6us_d1'} @('-rcmc_radius 80') @('-rcmc_radius 200')
+    $trace = & $cli fft-scale @common -RunMatlabEval 6>&1 | Out-String -Width 8192
+    Assert-Result ($trace.Contains("sessionDir='$dir'") -and $trace.Contains("mode='B'") -and
+        $trace.Contains("targetsJson='$dir\targets_truth.json'") -and $trace -notmatch 'VIVADO_STUB') 'evaluate current session'
+    Assert-Rejected { & $cli fft-scale @common -GrabFrames 1 6>$null } 'relay.*-AllowWithoutRelay'
+    $record = @{service='relay'; pid=$PID; start_time_utc=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')}
+    Write-BenchText "$dir\procs.json" (ConvertTo-Json -InputObject @($record))
+    $answers = [Collections.Queue]::new()
+    function Read-Host {
+        param($Prompt)
+        if (!$answers.Count) { throw "Unexpected prompt: $Prompt" }
+        $answers.Dequeue()
+    }
+    foreach ($answer in '3','S','W','','+1','','C','G','','','M','1,3','Q') { $answers.Enqueue($answer) }
+    $trace = & $cli fft-scale @common 6>&1 | Out-String -Width 8192
+    Assert-Result (!$answers.Count -and $trace -match 'VIVADO_STUB .*6us.ltx -rcmc_fft_scale 0x001' -and
+        [regex]::Matches($trace,'VIVADO_STUB .*-clear_overflow -watch_ms 250').Count -eq 2 -and
+        $trace -match '--max-frames 3 --save-png' -and $trace -match 'MATLAB_STUB .*fft_scale_snap_.*plotTargetIndex=\[1 3\]') 'automatic wizard W/C/G/M'
+    foreach ($answer in '','C','W','','','','W','-1','','','Q') { $answers.Enqueue($answer) }
+    $trace = & $cli fft-scale @common -Interactive 6>&1 | Out-String -Width 8192
+    Assert-Result (!$answers.Count -and [regex]::Matches($trace,'VIVADO_STUB .*dly_d3.*-status_only -check_ila').Count -eq 2 -and
+        $trace -notmatch '-clear_overflow' -and [regex]::Matches($trace,'VIVADO_STUB .*-range_fft_scale 0x2aaa').Count -eq 1) 'legacy wizard retains mode, skips unchanged values and rereads'
+    foreach ($answer in 'fixg5_d2','Q') { $answers.Enqueue($answer) }
+    $trace = & $cli fft-scale @common -Interactive 6>&1 | Out-String -Width 8192
+    Assert-Result (!$answers.Count -and $trace -match 'VIVADO_STUB .*fixg5_d2.*-status_only -check_ila') 'wizard accepts image name'
+    Write-BenchText $fake '@echo VIO range_fft_scale=0x6aaa rcmc_fft_scale=0x000 rcmc_ifft_scale=0x2aa'
+    Assert-Rejected { & $cli fft-scale @common -StatusOnly 6>$null } 'HRRP_FFT_SCALE_PASS'
+}
+
 function Test-EmptySerialOffline {
     # Local interface stubs let preflight reach the serial check without devices.
     $stubProfile = "$root\preflight.psd1"
@@ -605,6 +887,10 @@ $child = $null
 $awgChild = $null
 try {
     $p = Import-BenchProfile
+    Test-FftParsers
+    Test-ImageAndFftPreviews
+    $profileText = [IO.File]::ReadAllText("$bench\profiles\amd495_default.psd1")
+    Test-FftOffline
     Test-SelfTestPreviews
     Test-CalibrationPreviews
     Assert-Result ($p.DefaultMode -eq 'A' -and $p.Dds.HostPort -eq 12000 -and $p.ForbiddenBiasCom -eq 'COM23') 'profile'
@@ -916,7 +1202,6 @@ try {
         Write-BenchText "$dir\$log" ''
         Assert-Rejected { & $cli capture start -Session $dir -DryRun } 'Existing capture'
     }
-    $profileText = [IO.File]::ReadAllText("$bench\profiles\amd495_default.psd1")
     Test-EmptySerialOffline
     Test-LatencyOffline
     Test-PushAndIlaOffline
@@ -1042,6 +1327,13 @@ try {
         Assert-Result (!(Test-BenchCountArmLog ($count.Replace($bad,'')) $p)) $bad
     }
     $hrrp = 'host_mode=1 delay_us=1200 enabled=1 link=1 configured=1 ARP_peer_ready=1 u_udp_vio local_ip=192.168.10.2 peer_ip=192.168.10.100 local_port=5000 peer_port=12001 board_id=2'
+    $bypass = 'DDR=3 ' + $hrrp.Replace('delay_us=1200 enabled=1','delay_us=0 enabled=0')
+    Assert-Result (Test-BenchHrrpArmLog "$bypass rcmc_radius=80 effective_radius=80" $p B 0 80 -Image 6us_d1) '6us bypass'
+    Assert-Result (!(Test-BenchHrrpArmLog "$bypass rcmc_radius=80 effective_radius=81" $p B -Image 6us_d1)) '6us effective radius'
+    Assert-Result (!(Test-BenchHrrpArmLog "$bypass rcmc_radius=81 effective_radius=80" $p B 0 80 -PassRcmcRadius $true)) 'explicit radius policy'
+    Assert-Result (!(Test-BenchHrrpArmLog $bypass $p B 1200)) 'disabled delay is only valid for zero'
+    Assert-Result (Test-BenchHrrpArmLog "DDR=3 $hrrp" $p A -Image dly_d3) 'legacy override omits radius'
+    Assert-Result (Test-BenchHrrpArmLog "DDR=3 $hrrp rcmc_radius=250 effective_radius=250" $p B -Image fixg5_d2) 'fixed image overrides B radius'
     foreach ($ddr in 'DDR=3','DDR=0x00000000 ready=3','ready=3') {
         Assert-Result (Test-BenchHrrpArmLog "$ddr $hrrp rcmc_radius=250 effective_radius=250" $p) $ddr
         Assert-Result (Test-BenchHrrpArmLog "$ddr $hrrp" $p B) 'B radius omitted'

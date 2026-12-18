@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Position=0)][ValidateSet('help','init','preflight','boot','bias','arm','dds','dds-push','lo-eval','dryrun','rv-error','capture','ila','uxr','eval-single','eval-latency','awg','eval-md','run-preset')]
+    [Parameter(Position=0)][ValidateSet('help','init','preflight','boot','bias','arm','fft-scale','dds','dds-push','lo-eval','dryrun','rv-error','capture','ila','uxr','eval-single','eval-latency','awg','eval-md','run-preset')]
     [string]$Command = 'help',
     [Parameter(Position=1)][Alias('Action')][string]$SubCommand,
     [string]$Profile,
@@ -12,6 +12,12 @@ param(
     [ValidateSet('A','B')][string]$Mode, [switch]$DryRun,
     [switch]$SkipJtag, [switch]$SkipInstruments,
     [ValidateSet('all','count','hrrp')][string]$Target = 'all',
+    [ValidateSet('fixg5_d2','dly_d3','6us_d1')][string]$Image,
+    [ValidateNotNullOrEmpty()][string]$BiasKhz,
+    [ValidateNotNullOrEmpty()][string]$RangeFftScale, [ValidateNotNullOrEmpty()][string]$RcmcFftScale,
+    [ValidateNotNullOrEmpty()][string]$RcmcIfftScale, [switch]$ClearOverflow,
+    [switch]$CheckIla, [switch]$FailOnOverflow, [ValidateRange(0,60000)][int]$WatchMs = 0,
+    [switch]$Interactive, [ValidateRange(0,1000)][int]$GrabFrames = 0, [switch]$RunMatlabEval,
     [switch]$SkipUartCheck, [ValidateRange(0,3600)][int]$BootSettleSec = 15,
     [ValidateRange(1,3600)][int]$UartWatchSec = 65,
     [Alias('BiasCom','Port')][string]$Com,
@@ -83,14 +89,23 @@ awg、dds-push、lo-eval、启用处理的 uxr、dryrun、rv-error、capture sta
 .\exp.ps1 preflight -Preset selftest_dds [-SkipAwg]
 selftest_dds 默认检查 AWG 和 UXR，-SkipAwg 仅检查 UXR。
 @boot 仅启动 count 和 hrrp。.1 手工确认 SD 卡冷启动，.2 COM23 仅手动调偏。
-.\exp.ps1 boot -Target all -BootSettleSec 15 -UartWatchSec 65 [-SkipUartCheck]
+.\exp.ps1 boot -Target all -BootSettleSec 15 -UartWatchSec 65 [-SkipUartCheck] [-Image fixg5_d2|dly_d3|6us_d1]
 @bias 仅显式控制 .3 COM13。支持 start 和 stop。
 .\exp.ps1 bias start
 .\exp.ps1 bias -Action stop
 @arm 写入网络与 VIO 参数并核对 ARP。-StatusOnly 仅查询，不要求已使能或 ARP 就绪。
--RcmcRadius 仅适用于模式 A 的 arm。
+-Image fixg5_d2|dly_d3|6us_d1 只覆盖 .2 镜像。dly_d3 省略 -RcmcRadius。
+6us_d1 默认延时 0、偏频 50000 kHz、半径 80。-BiasKhz 接受 1 个或 16 个逗号分隔的整数（1..100000）。
+.\exp.ps1 arm -Target hrrp -Image 6us_d1 -RangeFftScale 0xaaa -RcmcFftScale 0 -RcmcIfftScale 0x2aa -ClearOverflow
 .\exp.ps1 arm -DelayUs 1200 -Samples 240000 -RcmcRadius 250
 .\exp.ps1 arm -Target hrrp -StatusOnly
+@fft-scale 在线查看或调整 .2 的三路 FFT 缩放。请选与已烧录位流一致的 -Image，默认沿用会话模式。
+.\exp.ps1 fft-scale [-Interactive] [-Image fixg5_d2|dly_d3|6us_d1]
+.\exp.ps1 fft-scale -Image 6us_d1 -StatusOnly [-CheckIla] [-WatchMs 250] [-FailOnOverflow]
+.\exp.ps1 fft-scale -Image 6us_d1 -RangeFftScale 0xaaa -RcmcFftScale +1 -RcmcIfftScale -1 -ClearOverflow -WatchMs 250
+十六进制可带 0x，纯数字为十进制。+N/-N 根据当前值增减总右移位数。清零也会清除共享触发及主机状态。
+.\exp.ps1 fft-scale -GrabFrames 3 -SavePng -ComputeBackend opencl -ViewerPhaseComp dominant -RunMatlabEval
+快采需释放 UDP 12001 并保持 relay 运行。-AllowWithoutRelay 可强制直收。单用 -RunMatlabEval 评估当前会话最新完整 CPI。
 @dds 先暂停 AWG B12 外触发，再配置 .1 标定与周期。
 .\exp.ps1 dds -SilenceMs 1.2 -Subframes 32 [-ModelFile 路径]
 .\exp.ps1 dds -CycleMode single -Mode B
@@ -132,7 +147,7 @@ viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu�
 .\exp.ps1 capture stop -Service receiver
 .\exp.ps1 capture stop -Service all
 @ila 抓取 .2 或 .3 板内时延，默认 hrrp。
-.\exp.ps1 ila -Target hrrp -TimeoutSec 120 -Immediate
+.\exp.ps1 ila -Target hrrp -TimeoutSec 120 -Immediate [-Image fixg5_d2|dly_d3|6us_d1]
 .\exp.ps1 ila -Target count
 @eval-latency 离线汇总板内、主机及到包时延到 latency_summary.json。
 .\exp.ps1 eval-latency -Session 目录
@@ -227,6 +242,252 @@ function Assert-FreePorts {
         Get-BenchUdpPortOwners $Ports | Out-Host
         throw "UDP port busy: $busy"
     }
+}
+
+# Like the help block, these strings are read as UTF-8, independent of the Windows ANSI code page.
+#fft.Image 选择镜像 1) fixg5_d2  2) dly_d3  3) 6us_d1（回车默认 {0}）
+#fft.Menu [S] 刷新状态 / [W] 修改缩放并清零复读 / [C] 清零溢出并复读 / [G] 快采 N 帧 HRRP-UDP 并评估 ISAR / [M] 运行 MATLAB 精细评估 / [Q] 退出
+#fft.Scale {0} 当前 {1}，输入十六进制、十进制或 +1/-1，回车保留
+#fft.Unchanged 三路缩放均未改变，跳过写入。
+#fft.Wait 等待旧 CPI 完成（50 ms），然后清零溢出并观察 250 ms。清零也会清除共享触发及主机状态。
+#fft.Legacy 旧版镜像不支持在线清零溢出。
+#fft.Status 镜像 {0}，距离 FFT {1} 点，VIO 原始值 {2}。逐级右移从第 0 级开始，总右移单位为 bit。
+#fft.Row {0,-14} {1,-6}  逐级 [{2}]  总右移 {3}/{4} bit
+#fft.Core 逐核溢出（1 表示溢出）  G4 Lane0={0}  G4 Lane1={1}  G6 FFT={2}  G6 IFFT={3}  G9 错误锁存={4}
+#fft.Unknown 无逐核溢出探针，FFT 溢出未知。ILA isar_status[48]={0} 仅表示汇总错误，无法定位 FFT 核。建议切换至 6us_d1 排查。
+#fft.Raise 建议将 {0} 增加 +1，再清零复读并比较 ISAR 信噪比。
+#fft.Limit {0} 已达标准右移上限，请检查输入幅度和前级增益。
+#fft.Sticky G9 有锁存错误，请清零复读，并检查触发和主机状态。
+#fft.Normal 当前未见 FFT 溢出。可尝试单路 -1，清零复读后比较信噪比和熵。
+#fft.Relative 预演：先读取当前有效缩放，再按 {0} {1} 调整总右移位数，写入计算得到的十六进制值。
+#fft.Frames 快采帧数 1..1000（默认 3）
+#fft.Png 保存 PNG？[Y/n]
+#fft.Targets 选择 MATLAB 目标（默认 all，可输入 1 或 1,3,5）
+#fft.Relay relay 未运行，.2 上位机模式队列为空会忽略触发；请保持 capture 的 relay 运行，或加 -AllowWithoutRelay 强制直收
+#fft.Snapshot 快照目录
+#fft.Summary 最后完整 CPI={0}  backend={1}  compute_ms={2}
+function Get-FftMessages {
+    $messages = @{}
+    foreach ($line in [IO.File]::ReadLines($PSCommandPath,[Text.Encoding]::UTF8)) {
+        if ($line -match '^#fft\.(\w+) (.+)$') { $messages[$Matches[1]] = $Matches[2] }
+    }
+    $messages
+}
+
+function Read-FftImage {
+    param([string]$Default)
+    $names = 'fixg5_d2','dly_d3','6us_d1'
+    while ($true) {
+        $choice = ([string](Read-Host ($ui.Image -f $Default))).Trim()
+        if (!$choice) { return $Default }
+        if ($choice -match '^[123]$') { return $names[[int]$choice - 1] }
+        if ($choice -in $names) { return $choice }
+    }
+}
+
+function Get-FftSchedule {
+    param($State, [string]$Key)
+    if ($Key -eq 'RangeFftScale') { return ConvertFrom-BenchFftScale $State.EffectiveRangeFftScale $cfg.RangeFftPoints }
+    ConvertFrom-BenchFftScale $State.$Key 2048
+}
+
+function Show-FftStatus {
+    param($State)
+    Write-Host ($ui.Status -f $cfg.ImageName,$cfg.RangeFftPoints,('0x{0:x4}' -f $State.RangeFftScale))
+    foreach ($name in $scaleKeys) {
+        $s = Get-FftSchedule $State $name
+        Write-Host ($ui.Row -f $name,$s.Hex,($s.Stages -join ','),$s.TotalShift,$s.MaxTotalShift)
+    }
+    if (!$State.PerCoreAvailable) {
+        $bit = if ($null -eq $State.IlaStatusBit48) { '?' } else { $State.IlaStatusBit48 }
+        Write-Host ($ui.Unknown -f $bit)
+        return
+    }
+    Write-Host ($ui.Core -f $State.G4Lane0Overflow,$State.G4Lane1Overflow,$State.G6FftOverflow,$State.G6IfftOverflow,$State.G9ErrorSticky)
+    $overflow = @{RangeFftScale=($State.G4Lane0Overflow -or $State.G4Lane1Overflow)
+        RcmcFftScale=$State.G6FftOverflow; RcmcIfftScale=$State.G6IfftOverflow}
+    foreach ($name in $scaleKeys) {
+        if (!$overflow[$name]) { continue }
+        $s = Get-FftSchedule $State $name
+        if ($s.TotalShift -lt $s.MaxTotalShift) { Write-Host ($ui.Raise -f $name) }
+        else { Write-Host ($ui.Limit -f $name) }
+    }
+    if ($State.G9ErrorSticky) { Write-Host $ui.Sticky }
+    elseif (!$State.OverflowDetected) { Write-Host $ui.Normal }
+}
+
+function Invoke-FftTransaction {
+    param([hashtable]$Writes = @{}, [switch]$Clear, [int]$WaitMs = $WatchMs, [switch]$Baseline)
+    $options = $Writes.Clone()
+    $options.ClearOverflow = $Clear
+    $options.WatchMs = $WaitMs
+    $options.CheckIla = $CheckIla -or (!$wizard -and !$cfg.SupportsPerCoreOverflow)
+    $options.FailOnOverflow = $FailOnOverflow -and !$Baseline
+    $argv = Get-BenchFftScaleArguments $p $cfg $options
+    $log = "$logs\fft_scale_$([guid]::NewGuid().ToString('N')).log"
+    if (!$DryRun) { [void][IO.Directory]::CreateDirectory($logs) }
+    $failure = $null
+    try { $out = Invoke-Tool $p.Vivado $argv $log }
+    catch {
+        # -fail_on_overflow prints the diagnostic probes before Tcl exits without PASS.
+        if (!$options.FailOnOverflow -or ![IO.File]::Exists($log)) { throw }
+        $failure = $_
+        $out = [IO.File]::ReadAllText($log)
+    }
+    if ($DryRun) { return }
+    $state = Parse-BenchFftScaleLog $out $cfg.ImageName
+    if ($null -ne $state.RangeFftScale -and $null -ne $state.RcmcFftScale -and $null -ne $state.RcmcIfftScale) {
+        Show-FftStatus $state
+        if ($options.FailOnOverflow -and $state.OverflowDetected) { throw "FFT overflow detected: $log" }
+    }
+    if ($failure) { throw $failure }
+    if (!$state.Passed) { throw "Missing HRRP_FFT_SCALE_PASS or incomplete VIO readback: $log" }
+    $state
+}
+
+function Resolve-FftWrites {
+    param([hashtable]$Values, $State)
+    $writes = @{}
+    foreach ($name in $Values.Keys) {
+        $points = if ($name -eq 'RangeFftScale') { $cfg.RangeFftPoints } else { 2048 }
+        $token = $Values[$name]
+        if ($Command -eq 'fft-scale' -and $token -match '^[+-][1-9][0-9]*$') {
+            if ($DryRun) {
+                Write-Host ($ui.Relative -f $name,$token)
+                $writes[$name] = "<current$token>"
+                continue
+            }
+            $old = Get-FftSchedule $State $name
+            $writes[$name] = (Resolve-BenchFftScaleInput $token $old.Value $points).Hex
+        } else {
+            $writes[$name] = (Resolve-BenchFftScaleInput -InputText $token -Points $points).Hex
+        }
+    }
+    $writes
+}
+
+function Invoke-FftGrab {
+    param([ValidateRange(1,1000)][int]$Frames, [bool]$Png)
+    Assert-FreePorts @($p.Hrrp.HostPort)
+    if (!$AllowWithoutRelay -and !$DryRun) {
+        if (!$Session -or !@(Get-BenchManagedProcesses $Session relay | Where-Object state -eq 'running').Count) {
+            throw $ui.Relay
+        }
+    }
+    $parent = if ($Session) { $Session } else { $SessionRoot }
+    $snap = "$parent\fft_scale_snap_$(Get-Date -Format yyyyMMdd_HHmmssfff)_$([guid]::NewGuid().ToString('N').Substring(0,8))"
+    Assert-BenchArchiveSafe $snap
+    if (!$DryRun) {
+        [void][IO.Directory]::CreateDirectory($parent)
+        $null = New-Item -ItemType Directory -Path $snap -ErrorAction Stop
+    }
+    $argv = @("$scripts\hrrp_realtime_isar_viewer.py",'--bind',$p.HostIp,'--port',$p.Hrrp.HostPort,
+        '--peer',$p.Hrrp.Ip,'--board',$p.Hrrp.BoardId,'--output',$snap,'--no-gui','--max-frames',$Frames)
+    if ($Png) { $argv += '--save-png' }
+    $argv += @('--phase-comp',$ViewerPhaseComp.ToLowerInvariant(),'--compute-backend',$ComputeBackend.ToLowerInvariant())
+    Write-Host "$($ui.Snapshot) $snap"
+    $out = Invoke-Tool $p.Python $argv "$snap\viewer.log"
+    if (!$DryRun) {
+        $summary = Parse-BenchViewerIsarSummary $out
+        if (!$summary) { throw "No complete ISAR CPI summary in $snap\viewer.log" }
+        Write-Host ($ui.Summary -f $summary.Cpi,$summary.Backend,$summary.ComputeMs)
+        Write-Host ($summary.Targets | Format-Table -AutoSize | Out-String -Width 240)
+        if ($Png) {
+            $files = [IO.Directory]::GetFiles($snap,'*.png')
+            if (!$files.Count) { Write-Warning "No PNG found in $snap" }
+            foreach ($path in $files) { Write-Host "PNG $path" }
+        }
+    }
+    $snap
+}
+
+function Invoke-FftEval {
+    param([string]$Directory, [string]$Selection = 'all')
+    if (!$Directory) { throw 'Specify -Session or use -GrabFrames before MATLAB evaluation' }
+    Assert-BenchArchiveSafe "$Directory\hrrp_eval"
+    $params = @{plotTargetIndex=$Selection; mode=$cfg.Mode}
+    if ($Session -and [IO.File]::Exists("$Session\targets_truth.json")) { $params.targetsJson = "$Session\targets_truth.json" }
+    $argv = Get-BenchMatlabArguments $p $Directory hil_hrrp_udp_eval $params -DryRun:$DryRun
+    if (!$DryRun) { [void][IO.Directory]::CreateDirectory($logs) }
+    $null = Invoke-Tool $p.Matlab $argv "$logs\fft_matlab_$([guid]::NewGuid().ToString('N')).log"
+}
+
+function Read-FftChanges {
+    param($State)
+    $values = @{}
+    foreach ($name in $scaleKeys) {
+        $current = if ($DryRun) { '?' } else { (Get-FftSchedule $State $name).Hex }
+        $entry = ([string](Read-Host ($ui.Scale -f $name,$current))).Trim()
+        if ($entry) { $values[$name] = $entry }
+    }
+    $writes = Resolve-FftWrites $values $State
+    if (!$DryRun) {
+        foreach ($name in $values.Keys) {
+            if ($writes[$name] -eq (Get-FftSchedule $State $name).Hex) { $writes.Remove($name) }
+        }
+    }
+    $writes
+}
+
+function Invoke-FftMenu {
+    param($State, [string]$EvalDir)
+    while ($true) {
+        $action = Read-Host $ui.Menu
+        if ($null -eq $action -or $action -eq 'Q') { return }
+        try {
+            switch ($action) {
+                S { $State = Invoke-FftTransaction }
+                W {
+                    if ($StatusOnly) { throw '-StatusOnly prevents writes' }
+                    if (!$State -and !$DryRun) { $State = Invoke-FftTransaction -Baseline }
+                    $writes = Read-FftChanges $State
+                    if (!$writes.Count) { Write-Host $ui.Unchanged; break }
+                    # A failed commit may still have changed the VIO. Never reuse a stale baseline.
+                    $State = $null
+                    $null = Invoke-FftTransaction -Writes $writes -WaitMs 0 -Baseline
+                    if ($cfg.SupportsPerCoreOverflow) {
+                        Write-Host $ui.Wait
+                        if (!$DryRun) { Start-Sleep -Milliseconds 50 }
+                        $State = Invoke-FftTransaction -Clear -WaitMs 250
+                    } else { $State = Invoke-FftTransaction }
+                }
+                C {
+                    if ($StatusOnly) { throw '-StatusOnly prevents writes' }
+                    if (!$cfg.SupportsPerCoreOverflow) { Write-Host $ui.Legacy; break }
+                    $State = Invoke-FftTransaction -Clear -WaitMs 250
+                }
+                G {
+                    $frames = ([string](Read-Host $ui.Frames)).Trim()
+                    if (!$frames) { $frames = '3' }
+                    if ($frames -notmatch '^[1-9][0-9]{0,2}$|^1000$') { throw 'GrabFrames must be in 1..1000' }
+                    $png = (Read-Host $ui.Png) -notin 'n','no'
+                    $EvalDir = Invoke-FftGrab $frames $png
+                }
+                M {
+                    $selection = ([string](Read-Host $ui.Targets)).Trim()
+                    if (!$selection) { $selection = 'all' }
+                    Invoke-FftEval $EvalDir $selection
+                }
+            }
+        } catch { Write-Warning $_.Exception.Message }
+    }
+}
+
+function Invoke-FftScale {
+    if ($ClearOverflow -and !$cfg.SupportsPerCoreOverflow) { throw "-ClearOverflow $($ui.Legacy)" }
+    $state = $null
+    $evalDir = $Session
+    $relative = @($scaleInputs.Values | Where-Object { $_ -match '^[+-][1-9][0-9]*$' }).Count -gt 0
+    if ($hasScaleWrite -and ($relative -or $wizard)) { $state = Invoke-FftTransaction -Baseline -WaitMs 0 }
+    if ($hasScaleWrite) {
+        $writes = Resolve-FftWrites $scaleInputs $state
+        $state = Invoke-FftTransaction -Writes $writes -Clear:$ClearOverflow
+    } elseif ($wizard -or $StatusOnly -or $CheckIla -or $WatchMs -or $FailOnOverflow -or (!$GrabFrames -and !$RunMatlabEval)) {
+        $state = Invoke-FftTransaction
+    }
+    if ($GrabFrames) { $evalDir = Invoke-FftGrab $GrabFrames $SavePng }
+    if ($RunMatlabEval) { Invoke-FftEval $evalDir }
+    if ($wizard) { Invoke-FftMenu $state $evalDir }
 }
 
 function Invoke-Preflight {
@@ -574,7 +835,8 @@ function Invoke-IlaCapture {
     $argv = Get-BenchBoardArguments $p $cfg $board ila $opts
     $csv = "$($base)_timing.csv"
     if (!$DryRun) { [void][IO.Directory]::CreateDirectory("$Session\ila") }
-    $null = Invoke-Tool $p.Vivado $argv "$logs\ila_$stamp.log"
+    $logName = if ($board -eq 'count' -and $Image) { "count_ila_$stamp.log" } else { "ila_$stamp.log" }
+    $null = Invoke-Tool $p.Vivado $argv "$logs\$logName"
     if ($board -eq 'count') {
         $json = "$Session\ila\count_ila_timing.json"
         if ([IO.File]::Exists($json)) { $json = "$($base)_timing.json" }
@@ -676,9 +938,12 @@ $rvOptions = 'TargetsJson LoOffsetUs RangeOffsetM RvMatchGateM'
 $calibrationOptions = 'AutoCalibrate CalibrationJson CountSelfTestSession DdsSelfTestSession'
 $liveOptions = "$rvOptions $calibrationOptions NoRvError RvErrorInterval"
 $receiverOptions = 'Receiver SavePng ShowGui NoIsarRender ViewerPhaseComp ComputeBackend'
+$scaleKeys = 'RangeFftScale','RcmcFftScale','RcmcIfftScale'
+$scaleOptions = "Image StatusOnly $($scaleKeys -join ' ') ClearOverflow"
 $allowed = @{
-    init='Tag TargetsJson TargetIndices'; preflight='SkipJtag SkipInstruments Preset'; boot='Target SkipUartCheck BootSettleSec UartWatchSec'
-    bias='Com'; arm='Target RcmcRadius DelayUs Samples StatusOnly'; dds='ModelFile SilenceMs Subframes CycleMode'
+    init='Tag TargetsJson TargetIndices'; preflight='SkipJtag SkipInstruments Preset'; boot='Target Image SkipUartCheck BootSettleSec UartWatchSec'
+    bias='Com'; arm="Target RcmcRadius DelayUs Samples BiasKhz $scaleOptions"; dds='ModelFile SilenceMs Subframes CycleMode'
+    'fft-scale'="$scaleOptions CheckIla WatchMs FailOnOverflow Interactive GrabFrames SavePng ViewerPhaseComp ComputeBackend AllowWithoutRelay RunMatlabEval"
     'dds-push'='TargetsJson LoOffsetUs'
     'lo-eval'='TargetsJson Channel SampleRateGSa CaptureDurationMs TimebaseDelayMs PushedTableJson CaptureMat NoPlots'
     'eval-latency'=''
@@ -687,7 +952,7 @@ $allowed = @{
     'capture start'="$receiverOptions $liveOptions DtSec UseSchedule MaxCpiFrames MaxRvFrames CyclicPlayback EpochStepSec"
     'capture wait'='MaxCpiFrames WaitTimeoutSec WithUxr WithIla AutoStop NoPlots'
     'capture status'=''; 'capture logs'='Service Stream Tail Follow'; 'capture stop'='Service'
-    ila='Target TimeoutSec Immediate'; uxr='Channels Assess Waveform AllowWithoutRelay Process TargetsJson NoPlots'
+    ila='Target Image TimeoutSec Immediate'; uxr='Channels Assess Waveform AllowWithoutRelay Process TargetsJson NoPlots'
     'eval-single'='BinIndex BinFile Waveform RcmcRadius PhaseComp NoPlots TargetsJson'
     awg='Waveform Background TargetsJson'
     'eval-md'='Sessions BatchFrameSelection TrackGateM EpochStepSec TargetIds TipGateBounds TipGateOffset HrrpFrameIds Epochs RcmcRadius LoOffsetUs NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
@@ -702,7 +967,7 @@ if ($Waveform -eq 'rv_rf') {
 }
 if ($Command -eq 'ila') {
     if (!$PSBoundParameters.ContainsKey('Target')) { $Target = 'hrrp' }
-    if ($Target -eq 'all') { throw 'Use ila -Target count or hrrp' }
+    if ($Target -eq 'all' -and !$Image) { throw 'Use ila -Target count or hrrp' }
 }
 if ($Command -eq 'preflight' -and $Preset) {
     if ($Preset -notlike 'selftest_*') { throw 'preflight -Preset requires a selftest preset' }
@@ -741,6 +1006,25 @@ $key = if ($Command -eq 'capture') { "capture $SubCommand" } else { $Command }
 $valid = ('Command SubCommand Profile SessionRoot Session Mode DryRun Verbose Debug ErrorAction ' + $allowed[$key]) -split ' '
 foreach ($option in $PSBoundParameters.Keys) {
     if ($option -notin $valid) { throw "Invalid option -$option for $key" }
+}
+if ($Image -and $Target -eq 'count') { throw '-Image is only valid for hrrp (-Target hrrp or all)' }
+$scaleInputs = @{}
+foreach ($keyName in $scaleKeys) {
+    if ($PSBoundParameters.ContainsKey($keyName)) { $scaleInputs[$keyName] = $PSBoundParameters[$keyName].Trim() }
+}
+$hasScaleWrite = $scaleInputs.Count -gt 0 -or $ClearOverflow
+if ($StatusOnly -and ($hasScaleWrite -or $BiasKhz)) { throw '-StatusOnly conflicts with scale writes, -ClearOverflow or -BiasKhz' }
+if ($Target -eq 'count' -and ($hasScaleWrite -or $BiasKhz)) { throw 'FFT scales, -ClearOverflow and -BiasKhz require hrrp' }
+if ($BiasKhz) {
+    $biasValues = $BiasKhz.Split(',')
+    if ($biasValues.Count -notin 1,16) { throw '-BiasKhz requires one value or 16 comma-separated integers' }
+    $BiasKhz = @(foreach ($item in $biasValues) {
+        $khz = 0
+        if ($item.Trim() -notmatch '^[0-9]+$' -or ![int]::TryParse($item,[ref]$khz) -or $khz -lt 1 -or $khz -gt 100000) {
+            throw '-BiasKhz requires integers in 1..100000'
+        }
+        $khz
+    }) -join ','
 }
 if ($CalibrationJson) {
     $calibrationConfig = Read-BenchCalibrationConfig (Get-BenchPath $CalibrationJson)
@@ -801,7 +1085,16 @@ if ($AutoCalibrate) {
     Write-Host $calibrationLog
 }
 $meta = $null
-if ($Command -notin 'init','preflight','bias','run-preset') {
+$standaloneFft = $Command -eq 'fft-scale' -and !$Session -and ![IO.File]::Exists("$(Get-BenchPath $SessionRoot)\.current_session")
+if ($standaloneFft) {
+    $SessionRoot = Get-BenchPath $SessionRoot
+    $logs = "$SessionRoot\fft_scale_logs"
+    Assert-BenchArchiveSafe $logs
+    if ($RunMatlabEval -and !$GrabFrames) {
+        if (!$DryRun) { throw 'Run init first or specify -Session for -RunMatlabEval without -GrabFrames' }
+        $Session = "$SessionRoot\session_preview"
+    }
+} elseif ($Command -notin 'init','preflight','bias','run-preset') {
     if ($mergeMd) {
         if (!$Epochs -and !$PSBoundParameters.ContainsKey('EpochStepSec') -and !$PSBoundParameters.ContainsKey('CyclicEpochStepSec')) {
             throw 'eval-md -Sessions requires -Epochs or -EpochStepSec (or -CyclicEpochStepSec)'
@@ -848,12 +1141,24 @@ if ($Command -notin 'init','preflight','bias','run-preset') {
     } else { $logs = "$Session\logs" }
 }
 if (!$Mode) { $Mode = $p.DefaultMode }
-$cfg = Resolve-BenchModeConfig $p $Mode
+$cfg = Resolve-BenchModeConfig $p $Mode $Image
+if ($Command -eq 'fft-scale') {
+    $wizard = $Interactive -or (!$DryRun -and !$StatusOnly -and !$hasScaleWrite -and
+        !$PSBoundParameters.ContainsKey('GrabFrames') -and !$RunMatlabEval)
+    $ui = Get-FftMessages
+    if ($wizard -and !$Image) {
+        $Image = Read-FftImage $cfg.ImageName
+        $cfg = Resolve-BenchModeConfig $p $Mode $Image
+    }
+}
 $fullFrameSamples = 2124800000L # 33.2 ms at 64 GSa/s, aligned to 256 samples
 $stamp = Get-Date -Format yyyyMMdd_HHmmssfff
 $scripts = "$($p.FpgaRoot)\repo\script"
 $allPorts = @($p.Dds.HostPort,$p.Hrrp.HostPort,$p.Count.HostPort)
-if (!$PSBoundParameters.ContainsKey('DelayUs')) { $DelayUs = $p.DelayUs }
+if (!$PSBoundParameters.ContainsKey('DelayUs')) {
+    $DelayUs = if ($Image) { $cfg.DefaultDelayUs } else { $p.DelayUs }
+}
+if ($Command -eq 'arm' -and !$BiasKhz -and $cfg.DefaultBiasKhz) { $BiasKhz = $cfg.DefaultBiasKhz }
 if (!$PSBoundParameters.ContainsKey('Samples')) { $Samples = $p.Samples }
 if (!$PSBoundParameters.ContainsKey('SilenceMs')) { $SilenceMs = $p.SilenceMs }
 if (!$PSBoundParameters.ContainsKey('Subframes')) { $Subframes = $p.Subframes }
@@ -868,9 +1173,9 @@ if ($Command -eq 'lo-eval' -or $Preset -eq 'selftest_dds') {
 }
 if (!$PSBoundParameters.ContainsKey('RcmcRadius')) {
     $RcmcRadius = $cfg.DefaultRcmcRadius
-    if ($meta -and $Mode -eq $meta.mode -and $meta.PSObject.Properties['rcmcRadius']) { $RcmcRadius = $meta.rcmcRadius }
+    if (!$Image -and $meta -and $Mode -eq $meta.mode -and $meta.PSObject.Properties['rcmcRadius']) { $RcmcRadius = $meta.rcmcRadius }
 } elseif ($Command -eq 'arm' -and !$cfg.PassRcmcRadius) {
-    throw 'arm -RcmcRadius is not supported in Mode B. Omit -RcmcRadius for this board.'
+    throw "arm -RcmcRadius is not supported by $($cfg.ImageName). Omit -RcmcRadius for this board."
 }
 foreach ($number in $RangeOffsetM,$LoOffsetUs,$DtSec,$SilenceMs,$TipGateOffset,$MaxBatchSamples,$RvMatchGateM,$EpochStepSec,$CyclicEpochStepSec,$CaptureDurationMs,$TimebaseDelayMs) {
     if ([double]::IsNaN($number) -or [double]::IsInfinity($number)) { throw 'Non-finite input' }
@@ -896,6 +1201,7 @@ switch ($Command) {
         Write-Output "SESSION=$dir"
     }
     preflight { Invoke-Preflight }
+    fft-scale { Invoke-FftScale }
     bias {
         if (!$Com) { $Com = $p.BiasCom }
         Assert-BenchComSafe $Com
@@ -905,6 +1211,11 @@ switch ($Command) {
         $targets = if ($Target -eq 'all') { 'count','hrrp' } else { $Target.ToLowerInvariant() }
         if ($Command -eq 'boot') { Write-Host 'Manually confirm .1 SD BOOT.BIN and .2 COM23 manual bias.' }
         $opts = @{RcmcRadius=$RcmcRadius; DelayUs=$DelayUs; Samples=$Samples; StatusOnly=$StatusOnly}
+        if ($Command -eq 'arm') {
+            $opts.BiasKhz = $BiasKhz
+            $opts.ClearOverflow = $ClearOverflow
+            $opts += Resolve-FftWrites $scaleInputs
+        }
         foreach ($name in $targets) {
             $argv = Get-BenchBoardArguments $p $cfg $name $Command $opts
             if ($Command -eq 'boot') { Invoke-BoardBoot $name $argv; continue }
@@ -917,7 +1228,7 @@ switch ($Command) {
             Write-Host "Get-NetNeighbor $($board.Ip) -> $($board.Mac)"
             if ($DryRun) { continue }
             $ok = if ($name -eq 'count') { Test-BenchCountArmLog $out $p }
-                  else { Test-BenchHrrpArmLog $out $p $Mode $DelayUs $RcmcRadius }
+                  else { Test-BenchHrrpArmLog $out $p $Mode $DelayUs $RcmcRadius -Image $cfg.ImageName -PassRcmcRadius $cfg.PassRcmcRadius }
             if (!$ok) { throw "VIO check failed for $name" }
             $nic = Get-NetIPAddress -IPAddress $p.HostIp -AddressFamily IPv4
             $arp = Get-NetNeighbor -InterfaceIndex $nic.InterfaceIndex -IPAddress $board.Ip
@@ -1026,7 +1337,10 @@ switch ($Command) {
         . "$PSScriptRoot\lib\BenchPreset.ps1"
         Invoke-BenchPreset $PSCommandPath
     }
-    ila { Invoke-IlaCapture -Target $Target }
+    ila {
+        if ($Target -eq 'all') { Invoke-IlaCapture count; Invoke-IlaCapture hrrp }
+        else { Invoke-IlaCapture -Target $Target }
+    }
     uxr {
         $Channels = @(($Channels -join ',').Split(',') | ForEach-Object { $_.Trim().ToUpperInvariant() })
         if (($Channels | Where-Object { $_ -notin 'CH1','CH3' } | Measure-Object).Count -or
