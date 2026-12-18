@@ -965,12 +965,24 @@ $smokeDir = Join-Path $env:SESSION ("net_smoke_{0:yyyyMMdd_HHmmssfff}" -f (Get-D
 
 ### 可选 · 桌面实时刷新 ISAR 窗口
 
-以下单帧观摩命令同时启动接收器与中继，**与下方双窗口方案任选其一**。在 RV 工程根目录运行，沿用第 4 节的自测会话。观摩及示波器采集结束后执行 `.\bench\exp.ps1 capture stop -Session $env:SESSION`。
+以下单帧观摩命令同时启动接收器与中继，**与下方双窗口方案任选其一**。在 RV 工程根目录新建模式 A 会话 `$s`，沿用第 4 节的自测校准文件，将 `zxt4` 的 RV 测距结果外推 1.2 ms。后续步骤若使用 `$env:SESSION`，请将其设为本次 `$s` 的路径。
 
 **必须在服务器远程桌面内直接打开的 PowerShell 窗口中运行 `-ShowGui`。不要在 VS Code Remote-SSH 终端里启动，Windows Session 0 隔离会使 GUI 窗口不可见。不加 `-NoSaveBin` 时，viewer 默认保存 BIN，约按 78 MB/s（4.7 GB/min）持续写盘，容易占满存储。**
 
+新窗口若默认采用 `Restricted` 策略，会拦截 `.ps1` 脚本。第 1 步仅放行当前进程。**分步执行，观摩及示波器采集结束后再执行第 4 步。**
+
 ```powershell
-.\bench\exp.ps1 capture start -Session $env:SESSION -Mode $HRRP_MODE -Receiver viewer -ShowGui -NoSaveBin -MaxCpiFrames 0 -CalibrationJson .\bench\profiles\selftest_calibration.json
+# 1. 新开的服务器远程桌面 PowerShell 窗口先放行脚本执行策略
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+
+# 2. 若旧会话的 relay 仍在运行，先执行 .\bench\exp.ps1 capture stop -Session <旧会话路径> 释放端口
+
+# 3. 建新会话并开启零落盘实时刷新窗口（持续刷新，不占硬盘）
+$s = (.\bench\exp.ps1 init -Mode A -Tag gui) -replace '^SESSION=', ''
+.\bench\exp.ps1 capture start -Receiver viewer -ShowGui -NoSaveBin -MaxCpiFrames 0 -DtSec 0.0012 -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s
+
+# 4. 观摩结束后停采
+.\bench\exp.ps1 capture stop -Session $s
 ```
 
 上例不保存 `cpi_*.bin`。如需第 9 节离线评估，去掉 `-NoSaveBin` 并将 `-MaxCpiFrames` 设为所需帧数（如 `20`）。第 4 节列出的四种 `run-preset` 也支持 `-ShowGui`，均保留 BIN。`-ShowGui` 仅限 viewer，不能与 `-Receiver udp` 或 `-NoIsarRender` 同用。SSH 保留默认 `--no-gui`，仍会成像，可加 `-SavePng` 存图。

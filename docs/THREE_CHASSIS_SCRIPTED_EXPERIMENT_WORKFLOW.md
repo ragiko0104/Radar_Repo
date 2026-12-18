@@ -622,10 +622,10 @@ JSON 中对应的三个字段为 `mean_range_err_m`、`mean_vel_err_mps`、`equi
 
 ### 5.1 启动并监看实时特显点 ISAR
 
-沿用第 4 节验包通过的会话和连续波形。以下按默认偏移、`zxt4` 示范。手工 `capture start` 默认不限帧，这里限制为 20 个完整 CPI。
+沿用第 4 节验包通过的会话、自测校准文件和 `zxt4` 连续波形。将 RV 测距结果外推 1.2 ms 至 ISAR 首脉冲，采集 20 个完整 CPI 供第 5.2 节评估。需要手动调整时，可用 `-RangeOffsetM`、`-LoOffsetUs` 逐项覆盖校准值。
 
 ```powershell
-.\bench\exp.ps1 capture start -DtSec 0 -MaxCpiFrames 20 -ComputeBackend auto -ViewerPhaseComp dominant -RangeOffsetM -90 -LoOffsetUs -0.095 -Session $s
+.\bench\exp.ps1 capture start -DtSec 0.0012 -MaxCpiFrames 20 -ComputeBackend auto -ViewerPhaseComp dominant -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s
 ```
 
 先启动接收器（`READY HRRP`），再启动中继（`READY RV`）。首轮转发自动重新锁定 LO。默认情况下，接收器先写完整 `cpi_*.bin` 和 `hrrp_frames.jsonl`，独立进程读取已关闭的 BIN 成像。
@@ -641,30 +641,42 @@ JSON 中对应的三个字段为 `mean_range_err_m`、`mean_vel_err_mps`、`equi
 | `-NoIsarRender` | 传 `--no-isar-render`，高速纯落盘，不启动成像进程，与 `-SavePng` 互斥 |
 | `-MaxCpiFrames` / `-MaxRvFrames` | 分别限制 viewer 的完整 CPI 数和中继的 RV 帧数。手工启动时均默认 0，即不限。`-MaxCpiFrames` 达标不会停中继 |
 
-需要改变采集方式时，**在新会话中**用下列任一行替代上面的启动行。`-Receiver udp` 不接受 viewer 成像参数，也不能在手工启动时指定 `-MaxCpiFrames`。
+需要改变采集方式时，**在新会话中**选用下列一种方式。`-Receiver udp` 不接受 viewer 成像参数，也不能在手工启动时指定 `-MaxCpiFrames`。
 
-下面的命令在服务器远程桌面的 PowerShell 中实时查看图像，沿用前两机箱的校准并保存 20 帧供第 5.2 节评估。第 4.4 节列出的四种预设也可加 `-ShowGui`。仅需持续观摩时，改用第 3.3 节的 `-ShowGui -NoSaveBin -MaxCpiFrames 0`。
+**桌面实时查看**　在服务器远程桌面新开系统自带的 Windows PowerShell，进入 RV 工程根目录。若默认执行策略为 `Restricted`，会拦截 `.ps1` 脚本。先用 `Process` 仅放行当前进程，如需对当前用户持续生效，可将 `Process` 换成 `CurrentUser`。若旧会话的 `relay` 仍在运行，先用 `capture stop -Session <旧会话路径>` 释放端口。
+
+**分步执行，观摩结束后再执行第 4 步。** 持续查看用 `-MaxCpiFrames 0 -NoSaveBin`，不写 `cpi_*.bin`，仍保留日志。如需保存 20 帧供第 5.2 节评估，去掉 `-NoSaveBin` 并改用 `-MaxCpiFrames 20`，采满后按第 5.2 节保留中继并完成采集，再停采。第 4.4 节列出的四种预设也可加 `-ShowGui`。
 
 ```powershell
-.\bench\exp.ps1 capture start -Receiver viewer -ShowGui -MaxCpiFrames 20 -Session $s -CalibrationJson .\bench\profiles\selftest_calibration.json
+# 1. 新开的服务器远程桌面 PowerShell 窗口先放行脚本执行策略
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+
+# 2. 若旧会话的 relay 仍在运行，先执行 .\bench\exp.ps1 capture stop -Session <旧会话路径> 释放端口
+
+# 3. 建新会话并开启零落盘实时刷新窗口（持续刷新，不占硬盘）
+$s = (.\bench\exp.ps1 init -Mode A -Tag gui) -replace '^SESSION=', ''
+.\bench\exp.ps1 capture start -Receiver viewer -ShowGui -NoSaveBin -MaxCpiFrames 0 -DtSec 0.0012 -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s
+
+# 4. 观摩结束后停采
+.\bench\exp.ps1 capture stop -Session $s
 ```
 
 强制 OpenCL，做特显点补偿并存图。
 
 ```powershell
-.\bench\exp.ps1 capture start -ComputeBackend opencl -ViewerPhaseComp dominant -SavePng -MaxCpiFrames 20 -Session $s
+.\bench\exp.ps1 capture start -ComputeBackend opencl -ViewerPhaseComp dominant -SavePng -MaxCpiFrames 20 -DtSec 0.0012 -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s
 ```
 
 强制 CPU，并关闭实时相位补偿。
 
 ```powershell
-.\bench\exp.ps1 capture start -ComputeBackend cpu -ViewerPhaseComp none -MaxCpiFrames 20 -Session $s
+.\bench\exp.ps1 capture start -ComputeBackend cpu -ViewerPhaseComp none -MaxCpiFrames 20 -DtSec 0.0012 -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s
 ```
 
 只写 BIN 和日志。
 
 ```powershell
-.\bench\exp.ps1 capture start -NoIsarRender -MaxCpiFrames 20 -Session $s
+.\bench\exp.ps1 capture start -NoIsarRender -MaxCpiFrames 20 -DtSec 0.0012 -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s
 ```
 
 按需查看状态和日志。`awg` 仅用于本会话托管的后台上传。`-Follow` 持续读取时按 Ctrl+C 结束查看。
