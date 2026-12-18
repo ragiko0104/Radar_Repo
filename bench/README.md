@@ -123,34 +123,54 @@
 
 **改完直接看 ISAR**　三机箱连续回放时无需重跑 `init`、`arm`、`dds`、`awg`。保持本会话 `relay` 运行，`.2` 上位机模式的 4 级 FIFO 为空会忽略触发。
 
-**桌面实时刷新**　长时间观摩用下列命令启动采集。另开终端，把 `$s` 设为同一会话的绝对路径，再用 `fft-scale` 调参。新值从下一个 CPI 生效，窗口随完整帧刷新（帧周期约 33 ms）。此时 viewer 占用 UDP 12001，勿同时快采。
+**桌面实时刷新**　用下列命令启动持续采集，返回提示符后可在原窗口运行 `fft-scale` 调参。新值从下一个 CPI 生效，窗口随完整帧刷新（帧周期约 33 ms）。此时 viewer 占用 UDP 12001，勿同时快采。
 
 **必须在服务器远程桌面内直接打开的 PowerShell 窗口中运行 `-ShowGui`。不要在 VS Code Remote-SSH 终端里启动，Windows Session 0 隔离会使 GUI 窗口不可见。不加 `-NoSaveBin` 时，viewer 默认保存 BIN，约按 78 MB/s（4.7 GB/min）持续写盘，容易占满存储。**
 
 ```powershell
-.\bench\exp.ps1 capture start -ShowGui -NoSaveBin -MaxCpiFrames 0 -Session $s
+.\bench\exp.ps1 capture start -ShowGui -NoSaveBin -MaxCpiFrames 0 -DtSec 0.0012 -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s
 ```
 
 `-NoSaveBin` 仅适用于 `capture start` 的默认 `-Receiver viewer` 和 `fft-scale` 快采。它向 viewer 传 `--no-save-bin`，仍会写日志，可用 `-SavePng` 另存图像。`run-preset` 不接受 `-NoSaveBin`。
 
 `capture wait` 和 `complete_cpi` 按落盘的 `cpi_*.bin` 计数。无 BIN 时看窗口或接收器日志中的 `ISAR_TIMING`，观摩结束用 `capture stop -Session $s` 停采。
 
-**SSH 无头快采**　在终端 1 启动本轮采集。默认 viewer 保存 1 个完整 CPI 后自动退出，停止写 BIN 并释放 UDP 12001。**此时不要执行 `capture stop`，调参期间保持 `relay` 运行。**
+**SSH 无头快采**　在工程根目录打开**一个 PowerShell 窗口**，依次执行以下 **4 步**。`capture start` 在后台启动接收器和 `relay`，两者就绪后就返回命令提示符。**第 2 步和第 3 步之间不要运行 `capture stop`。**
+
+**若本会话已在持续采集**，沿用原 `$s`，跳过第 1、2 步。用 `.\bench\exp.ps1 capture stop -Service receiver -Session $s` 仅停接收器，释放 UDP 12001 并保留 `relay`，然后从第 3 步继续。
 
 ```powershell
-.\bench\exp.ps1 capture start -MaxCpiFrames 1 -Session $s
+# 1. 建新会话
+$s = (.\bench\exp.ps1 init -Mode A -Tag fft) -replace '^SESSION=', ''
+
+# 2. 后台启动 relay 和接收器。接收器收满 1 帧后自动退出并释放 UDP 12001。
+#    relay 继续给 .2 下发参数，此时不要运行 capture stop。
+.\bench\exp.ps1 capture start -MaxCpiFrames 1 -DtSec 0.0012 -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s
+
+# 3. 等约 1 秒，在同一窗口进入向导。循环按 [W] 改缩放 → [G] 快采 3 帧看 OpenCL 指标和 PNG。
+#    可按 [M] 做 MATLAB 精评，全部调完按 [Q] 退出。
+.\bench\exp.ps1 fft-scale -Session $s
+
+# 4. 退出向导后，最后再停止后台 relay
+.\bench\exp.ps1 capture stop -Session $s
 ```
 
-若本会话已在持续采集，跳过启动命令，只用 `.\bench\exp.ps1 capture stop -Service receiver -Session $s` 释放端口。终端 2 将 `$s` 设为同一会话路径，任选一行。用第一行启动向导，按 `[G]` 快采（1–1000 帧，默认 3 帧并存 PNG），第二行直接快采 3 帧，也可把快采参数追加到调参命令末尾。
+不使用校准文件时，桌面和 SSH 示例都可去掉 `-CalibrationJson` 及其后的文件路径。
+
+**另开第二个窗口跟踪同一会话（可选）**　桌面观摩或分屏调参时，在新窗口进入同一工程根目录。若未再执行 `init` 或 `run-preset`，可直接省略 `-Session $s`，脚本会读取 `results\.current_session`。也可先运行 `$s = (Get-Content .\results\.current_session -Raw).Trim()` 恢复 `$s`，再用 `-Session $s` 固定会话。
+
+**非交互快采**　用下列任一行替代第 3 步，调完仍执行第 4 步。第一行只看 OpenCL 指标和 PNG，不保存快照 BIN。第二行保留 BIN 并做 MATLAB 16 列精评。
 
 ```powershell
-.\bench\exp.ps1 fft-scale -Interactive -NoSaveBin -ComputeBackend opencl -Session $s
 .\bench\exp.ps1 fft-scale -GrabFrames 3 -NoSaveBin -SavePng -ComputeBackend opencl -Session $s
+.\bench\exp.ps1 fft-scale -GrabFrames 3 -SavePng -ComputeBackend opencl -RunMatlabEval -Session $s
 ```
 
-以上两例仅查看 OpenCL 指标和所选 PNG，不保存快照 `.bin`。终端显示最后一个完整 CPI 的逐目标信噪比、熵等指标，`viewer.log` 和 PNG 存入 `$s\fft_scale_snap_<yyyyMMdd_HHmmssfff>_<8位随机串>`。连续来帧时，默认 10 目标快采 3 帧预计不到 1 秒。省略 `-ComputeBackend opencl` 时默认 `auto`，可回退 CPU。完成全部调参和快采后用 `.\bench\exp.ps1 capture stop -Session $s` 停采。
+向导中 `[G]` 可采 1–1000 帧，默认采 3 帧并存 PNG。若只看指标和 PNG，第 3 步可用 `.\bench\exp.ps1 fft-scale -Interactive -NoSaveBin -ComputeBackend opencl -Session $s`。省略 `-ComputeBackend opencl` 时默认 `auto`，可回退 CPU。
 
-**MATLAB 16 列精评**　需保留快照 BIN。去掉 `-NoSaveBin` 后，在向导中按 `[G]` 再按 `[M]`，或给 `-GrabFrames` 命令加 `-RunMatlabEval`。非交互模式下 `-NoSaveBin` 需要正数 `-GrabFrames`，不能同时加 `-RunMatlabEval`。单用 `-RunMatlabEval` 取会话根目录最新完整 CPI，不搜索快照子目录。详见[分步流程第 3.3 节](../docs/THREE_CHASSIS_SCRIPTED_EXPERIMENT_WORKFLOW.md#33-在线调节三路-fft-缩放)。
+终端显示最后一个完整 CPI 的逐目标信噪比、熵等指标，`viewer.log` 和 PNG 存入 `$s\fft_scale_snap_<yyyyMMdd_HHmmssfff>_<8位随机串>`。连续来帧时，默认 10 目标快采 3 帧预计不到 1 秒。
+
+**MATLAB 16 列精评**　对快照做精评时，`[M]` 需要 `[G]` 保存的 BIN，启动向导时请勿加 `-NoSaveBin`。非交互模式下 `-NoSaveBin` 需要正数 `-GrabFrames`，不能同时加 `-RunMatlabEval`。单用 `-RunMatlabEval` 取会话根目录最新完整 CPI，不搜索快照子目录。详见[分步流程第 3.3 节](../docs/THREE_CHASSIS_SCRIPTED_EXPERIMENT_WORKFLOW.md#33-在线调节三路-fft-缩放)。
 
 ## 6 µs 宽带双机箱回放
 
