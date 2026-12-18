@@ -2,7 +2,7 @@ function tests = test_hil_isar_live_debug
 %TEST_HIL_ISAR_LIVE_DEBUG 离线验证三机箱拍频成像分节调试脚本。
 %
 % 功能说明：
-%   用合成拍频和临时会话验证编辑器分节、模拟采集、同帧调参、回放和防覆盖导出。
+%   用合成拍频和临时会话验证编辑器分节、模拟采集、同帧调参、回放、目标选择和防覆盖导出。
 %
 % 输入参数：
 %   无。使用 runtests('tests/test_hil_isar_live_debug.m') 运行。
@@ -141,17 +141,24 @@ tc.verifyEqual(char(figIsarRawHrrp.Visible),figVisible);
 tc.verifyEqual(char(figIsarImage.Visible),figVisible);
 tc.verifyNumElements(findall(figIsarRawHrrp,'Type','axes'),3);
 tc.verifyNumElements(findall(figIsarImage,'Type','axes'),4);
+tc.verifyEqual(plotTargetIndex,1);
+tc.verifyEmpty(plotRangeHalfWidthM);
+fullXLim = axIsarImage.XLim;
+tc.verifyLessThanOrEqual(fullXLim(1),isarRangeM(1));
+tc.verifyGreaterThanOrEqual(fullXLim(2),isarRangeM(end));
 verify_exports(tc,inspectSaveDir,isarMetricsTable,isarPriTable,isarMotionTable);
 
 % 复制分节到独立脚本，模拟单独执行。用原文件的修改时间检测覆盖。
 lines = tc.TestData.lines;
 sections = tc.TestData.sections;
 processFile = fullfile(sessionDir,'process_isar_frame.m');
-plotFile = fullfile(sessionDir,'plot_isar_frame.m');
+plotFile = write_plot_section(tc);
 writelines(lines(sections(3):sections(4)-1),processFile,'Encoding','UTF-8');
-writelines(lines(sections(4):end),plotFile,'Encoding','UTF-8');
 oldFiles = dir(fullfile(saveDir,'isar_*.*'));
+plotRangeHalfWidthM = 1.5;
 run(plotFile);
+tc.verifyEqual(axIsarImage.XLim,[max(isarRangeM(1),isarQuality.peakRange-1.5) ...
+    min(isarRangeM(end),isarQuality.peakRange+1.5)],'AbsTol',1e-10);
 tc.verifyEqual(fileparts(inspectSaveDir),string(saveDir));
 verify_exports(tc,inspectSaveDir,isarMetricsTable,isarPriTable,isarMotionTable);
 newFiles = dir(fullfile(saveDir,'isar_*.*'));
@@ -173,8 +180,10 @@ tc.verifyEqual(isarRes.hilPreprocess.segmentOffsetSec,1.2e-3+segmentOffsetSec,'A
 tc.verifyEqual(loadedMotion,originalMotion);
 useMeasuredMotion = false;
 enableSaveOutputs = false;
+plotRangeHalfWidthM = Inf;
 run(processFile);
 run(plotFile);
+tc.verifyEqual(axIsarImage.XLim,fullXLim,'AbsTol',1e-10);
 tc.verifyFalse(useMeasuredMotion);
 tc.verifyFalse(enableSaveOutputs);
 tc.verifyEqual(dsoIp,"");
@@ -253,6 +262,94 @@ tc.verifyEqual(fileparts(inspectSaveDir),fullfile(string(uxrFolder),'isar_debug'
 tc.verifyFalse(isfolder(inspectSaveDir));
 end
 
+function test_plot_target_grid_and_exports(tc)
+%TEST_PLOT_TARGET_GRID_AND_EXPORTS 验证同一帧的多目标网格与防覆盖导出。
+% 功能说明：用含重复编号的列向量选目标，再用 all 重绘，检查 HRRP、各主峰窗口、色标和导出文件。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查结果由 tc 记录。
+sessionDir = tc.TestData.folder;
+saveDir = fullfile(sessionDir,'export');
+writelines('{"targets":[{"R0_m":12050,"v_radial_mps":25},{"R0_m":20050,"v_radial_mps":-8}]}', ...
+    fullfile(sessionDir,'targets_truth.json'));
+writelines(["frame_id,target_index,range_m,vel_mps";"17,0,12052,24";"17,1,20048,-9"], ...
+    fullfile(sessionDir,'rv_frames.csv'));
+wave = mock_isar_waveform(2);
+dsoCapture = struct('voltageV',wave.voltageV(240001:end),'sampleRateHz',200e6,'timeOriginSec',1.2e-3);
+captureSource = 'workspace';
+mode = 'B';
+figVisible = 'off';
+enableSaveOutputs = true;
+plotTargetIndex = uint8([2;1;2]);
+run(tc.TestData.script);
+
+tc.assertTrue(all([isarAssessDetail.valid]));
+expectedTargets = [2 1];
+tc.verifyEqual(plotTargets,expectedTargets);
+tc.verifyEqual(isarTarget,2);
+tc.verifyTrue(startsWith(axIsarHrrp.Title.String,'目标 2'));
+tc.verifyEqual(char(figIsarRawHrrp.Visible),figVisible);
+tc.verifyEqual(char(figIsarImage.Visible),figVisible);
+tc.verifyNumElements(findall(figIsarRawHrrp,'Type','axes'),3);
+tc.verifyNumElements(findall(figIsarImage,'Type','axes'),2);
+tc.verifyNumElements(findall(figIsarImage,'Type','colorbar'),1);
+tc.verifyEqual(imageLayout.GridSize,[1 2]);
+for k = 1:numel(expectedTargets)
+    target = expectedTargets(k);
+    ax = axIsarImage(k);
+    peakM = isarAssessDetail(target).peakRange;
+    rangeAxisM = isarRes.post.rangeAxisM{target};
+    tc.verifyEqual(ax.Layout.Tile,k);
+    tc.verifyTrue(startsWith(ax.Title.String,sprintf('T%d | 熵',target)));
+    tc.verifyEqual(ax.CLim,[-45 0]);
+    tc.verifyEqual(ax.XLim,[max(rangeAxisM(1),peakM-3) min(rangeAxisM(end),peakM+3)],'AbsTol',1e-10);
+end
+tc.verifyEqual(inspectSaveDir,string(saveDir));
+verify_exports(tc,inspectSaveDir,isarMetricsTable,isarPriTable,isarMotionTable);
+oldFiles = dir(fullfile(saveDir,'isar_*.*'));
+
+plotFile = write_plot_section(tc);
+plotTargetIndex = 'all';
+plotRangeHalfWidthM = Inf;
+run(plotFile);
+tc.verifyEqual(plotTargets,1:nTargets);
+tc.verifyEqual(isarTarget,1);
+tc.verifyNumElements(findall(figIsarRawHrrp,'Type','axes'),3);
+tc.verifyNumElements(findall(figIsarImage,'Type','axes'),nTargets);
+for k = 1:nTargets
+    tc.verifyEqual(axIsarImage(k).XLim,isarRes.post.rangeAxisM{k}([1 end]),'AbsTol',1e-10);
+end
+tc.verifyEqual(fileparts(inspectSaveDir),string(saveDir));
+verify_exports(tc,inspectSaveDir,isarMetricsTable,isarPriTable,isarMotionTable);
+newFiles = dir(fullfile(saveDir,'isar_*.*'));
+tc.verifyEqual([newFiles.datenum],[oldFiles.datenum]);
+
+% 构造边缘主峰和无效图像，只重跑第 4 节，分别检查裁切和全轴回退。
+enableSaveOutputs = false;
+plotTargetIndex = "AlL";
+plotRangeHalfWidthM = 1.25;
+isarAssessDetail(1).peakRange = isarRangeM(1);
+isarAssessDetail(2).valid = false;
+isarAssessDetail(2).peakRange = NaN;
+run(plotFile);
+tc.verifyEqual(axIsarImage(1).XLim,isarRangeM(1)+[0 1.25],'AbsTol',1e-10);
+tc.verifyEqual(axIsarImage(2).XLim,isarRes.post.rangeAxisM{2}([1 end]),'AbsTol',1e-10);
+tc.verifyTrue(contains(axIsarImage(2).Title.String,'无效'));
+end
+
+function test_invalid_plot_options(tc)
+%TEST_INVALID_PLOT_OPTIONS 验证非法目标选择和距离半宽均在绘图前报错。
+% 功能说明：独立执行第 4 节，按参数核对异常标识。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查结果由 tc 记录。
+plotFile = write_plot_section(tc);
+for value = {0,3,[1 3],[],1.5,NaN,Inf,1i,ones(2),'bad',["all" "all"]}
+    tc.verifyError(@() run_plot_options(plotFile,value{1},[]),'hil:PlotTargetIndex');
+end
+for value = {0,-1,-Inf,NaN,1i,[1 2],"3"}
+    tc.verifyError(@() run_plot_options(plotFile,1,value{1}),'hil:PlotRangeHalfWidthM');
+end
+end
+
 function test_workspace_motion_fallback(tc)
 %TEST_WORKSPACE_MOTION_FALLBACK 验证工作区短记录、实测来源切换和无会话回退。
 % 功能说明：回放零时标的 32 ms 拍频，重新执行第 2 节以核对指定帧和默认 10 目标。
@@ -309,6 +406,26 @@ tc.verifyEqual(loadedMotion.velocityMps,scene.truth.v_radial0);
 tc.verifyEqual(dsoCapture.voltageV,wave.voltageV(240001:6640000));
 end
 
+function plotFile = write_plot_section(tc)
+%WRITE_PLOT_SECTION 将第 4 节写为可独立执行的临时脚本。
+% 功能说明：复用测试套件读取的分节边界，模拟同帧重绘。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：plotFile - 行字符向量，临时脚本绝对路径。
+plotFile = fullfile(tc.TestData.folder,'plot_isar_frame.m');
+writelines(tc.TestData.lines(tc.TestData.sections(4):end),plotFile,'Encoding','UTF-8');
+end
+
+function run_plot_options(plotFile,plotTargetIndex,plotRangeHalfWidthM)
+%RUN_PLOT_OPTIONS 在独立工作区运行第 4 节的参数校验。
+% 功能说明：仅提供双目标校验所需变量，预期在读取图像前抛出异常。
+% 输入参数：plotFile - 脚本路径，plotTargetIndex、plotRangeHalfWidthM - 待校验的目标和半宽 (m)。
+% 输出参数：无。
+nTargets = 2;
+figVisible = 'off';
+enableSaveOutputs = false;
+run(plotFile);
+end
+
 function wave = mock_isar_waveform(nTargets)
 %MOCK_ISAR_WAVEFORM 生成 200 MSa/s 的 33.3 ms 实拍频记录。
 % 功能说明：RV 段放置 7 MHz 干扰，32 个 PRI 含 100 µs 门控拍频，末尾留 0.1 ms。
@@ -339,8 +456,8 @@ for file = ["isar_raw_hrrp.png","isar_image_eval.png"]
 end
 saved = readtable(fullfile(folder,'isar_metrics.csv'));
 tc.verifyEqual(saved{:,metrics.Properties.VariableNames},table2array(metrics),'AbsTol',1e-9);
-tc.verifyEqual(saved.ValidPulseCount,nnz(priTable.Valid));
-tc.verifyEqual(saved{1,end-31:end},priTable.SnrDb.','AbsTol',1e-9);
+tc.verifyEqual(saved.ValidPulseCount,repmat(nnz(priTable.Valid),height(metrics),1));
+tc.verifyEqual(saved{:,end-31:end},repmat(priTable.SnrDb.',height(metrics),1),'AbsTol',1e-9);
 used = readtable(fullfile(folder,'isar_motion_prior.csv'),'TextType','string');
 tc.verifyEqual(used.Source,motion.Source);
 tc.verifyEqual(used.FrameId,motion.FrameId);

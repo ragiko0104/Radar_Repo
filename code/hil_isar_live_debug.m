@@ -352,7 +352,10 @@ if ~exist('cropWindowMode','var'),     cropWindowMode = ''; end % FIXED_FIRST_PU
 if ~exist('loTrackingMode','var'),     loTrackingMode = ''; end
 if ~exist('useTimeOrigin','var'),      useTimeOrigin = true; end
 if ~exist('segmentOffsetSec','var'),   segmentOffsetSec = 0; end % 相对 ISAR 名义起点的微调 (s)，正值后移
-if ~exist('plotTargetIndex','var'),    plotTargetIndex = 1; end % 1..N
+% 一基目标编号可用标量 1、向量 1:10 或 [1 3 5]，'all' 表示全部目标 1:nTargets。
+if ~exist('plotTargetIndex','var'),     plotTargetIndex = 1; end
+% 距离半宽 (m)：[] 时单目标显示全轴，多目标按各自主峰 ±3 m 放大。Inf 显示全轴，正数指定半宽。
+if ~exist('plotRangeHalfWidthM','var'), plotRangeHalfWidthM = []; end
 
 validateattributes(useMeasuredMotion,{'logical','numeric'},{'scalar','binary'});
 validateattributes(motionRangeOffsetM,{'numeric'},{'scalar','real','finite'});
@@ -462,14 +465,25 @@ disp(isarMotionTable);
 mustBeTextScalar(figVisible);
 mustBeMember(lower(string(figVisible)),["on","off"]);
 validateattributes(enableSaveOutputs,{'logical','numeric'},{'scalar','binary'});
-validateattributes(plotTargetIndex,{'numeric'},{'scalar','integer','positive','<=',nTargets});
-isarTarget = double(plotTargetIndex);
+if isStringScalar(plotTargetIndex) || (ischar(plotTargetIndex) && isrow(plotTargetIndex))
+    assert(strcmpi(plotTargetIndex,'all'),'hil:PlotTargetIndex','plotTargetIndex 的文本值仅支持 ''all''。');
+    plotTargets = 1:nTargets;
+else
+    assert(isnumeric(plotTargetIndex) && isreal(plotTargetIndex) && isvector(plotTargetIndex) && ...
+        ~isempty(plotTargetIndex) && all(plotTargetIndex >= 1 & plotTargetIndex <= nTargets & ...
+        plotTargetIndex == fix(plotTargetIndex)),'hil:PlotTargetIndex', ...
+        'plotTargetIndex 须为 1 至 %d 的整数标量、非空整数向量或 ''all''。',nTargets);
+    plotTargets = unique(double(plotTargetIndex(:)).','stable');
+end
+assert(isnumeric(plotRangeHalfWidthM) && (isempty(plotRangeHalfWidthM) || ...
+    (isscalar(plotRangeHalfWidthM) && isreal(plotRangeHalfWidthM) && plotRangeHalfWidthM > 0)), ...
+    'hil:PlotRangeHalfWidthM','plotRangeHalfWidthM 须为 [] 或正实标量（含 Inf）。');
+
+% 拍频与 SNR 由所有目标共享，HRRP 始终取所选的首个目标。
+isarTarget = plotTargets(1);
 isarRangeM = isarRes.post.rangeAxisM{isarTarget};
-isarCrossM = isarRes.post.crossAxisM{isarTarget};
 isarHrrp = abs(isarRes.post.hrrfAligned{isarTarget});
 isarHrrpDb = 20*log10(max(isarHrrp/max(max(isarHrrp,[],'all'),realmin),1e-4));
-isarImageDb = 20*log10(max(abs(isarRes.post.image{isarTarget}),1e-4));
-isarQuality = isarAssessDetail(isarTarget);
 isarVisible = lower(string(figVisible));
 
 figIsarRawHrrp = figure('Name','UXR 拍频与距离像','NumberTitle','off','Color','w', ...
@@ -522,70 +536,123 @@ ylabel(axIsarHrrp,'脉冲号');
 title(axIsarHrrp,sprintf('目标 %d   |   RCMC 对齐后 HRRP   |   先验 %.3f m，%.3f m/s', ...
     isarTarget,isarMotionTable.RangeM(isarTarget),isarMotionTable.VelocityMps(isarTarget)));
 
-figIsarImage = figure('Name','ISAR 成像与聚焦评估','NumberTitle','off','Color','w', ...
-    'Visible',isarVisible,'WindowStyle','normal','Position',[80 80 1240 790]);
-imageLayout = tiledlayout(figIsarImage,2,2,'TileSpacing','compact','Padding','compact');
-title(imageLayout,sprintf('目标 %d/%d   |   模式 %s   |   %s   |   距离微调 %+.3f m   |   相位 %s', ...
-    isarTarget,nTargets,benchMode,isarPriorSource,isarAppliedOffsetM, ...
-    isarRes.post.phaseReferenceMode(isarTarget)),'Interpreter','none');
-axIsarImage = nexttile(imageLayout);
-imagesc(axIsarImage,isarRangeM,isarCrossM,isarImageDb,[-45 0]);
-axis(axIsarImage,'xy');
-colormap(axIsarImage,turbo(256));
-imageBar = colorbar(axIsarImage);
-imageBar.Label.String = '相对幅度 (dB)';
-xlabel(axIsarImage,'距离偏移 (m)');
-ylabel(axIsarImage,'方位 (m)');
-title(axIsarImage,sprintf('熵 %.3f   |   2D PSLR %.2f dB   |   3 dB 能量比 %.3f', ...
-    isarQuality.entropy,isarQuality.pslr2dDb,isarQuality.energyRatio3dB));
-
-axIsarCut = nexttile(imageLayout);
-if isarQuality.valid
-    plot(axIsarCut,isarRangeM-isarQuality.peakRange,isarImageDb(isarQuality.peakRow,:), ...
-        isarCrossM-isarQuality.peakCrossRange,isarImageDb(:,isarQuality.peakColumn),'LineWidth',1.1);
-    yline(axIsarCut,-3,':k','-3 dB','HandleVisibility','off');
-    ylim(axIsarCut,[-65 2]);
-    legend(axIsarCut,{'距离向','方位向'},'Location','best');
-    grid(axIsarCut,'on');
-    xlabel(axIsarCut,'相对主峰偏移 (m)');
-    ylabel(axIsarCut,'相对幅度 (dB)');
+isarQuality = isarAssessDetail(plotTargets);
+isarHalfWidthM = double(plotRangeHalfWidthM);
+if isscalar(plotTargets)
+    nRows = 2;
+    nCols = 2;
+    imagePosition = [80 80 1240 790];
+    targetLabel = sprintf('%d/%d',isarTarget,nTargets);
 else
-    text(axIsarCut,0.5,0.5,'无有效图像峰值','HorizontalAlignment','center');
+    nCols = min(numel(plotTargets),5);
+    nRows = ceil(numel(plotTargets)/nCols);
+    imagePosition = [60 60 min(1600,320*nCols+120) min(900,360*nRows+120)];
+    targetLabel = strjoin("T"+plotTargets,', ');
+    if isempty(isarHalfWidthM), isarHalfWidthM = 3; end
 end
-title(axIsarCut,'过二维主峰的剖面');
+figIsarImage = figure('Name','ISAR 成像与聚焦评估','NumberTitle','off','Color','w', ...
+    'Visible',isarVisible,'WindowStyle','normal','Position',imagePosition);
+imageLayout = tiledlayout(figIsarImage,nRows,nCols,'TileSpacing','compact','Padding','compact');
+phaseLabel = strjoin(unique(isarRes.post.phaseReferenceMode(plotTargets),'stable'),'/');
+title(imageLayout,sprintf('目标 %s   |   模式 %s   |   %s   |   距离微调 %+.3f m   |   相位 %s', ...
+    targetLabel,benchMode,isarPriorSource,isarAppliedOffsetM,phaseLabel),'Interpreter','none');
 
-axIsarCompare = nexttile(imageLayout);
-yyaxis(axIsarCompare,'left');
-bar(axIsarCompare,isarMetricsTable.Target,isarMetricsTable.ImagePslr2dDb,0.6);
-ylabel(axIsarCompare,'2D PSLR (dB)');
-yyaxis(axIsarCompare,'right');
-plot(axIsarCompare,isarMetricsTable.Target,isarMetricsTable.ImageEntropy,'o-','LineWidth',1.5);
-ylabel(axIsarCompare,'图像熵');
-xlim(axIsarCompare,[0.5 nTargets+0.5]);
-xticks(axIsarCompare,1:nTargets);
-grid(axIsarCompare,'on');
-xlabel(axIsarCompare,'目标编号');
-title(axIsarCompare,'各目标聚焦质量');
+if isscalar(plotTargets)
+    isarCrossM = isarRes.post.crossAxisM{isarTarget};
+    isarImageDb = 20*log10(max(abs(isarRes.post.image{isarTarget}),1e-4));
+    axIsarImage = nexttile(imageLayout);
+    imagesc(axIsarImage,isarRangeM,isarCrossM,isarImageDb,[-45 0]);
+    axis(axIsarImage,'xy');
+    colormap(axIsarImage,turbo(256));
+    imageBar = colorbar(axIsarImage);
+    imageBar.Label.String = '相对幅度 (dB)';
+    xlabel(axIsarImage,'距离偏移 (m)');
+    ylabel(axIsarImage,'方位 (m)');
+    title(axIsarImage,sprintf('熵 %.3f   |   2D PSLR %.2f dB   |   3 dB 能量比 %.3f', ...
+        isarQuality.entropy,isarQuality.pslr2dDb,isarQuality.energyRatio3dB));
 
-axIsarRcmc = nexttile(imageLayout);
-yyaxis(axIsarRcmc,'left');
-plot(axIsarRcmc,priIndex,isarRes.post.rangeMigrationBins(isarTarget,:),'o-','MarkerSize',4);
-ylabel(axIsarRcmc,'RCMC 移位 (bin)');
-yyaxis(axIsarRcmc,'right');
-% 相关得分矩阵每行覆盖全部候选移位。取行峰值并按本脉冲和参考脉冲的包络范数归一化。
-isarScores = isarRes.post.rcmcCorrelationScore{isarTarget};
-profileNorm = vecnorm(isarRes.post.hrrfModelCrop{isarTarget},2,2);
-corrScale = profileNorm*profileNorm(1);
-corrScale(corrScale == 0) = NaN;
-isarCorrelation = max(isarScores,[],2)./corrScale;
-plot(axIsarRcmc,priIndex,isarCorrelation,'.-','MarkerSize',12);
-ylabel(axIsarRcmc,'归一化相关峰值');
-ylim(axIsarRcmc,[0 1.05]);
-xlim(axIsarRcmc,[1 isarPrep.Na]);
-grid(axIsarRcmc,'on');
-xlabel(axIsarRcmc,'脉冲号');
-title(axIsarRcmc,sprintf('目标 %d   |   参考脉冲 1   |   搜索半径 %d bin', ...
-    isarTarget,isarRes.sharedParameters.rcmcSearchRadiusBins));
+    axIsarCut = nexttile(imageLayout);
+    if isarQuality.valid
+        plot(axIsarCut,isarRangeM-isarQuality.peakRange,isarImageDb(isarQuality.peakRow,:), ...
+            isarCrossM-isarQuality.peakCrossRange,isarImageDb(:,isarQuality.peakColumn),'LineWidth',1.1);
+        yline(axIsarCut,-3,':k','-3 dB','HandleVisibility','off');
+        ylim(axIsarCut,[-65 2]);
+        legend(axIsarCut,{'距离向','方位向'},'Location','best');
+        grid(axIsarCut,'on');
+        xlabel(axIsarCut,'相对主峰偏移 (m)');
+        ylabel(axIsarCut,'相对幅度 (dB)');
+    else
+        text(axIsarCut,0.5,0.5,'无有效图像峰值','HorizontalAlignment','center');
+    end
+    title(axIsarCut,'过二维主峰的剖面');
+
+    axIsarCompare = nexttile(imageLayout);
+    yyaxis(axIsarCompare,'left');
+    bar(axIsarCompare,isarMetricsTable.Target,isarMetricsTable.ImagePslr2dDb,0.6);
+    ylabel(axIsarCompare,'2D PSLR (dB)');
+    yyaxis(axIsarCompare,'right');
+    plot(axIsarCompare,isarMetricsTable.Target,isarMetricsTable.ImageEntropy,'o-','LineWidth',1.5);
+    ylabel(axIsarCompare,'图像熵');
+    xlim(axIsarCompare,[0.5 nTargets+0.5]);
+    xticks(axIsarCompare,1:nTargets);
+    grid(axIsarCompare,'on');
+    xlabel(axIsarCompare,'目标编号');
+    title(axIsarCompare,'各目标聚焦质量');
+
+    axIsarRcmc = nexttile(imageLayout);
+    yyaxis(axIsarRcmc,'left');
+    plot(axIsarRcmc,priIndex,isarRes.post.rangeMigrationBins(isarTarget,:),'o-','MarkerSize',4);
+    ylabel(axIsarRcmc,'RCMC 移位 (bin)');
+    yyaxis(axIsarRcmc,'right');
+    % 相关得分矩阵每行覆盖全部候选移位。取行峰值并按本脉冲和参考脉冲的包络范数归一化。
+    isarScores = isarRes.post.rcmcCorrelationScore{isarTarget};
+    profileNorm = vecnorm(isarRes.post.hrrfModelCrop{isarTarget},2,2);
+    corrScale = profileNorm*profileNorm(1);
+    corrScale(corrScale == 0) = NaN;
+    isarCorrelation = max(isarScores,[],2)./corrScale;
+    plot(axIsarRcmc,priIndex,isarCorrelation,'.-','MarkerSize',12);
+    ylabel(axIsarRcmc,'归一化相关峰值');
+    ylim(axIsarRcmc,[0 1.05]);
+    xlim(axIsarRcmc,[1 isarPrep.Na]);
+    grid(axIsarRcmc,'on');
+    xlabel(axIsarRcmc,'脉冲号');
+    title(axIsarRcmc,sprintf('目标 %d   |   参考脉冲 1   |   搜索半径 %d bin', ...
+        isarTarget,isarRes.sharedParameters.rcmcSearchRadiusBins));
+else
+    axIsarImage = gobjects(1,numel(plotTargets));
+    tileTitles = strings(size(plotTargets));
+    for plotIdx = 1:numel(plotTargets)
+        axIsarImage(plotIdx) = nexttile(imageLayout);
+        tileQuality = isarQuality(plotIdx);
+        if tileQuality.valid
+            tileTitles(plotIdx) = sprintf('T%d | 熵 %.2f | PSLR %.1f dB', ...
+                plotTargets(plotIdx),tileQuality.entropy,tileQuality.pslr2dDb);
+        else
+            tileTitles(plotIdx) = sprintf('T%d | 无效',plotTargets(plotIdx));
+        end
+    end
+    % 成像已在方位维做过 fftshift，直接按各目标的物理坐标绘制。
+    plotting.draw_isar_img(isarRes.post.image(plotTargets),isarRes.post.rangeAxisM(plotTargets), ...
+        isarRes.post.crossAxisM(plotTargets),'Axes',axIsarImage,'ApplyFftshiftDim1',false, ...
+        'CLimDb',[-45 0],'Colormap',turbo(256),'Titles',tileTitles,'ShowColorbar',false, ...
+        'XLabel','距离偏移 (m)','YLabel','方位 (m)');
+    imageBar = colorbar(axIsarImage(end));
+    imageBar.Layout.Tile = 'east';
+    imageBar.Label.String = '相对幅度 (dB)';
+end
+
+% 只缩放二维像。单目标全轴沿用 imagesc 的默认边界，网格中无效目标保留完整距离轴。
+for plotIdx = 1:numel(plotTargets)
+    tileRangeM = isarRes.post.rangeAxisM{plotTargets(plotIdx)};
+    if isarQuality(plotIdx).valid && ~isempty(isarHalfWidthM) && isfinite(isarHalfWidthM)
+        peakRangeM = isarQuality(plotIdx).peakRange;
+        tileHalfWidthM = max(isarHalfWidthM,eps(peakRangeM)); % 避免极小半宽舍入后两端重合
+        xlim(axIsarImage(plotIdx),[max(tileRangeM(1),peakRangeM-tileHalfWidthM) ...
+            min(tileRangeM(end),peakRangeM+tileHalfWidthM)]);
+    elseif ~isscalar(plotTargets)
+        xlim(axIsarImage(plotIdx),[tileRangeM(1) tileRangeM(end)]);
+    end
+end
 
 % 任一产物已存在时，四份结果一起放到新的时间戳子目录。原始 MAT 只在第 2 节保存。
 inspectSaveDir = inspectFrameDir;

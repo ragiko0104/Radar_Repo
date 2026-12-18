@@ -298,12 +298,14 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag hrrp) -replace '^SESSION=', ''
 .\bench\exp.ps1 arm -Session $s
 .\bench\exp.ps1 dds -Session $s
 .\bench\exp.ps1 awg -Waveform zxt4 -Session $s
-.\bench\exp.ps1 dryrun -MaxFrames 3 -Session $s
-.\bench\exp.ps1 capture start -MaxCpiFrames 20 -Session $s
+.\bench\exp.ps1 dryrun -MaxFrames 3 -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s
+.\bench\exp.ps1 capture start -MaxCpiFrames 20 -DtSec 0.0012 -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s
 .\bench\exp.ps1 capture wait -WithUxr -WithIla -AutoStop -Session $s
 .\bench\exp.ps1 eval-single -Waveform zxt4 -Session $s
 .\bench\exp.ps1 eval-latency -Session $s
 ```
+
+`zxt4` 复合波形的 RV 段与间隙共占 `1.2 ms`，ISAR 首脉冲从 `t = 1.2 ms` 开始。单帧联调时，在 `capture start` 中传入 `-DtSec 0.0012`，中继将 `.3` 在 `t = 0` 测得的距离前推 `v × 1.2 ms`，供 `.1` 和 `.2` 使用，避免拍频整体偏高。暂不用自测校准文件时，两条命令均可去掉 `-CalibrationJson` 及其路径，沿用默认偏移或显式指定 `-RangeOffsetM`、`-LoOffsetUs`。
 
 `capture wait` 自动读取上一行 `capture start` 设置的 `-MaxCpiFrames`，如需分步观察，仍可随时用 `capture status` 查看进度、`capture stop` 手动停采。
 
@@ -313,10 +315,11 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag hrrp) -replace '^SESSION=', ''
 
 [`code/hil_isar_live_debug.m`](../code/hil_isar_live_debug.m)
 
-闭环中继开始下发表后，用 UXR CH1 观察去斜拍频。默认由 CH2 下降沿 0.4 V 触发，按 **200 MSa/s 采集 33.3 ms**（666 万点），覆盖 1.2 ms RV、32 ms ISAR 和 0.1 ms 余量。
+闭环中继开始下发表后，用 UXR CH1 观察去斜拍频。默认由 CH2 下降沿 0.4 V 触发，按 **200 MSa/s 采集 33.3 ms**（666 万点），覆盖 1.2 ms 的 RV 段与间隙、32 ms ISAR 和 0.1 ms 余量。
 
 - `sessionDir` 填联调会话绝对路径或 `results` 下短名。`captureSource='live'` 实采并默认保存 MAT，`'file'` 读取会话内最新 CH1 MAT（可用 `captureMatPath` 指定），`'workspace'` 复用工作区的 `dsoCapture`。
 - `motionSource='auto'` 依次尝试 `'manifest'`（`frame_manifest.jsonl` 下发值）、`'rv_csv'`（`rv_frames.csv` 实测值）和 `'truth'`（场景真值）。可显式指定来源，用 `motionFrameIndex` 选对应帧，默认 `'last'`。清单已含中继距偏，勿用 `motionRangeOffsetM` 再补一次。
+- `plotTargetIndex` 可取标量（默认 `1`）、向量（`1:10`、`[1 3 5]`）或 `'all'`。多目标时按网格绘制各目标的二维 ISAR 图。`plotRangeHalfWidthM=[]` 时，单目标显示完整距离轴，多目标按各自主峰 `±3 m` 放大。设为 `Inf` 显示全轴，正标量指定半宽（米）。只调显示参数时，重跑第 4 节即可。
 
 **桌面 MATLAB**　按 `Ctrl+Enter` 依次运行第 1–4 节，只有第 2 节的 `'live'` 分支连接示波器。选中 `rcmcRadiusBins`、`phaseCompMode` 或 `motionRangeOffsetM` 的新赋值按 `F9`，**只重跑第 3、4 节**即可在同一帧上比较 HRRP、ISAR 图像与逐目标指标。
 
@@ -327,6 +330,24 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag hrrp) -replace '^SESSION=', ''
 ```
 
 结果写入会话的 `uxr\isar_debug\<时间戳>`，包括 `isar_raw_hrrp.png`、`isar_image_eval.png`、`isar_metrics.csv` 和 `isar_motion_prior.csv`。
+
+#### MATLAB 评估上位机 HRRP-UDP 矩阵（特显点补偿与 ISAR 成像）
+
+[`code/hil_hrrp_udp_eval.m`](../code/hil_hrrp_udp_eval.m) 读取上位机保存的完整 CPI 帧（`32×1024×N`，脉冲×距离单元×目标），逐目标补偿相位、成像并评估聚焦质量。
+
+- `sessionDir` 填会话绝对路径或 `results` 下短名。`binFile` 可直接指定 `.bin` 文件，留空时按 `binFrameIndex` 从会话的 `cpi_*.bin` 中选帧。默认 `'last'` 取最新完整帧，正整数按写入时间从早到晚计数，从 1 开始。
+- 默认用 `phaseCompMode='VARIANCE_UNIT'` 做特显点补偿，设为 `'NONE'` 可对比未补偿结果。特显点判据门限 `phaseThreshold` 默认 `0.12`，方位窗 `windowType` 默认 `'NO'`（不加窗）。
+- `plotTargetIndex` 可取 `1`、`1:10`、`[1 3 5]` 或 `'all'`。`plotRangeHalfWidthM=[]` 时单目标显示全轴，多目标网格按各自主峰 `±3 m` 放大。`Inf` 显示全轴，正标量指定半宽（米）。缩放仅作用于二维 ISAR 图。
+
+**桌面 MATLAB**　脚本沿用工作区变量，从直采脚本切换时建议使用新工作区。设置 `sessionDir` 后按 `Ctrl+Enter` 逐节运行第 1–4 节。选中新赋值按 `F9`，同帧改补偿或窗函数只重跑第 3、4 节，仅改显示只重跑第 4 节。
+
+**SSH 无头导出**　在工程根目录沿用本轮会话 `$s`。下例适用于 10 目标帧，目标数不足 10 时改用 `plotTargetIndex='all'`。
+
+```powershell
+& 'M:\Software\Matlab2026b\bin\matlab.exe' -batch "sessionDir='$s'; plotTargetIndex=1:10; figVisible='off'; enableSaveOutputs=true; run('$PWD\code\hil_hrrp_udp_eval.m')"
+```
+
+脚本默认不保存结果。上例将结果写入会话的 `hrrp_eval\<时间戳>`，包括 `hrrp_profile.png`、`hrrp_isar_eval.png` 和全帧逐目标指标 `hrrp_isar_metrics.csv`。
 
 ### 时延结果怎么读
 

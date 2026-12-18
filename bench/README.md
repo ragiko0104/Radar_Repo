@@ -218,12 +218,14 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 .\bench\exp.ps1 arm
 .\bench\exp.ps1 dds
 .\bench\exp.ps1 awg -Waveform zxt4
-.\bench\exp.ps1 dryrun -MaxFrames 3
-.\bench\exp.ps1 capture start -MaxCpiFrames 20
+.\bench\exp.ps1 dryrun -MaxFrames 3 -CalibrationJson .\bench\profiles\selftest_calibration.json
+.\bench\exp.ps1 capture start -MaxCpiFrames 20 -DtSec 0.0012 -CalibrationJson .\bench\profiles\selftest_calibration.json
 .\bench\exp.ps1 capture wait -WithUxr -WithIla -AutoStop
 .\bench\exp.ps1 eval-single
 .\bench\exp.ps1 eval-latency
 ```
+
+`zxt4` 复合波形的 RV 段与间隙共占 `1.2 ms`，ISAR 首脉冲从 `t = 1.2 ms` 开始。单帧联调时，在 `capture start` 中传入 `-DtSec 0.0012`，中继将 `.3` 在 `t = 0` 测得的距离前推 `v × 1.2 ms`，供 `.1` 和 `.2` 使用，避免拍频整体偏高。暂不用自测校准文件时，两条命令均可去掉 `-CalibrationJson` 及其路径，沿用默认偏移或显式指定 `-RangeOffsetM`、`-LoOffsetUs`。
 
 `capture wait` 从本会话的 `logs\capture_meta.json` 读取 `capture start` 设置的 `-MaxCpiFrames`。启动时未限帧或需覆盖目标时，在 `wait` 上指定正整数 `-MaxCpiFrames`。默认最多等 180 秒，可用 `-WaitTimeoutSec` 调整。
 
@@ -232,6 +234,10 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 `uxr -Process none` 保留原采集速度，`rv` 处理 CH3，`isar` 处理 CH1，`both` 处理所选通道。`uxr\uxr_*.json` 记录 `processing.rv`、`processing.isar`。逐目标查看图像质量和 NCC，脚本不设统一 NCC 分值门槛。
 
 **手动复核拍频与成像**　打开 [`code/hil_isar_live_debug.m`](../code/hil_isar_live_debug.m)，设置 `sessionDir`。默认 CH1 以 200 MSa/s 实采 33.3 ms，覆盖 32 ms 拍频。可用 `captureSource='file'` 回放 MAT 或 `'workspace'` 复用 `dsoCapture`。`motionSource='auto'` 依次尝试 `manifest`、`rv_csv`、`truth`。改 `rcmcRadiusBins`、`phaseCompMode`、`motionRangeOffsetM` 后只重跑第 3、4 节，比较同帧结果。
+
+`plotTargetIndex` 可取标量（默认 `1`）、向量（`1:10`、`[1 3 5]`）或 `'all'`。多目标时按网格绘制各目标的二维 ISAR 图。`plotRangeHalfWidthM=[]` 时，单目标显示完整距离轴，多目标按各自主峰 `±3 m` 放大。设为 `Inf` 显示全轴，正标量指定半宽（米）。只调显示参数时，重跑第 4 节即可。
+
+**评估上位机 HRRP-UDP 矩阵**　[`code/hil_hrrp_udp_eval.m`](../code/hil_hrrp_udp_eval.m) 默认读取 `sessionDir` 下最新完整的 `cpi_*.bin`，也可用 `binFile` 指定文件。默认以 `phaseCompMode='VARIANCE_UNIT'` 做特显点补偿和 ISAR 成像，可改为 `'NONE'` 对比。桌面按 `Ctrl+Enter` 逐节运行，SSH `-batch` 设 `figVisible='off'`、`enableSaveOutputs=true`，将两张 PNG 和逐目标 CSV 导出到会话的 `hrrp_eval\<时间戳>`。
 
 `lo-eval` 默认使用 **UXR CH4**。改采其他通道时，在 `lo-eval` 或 `run-preset -Preset selftest_dds` 中传 `-Channel 1..4`（如 `-Channel 1`），同步调整接线。`lo_eval_*.json` 的 `channel` 记录所选通道。
 
