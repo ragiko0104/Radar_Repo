@@ -278,7 +278,7 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 
 上例同时为验包和采集换算偏移，见第 4 节。已有自测报告须满足 `passed=true`。未指定目录或自动校准时只有原始测量文件，按提示人工确认。若只需核对前置报告，单独传 `-CountSelfTestSession` 和 `-DdsSelfTestSession`。
 
-`-SkipPrereqCheck` 显式跳过前置检查。需要重烧两块接收板时加 `-ColdBoot`。桌面可加 `-ShowGui` 观摩实时 ISAR，SSH 保持默认无头模式。
+`-SkipPrereqCheck` 显式跳过前置检查。需要重烧两块接收板时加 `-ColdBoot`。仅在服务器远程桌面内直接打开的 PowerShell 中加 `-ShowGui`，SSH 保持默认无头模式。预设需保留 BIN，长时间观摩请按第 3.3 节单独运行 `capture start -ShowGui -NoSaveBin -MaxCpiFrames 0`。
 
 分步时先按前两项判据核验。接收器采满 20 个完整 CPI 后，保持中继运行至 CH1 处理和 ILA 导出完成。
 
@@ -672,15 +672,34 @@ Get-NetNeighbor -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '192.168
 
 **改完直接看 ISAR**　三机箱持续回放时无需重跑 `init`、`arm`、`dds`、`awg`。保持 `relay` 持续下发参数，`.2` 上位机模式的 4 级 FIFO 为空会忽略触发。
 
-- **桌面**　按第 7 节用 `capture start -ShowGui -MaxCpiFrames 0` 持续接收，另开终端调 `fft-scale`。下一个完整 CPI 到达时窗口刷新（帧周期约 33 ms）。
-- **SSH**　保留本会话 `capture start` 启动的 `relay`，只停 `receiver` 释放 UDP 12001。选 `[G]`（默认 3 帧并存 PNG，后端默认 `auto`）或执行下方第二行。默认 10 目标连续来帧时，OpenCL 快采 3 帧预计不到 1 秒。终端显示最后完整 CPI 的逐目标指标，PNG 和 `viewer.log` 存入 `$s\fft_scale_snap_<yyyyMMdd_HHmmssfff>_<8位随机串>`。
+**桌面实时刷新**　长时间观摩用下列命令启动采集。另开终端，把 `$s` 设为同一会话的绝对路径，再用 `fft-scale` 调参。新值从下一个 CPI 生效，窗口随完整帧刷新（帧周期约 33 ms）。此时 viewer 占用 UDP 12001，勿同时快采。
+
+**必须在服务器远程桌面内直接打开的 PowerShell 窗口中运行 `-ShowGui`。不要在 VS Code Remote-SSH 终端里启动，Windows Session 0 隔离会使 GUI 窗口不可见。不加 `-NoSaveBin` 时，viewer 默认保存 BIN，约按 78 MB/s（4.7 GB/min）持续写盘，容易占满存储。**
 
 ```powershell
-.\bench\exp.ps1 capture stop -Service receiver -Session $s
-.\bench\exp.ps1 fft-scale -GrabFrames 3 -SavePng -ComputeBackend opencl -Session $s
+.\bench\exp.ps1 capture start -ShowGui -NoSaveBin -MaxCpiFrames 0 -Session $s
 ```
 
-同一向导中 `[G]` 后选 `[M]`，或在快采行追加 `-RunMatlabEval`，可对快照做 MATLAB 16 列精评。单用 `-RunMatlabEval` 取会话根目录最新完整 CPI。手工启动的中继不在受管进程列表中，确认外部已持续下发参数时可加 `-AllowWithoutRelay` 直收。
+`-NoSaveBin` 仅适用于 `capture start` 的默认 `-Receiver viewer` 和 `fft-scale` 快采。它向 viewer 传 `--no-save-bin`，仍会写日志，可用 `-SavePng` 另存图像。`run-preset` 不接受 `-NoSaveBin`。
+
+`capture wait` 和 `complete_cpi` 按落盘的 `cpi_*.bin` 计数。无 BIN 时看窗口或接收器日志中的 `ISAR_TIMING`，观摩结束用 `capture stop -Session $s` 停采。
+
+**SSH 无头快采**　在终端 1 启动本轮采集。默认 viewer 保存 1 个完整 CPI 后自动退出，停止写 BIN 并释放 UDP 12001。**此时不要执行 `capture stop`，调参期间保持 `relay` 运行。**
+
+```powershell
+.\bench\exp.ps1 capture start -MaxCpiFrames 1 -Session $s
+```
+
+若本会话已在持续采集，跳过启动命令，只用 `.\bench\exp.ps1 capture stop -Service receiver -Session $s` 释放端口。终端 2 将 `$s` 设为同一会话路径，任选一行。用第一行启动向导，按 `[G]` 快采（1–1000 帧，默认 3 帧并存 PNG），第二行直接快采 3 帧，也可把快采参数追加到调参命令末尾。
+
+```powershell
+.\bench\exp.ps1 fft-scale -Interactive -NoSaveBin -ComputeBackend opencl -Session $s
+.\bench\exp.ps1 fft-scale -GrabFrames 3 -NoSaveBin -SavePng -ComputeBackend opencl -Session $s
+```
+
+以上两例仅查看 OpenCL 指标和所选 PNG，不保存快照 `.bin`。终端显示最后一个完整 CPI 的逐目标信噪比、熵等指标，`viewer.log` 和 PNG 存入 `$s\fft_scale_snap_<yyyyMMdd_HHmmssfff>_<8位随机串>`。连续来帧时，默认 10 目标快采 3 帧预计不到 1 秒。省略 `-ComputeBackend opencl` 时默认 `auto`，可回退 CPU。完成全部调参和快采后用 `.\bench\exp.ps1 capture stop -Session $s` 停采。
+
+**MATLAB 16 列精评**　需保留快照 BIN。去掉 `-NoSaveBin` 后，在向导中按 `[G]` 再按 `[M]`，或给 `-GrabFrames` 命令加 `-RunMatlabEval`。非交互模式下 `-NoSaveBin` 需要正数 `-GrabFrames`，不能同时加 `-RunMatlabEval`。单用 `-RunMatlabEval` 取会话根目录最新完整 CPI，不搜索快照子目录。手工启动的中继不在受管进程列表中，确认外部已持续下发参数时可加 `-AllowWithoutRelay` 直收。
 
 **手工 Vivado 参考**　`repo/script/hrrp_board_arm.tcl` 负责初始化，`hrrp_fft_scale.tcl` 复用同目录的 arm 脚本，在线只操作 `u_isar_vio` 的缩放与状态。两份脚本须一起部署。
 
@@ -790,7 +809,7 @@ fprintf('DDS_COLDBOOT_CONFIG_PASS\n');
 
 M8195A Option 002 单段内存 `2 GSa`（`64 GSa/s` 下 `33.554 ms`，恰好容纳 1 帧完整 `33.200 ms = 1.2 ms RV + 32 ms ISAR`）。以下三种场景均可直接在远端 PowerShell 通过 `& $MATLAB -batch` 无头执行。
 
-需要在线观摩时，在 AWG 播放并通过第 6 节验包后，从服务器桌面按第 7 节使用 `capture start -ShowGui` 实时刷新 ISAR 窗口。SSH 采集保留默认 `--no-gui`。
+AWG 播放并通过第 6 节验包后，若需长时间观摩，请按第 7 节在服务器远程桌面内直接打开 PowerShell，运行 `capture start -ShowGui -NoSaveBin -MaxCpiFrames 0`。SSH 采集保留默认 `--no-gui`。
 
 ### 5.1 单帧 10 目标四散射点锥体（ZXT4）
 
@@ -926,13 +945,15 @@ $smokeDir = Join-Path $env:SESSION ("net_smoke_{0:yyyyMMdd_HHmmssfff}" -f (Get-D
 
 ### 可选 · 桌面实时刷新 ISAR 窗口
 
-以下单帧命令会同时启动接收器与中继，**与下方双窗口方案任选其一**。在 RV 工程根目录运行，沿用第 4 节的自测会话。验收及示波器采集结束后执行 `.\bench\exp.ps1 capture stop -Session $env:SESSION`。
+以下单帧观摩命令同时启动接收器与中继，**与下方双窗口方案任选其一**。在 RV 工程根目录运行，沿用第 4 节的自测会话。观摩及示波器采集结束后执行 `.\bench\exp.ps1 capture stop -Session $env:SESSION`。
+
+**必须在服务器远程桌面内直接打开的 PowerShell 窗口中运行 `-ShowGui`。不要在 VS Code Remote-SSH 终端里启动，Windows Session 0 隔离会使 GUI 窗口不可见。不加 `-NoSaveBin` 时，viewer 默认保存 BIN，约按 78 MB/s（4.7 GB/min）持续写盘，容易占满存储。**
 
 ```powershell
-.\bench\exp.ps1 capture start -Session $env:SESSION -Mode $HRRP_MODE -Receiver viewer -ShowGui -CalibrationJson .\bench\profiles\selftest_calibration.json
+.\bench\exp.ps1 capture start -Session $env:SESSION -Mode $HRRP_MODE -Receiver viewer -ShowGui -NoSaveBin -MaxCpiFrames 0 -CalibrationJson .\bench\profiles\selftest_calibration.json
 ```
 
-第 4 节列出的四种 `run-preset` 也支持 `-ShowGui`。仅限 viewer，不能与 `-Receiver udp` 或 `-NoIsarRender` 同用。SSH 下省略 `-ShowGui`，脚本默认传 `--no-gui`，仍会成像，可加 `-SavePng` 存图。
+上例不保存 `cpi_*.bin`。如需第 9 节离线评估，去掉 `-NoSaveBin` 并将 `-MaxCpiFrames` 设为所需帧数（如 `20`）。第 4 节列出的四种 `run-preset` 也支持 `-ShowGui`，均保留 BIN。`-ShowGui` 仅限 viewer，不能与 `-Receiver udp` 或 `-NoIsarRender` 同用。SSH 保留默认 `--no-gui`，仍会成像，可加 `-SavePng` 存图。
 
 ### 窗口 1：启动 HRRP 10GbE 无头接收与落盘（端口 `12001`）
 

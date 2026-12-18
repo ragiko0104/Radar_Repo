@@ -632,7 +632,7 @@ function Test-ImageAndFftPreviews {
     Assert-Rejected { & $cli arm -Image dly_d3 -RcmcRadius 80 -DryRun } 'RcmcRadius'
     Assert-Rejected { & $cli arm -Image 6us_d1 -RangeFftScale 4096 -DryRun } 'range'
     Assert-Rejected { & $cli arm -RcmcFftScale +1 -DryRun } 'CurrentValue'
-    Assert-Preview help fft-scale @{} @('-Interactive','-WatchMs','-GrabFrames','-RunMatlabEval','-FailOnOverflow')
+    Assert-Preview help fft-scale @{} @('-Interactive','-WatchMs','-GrabFrames','-RunMatlabEval','-FailOnOverflow','-NoSaveBin')
     Assert-Preview fft-scale '' @{Image='6us_d1'; RangeFftScale='2730'; RcmcFftScale='1'; RcmcIfftScale='0x2aa'
         ClearOverflow=$true; WatchMs=60000; CheckIla=$true; FailOnOverflow=$true} @(
         '-range_fft_scale 0xaaa -rcmc_fft_scale 0x001 -rcmc_ifft_scale 0x2aa','-clear_overflow','-watch_ms 60000',
@@ -642,7 +642,12 @@ function Test-ImageAndFftPreviews {
         RunMatlabEval=$true} @('Check UDP ports 12001','fft_scale_snap_','hrrp_realtime_isar_viewer.py','--bind 192.168.10.100',
         '--port 12001 --peer 192.168.10.2 --board 2 --output','--no-gui --max-frames 1000 --save-png',
         '--phase-comp none --compute-backend opencl','matlab.exe -batch','MATLAB_RESEARCH_LIB_ROOT','startup_project.m',
-        "plotTargetIndex='all'; figVisible='off'; enableSaveOutputs=true;",'code\hil_hrrp_udp_eval.m') @('vivado.bat')
+        "plotTargetIndex='all'; figVisible='off'; enableSaveOutputs=true;",'code\hil_hrrp_udp_eval.m') @('vivado.bat','--no-save-bin')
+    Assert-Preview fft-scale '' @{GrabFrames=3; NoSaveBin=$true; SavePng=$true; AllowWithoutRelay=$true} @(
+        'hrrp_realtime_isar_viewer.py','--no-gui --max-frames 3 --no-save-bin --save-png') @('hil_hrrp_udp_eval.m')
+    Assert-Rejected { & $cli fft-scale -GrabFrames 3 -NoSaveBin -RunMatlabEval -DryRun } 'NoSaveBin.*RunMatlabEval'
+    Assert-Rejected { & $cli fft-scale -NoSaveBin -StatusOnly -DryRun } 'NoSaveBin.*GrabFrames'
+    Assert-Rejected { & $cli fft-scale -NoSaveBin -GrabFrames 0 -DryRun } 'NoSaveBin.*GrabFrames'
     Assert-Preview fft-scale '' @{RunMatlabEval=$true; GrabFrames=0; Session="$preview\O'Brien"} @(
         "sessionDir='$preview\O''Brien'",'hil_hrrp_udp_eval.m') @('viewer.py','fft_scale_snap_')
     foreach ($option in 'RangeFftScale','RcmcFftScale','RcmcIfftScale','ClearOverflow') {
@@ -745,14 +750,17 @@ setlocal
 if "%~1"=="-batch" goto matlab
 if "%~1"=="-mode" goto vivado
 if not "%~nx1"=="hrrp_realtime_isar_viewer.py" exit /b 10
+set "saveBin=1"
 :viewer
 if "%~1"=="" exit /b 11
 if "%~1"=="--output" set "dest=%~2"
+if "%~1"=="--no-save-bin" set "saveBin="
 if "%~1"=="--save-png" echo PNG>"%dest%\cpi_42.png"
 if "%~1"=="--compute-backend" goto summary
 shift
 goto viewer
 :summary
+if defined saveBin echo BIN>"%dest%\cpi_42.bin"
 echo ISAR cpi=42 target=0 peak_power=53.25 snr_db=8.5 entropy=0.1 dominant_bin=7 min_norm_var=2e-3 phase_valid=1
 echo ISAR_TIMING cpi=42 targets=1 backend=opencl phase_comp=dominant read_ms=0 compute_ms=1.75 plot_ms=2
 exit /b 0
@@ -848,6 +856,14 @@ echo HRRP_FFT_SCALE_PASS
     Assert-Result (!$answers.Count -and $trace -match 'VIVADO_STUB .*6us.ltx -rcmc_fft_scale 0x001' -and
         [regex]::Matches($trace,'VIVADO_STUB .*-clear_overflow -watch_ms 250').Count -eq 2 -and
         $trace -match '--max-frames 3 --save-png' -and $trace -match 'MATLAB_STUB .*fft_scale_snap_.*plotTargetIndex=\[1 3\]') 'automatic wizard W/C/G/M'
+    foreach ($answer in 'M','Q') { $answers.Enqueue($answer) }
+    $trace = & $cli fft-scale @common -Image 6us_d1 -Interactive 3>&1 6>&1 | Out-String -Width 8192
+    Assert-Result (!$answers.Count -and $trace.Contains('cpi_*.bin') -and $trace -notmatch 'MATLAB_STUB') 'wizard M skips empty session'
+    foreach ($answer in 'G','','','M','Q') { $answers.Enqueue($answer) }
+    $trace = & $cli fft-scale @common -Image 6us_d1 -NoSaveBin 3>&1 6>&1 | Out-String -Width 8192
+    Assert-Result (!$answers.Count -and $trace -match '--max-frames 3 --no-save-bin --save-png' -and
+        $trace -match 'CPI=42\s+backend=opencl' -and $trace -match 'PNG .*cpi_42.png') 'wizard G keeps metrics and PNG without BIN'
+    Assert-Result ($trace -match '\.bin.*-NoSaveBin' -and $trace -notmatch 'MATLAB_STUB') 'wizard M skips unsaved snapshot'
     foreach ($answer in '','C','W','','','','W','-1','','','Q') { $answers.Enqueue($answer) }
     $trace = & $cli fft-scale @common -Interactive 6>&1 | Out-String -Width 8192
     Assert-Result (!$answers.Count -and [regex]::Matches($trace,'VIVADO_STUB .*dly_d3.*-status_only -check_ila').Count -eq 2 -and
@@ -920,7 +936,7 @@ try {
         Assert-Preview capture start @{Mode=$name; SavePng=$true; MaxRvFrames=5; MaxCpiFrames=4} @(
             'hrrp_realtime_isar_viewer.py','--no-gui --save-png --max-frames 4','--port 12001',
             '--rv-port 12002','--lo-local-port 12000',"--lo-mode $lo",'--lo-sync-status','--lo-ack-timeout-ms 200',
-            '--range-offset-m -90 --lo-offset-us -0.095','--dt-sec 0 --max-frames 5') @('--dry-run')
+            '--range-offset-m -90 --lo-offset-us -0.095','--dt-sec 0 --max-frames 5') @('--dry-run','--no-save-bin')
         Assert-Preview eval-single '' @{Mode=$name; NoPlots=$true; Waveform='rcs10'; PhaseComp='model_ca'} @(
             'bench_eval_single_frame',$track,$crop,('"rcmcRadius":'+$radius),'"noPlots":true','"phaseComp":"model_ca"')
     }
@@ -933,7 +949,7 @@ try {
     $calibrationExample = '-CalibrationJson .\bench\profiles\selftest_calibration.json'
     Assert-Preview help dryrun @{} @($calibrationExample,'-AutoCalibrate','-CountSelfTestSession','-DdsSelfTestSession')
     Assert-Preview help capture @{} @($calibrationExample,'-NoIsarRender','-ComputeBackend','-ViewerPhaseComp','-CyclicPlayback','-AutoCalibrate','-ShowGui',
-        'capture wait -WithUxr -WithIla -AutoStop')
+        'capture wait -WithUxr -WithIla -AutoStop','-ShowGui -NoSaveBin -MaxCpiFrames 0','--no-save-bin','Session 0')
     Assert-Preview help run-preset @{} @($calibrationExample,'single_zxt4','single_rcs10','multiframe','-ColdBoot','-AutoCalibrate','-ShowGui')
     Assert-Preview init '' @{Tag='trial'} @('SESSION=','_trial')
     # A new powershell.exe -File binds script parameter defaults before PSScriptRoot is set.
@@ -949,6 +965,10 @@ try {
     Assert-Preview arm '' @{StatusOnly=$true} @('-status_only','-ltx','read-only VIO') @('-program','-local_ip','-run_enable','-rcmc_radius','Get-NetNeighbor')
     Assert-Preview bias start @{} @('start --port COM13 --baud 9600')
     Assert-Preview bias '' @{Action='stop'} @('stop --port COM13 --baud 9600')
+    Assert-Preview capture start @{ShowGui=$true; NoSaveBin=$true; MaxCpiFrames=0} @(
+        'hrrp_realtime_isar_viewer.py','--no-save-bin --phase-comp') @('--no-gui','--max-frames')
+    Assert-Rejected { & $cli capture start -Receiver udp -NoSaveBin -DryRun } 'NoSaveBin requires -Receiver viewer'
+    Assert-Rejected { & $cli run-preset -Preset single_zxt4 -NoSaveBin -DryRun } 'Invalid option -NoSaveBin for run-preset'
     Assert-Preview capture start @{Receiver='udp'; UseSchedule=$true} @('hrrp_udp_receive.py','--epoch-schedule','epoch_schedule.json') @('--dt-sec','--no-gui')
     Assert-Preview capture status @{} @('Get-BenchCaptureStats')
     Assert-Preview capture logs @{Service='relay'; Stream='stderr'; Follow=$true} @('stderr.log','-Tail 50','Wait=True')

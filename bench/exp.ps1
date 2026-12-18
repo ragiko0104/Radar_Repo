@@ -40,7 +40,7 @@ param(
     [switch]$ShowGui, [switch]$NoIsarRender, [ValidateSet('dominant','none')][string]$ViewerPhaseComp = 'dominant',
     [ValidateSet('auto','opencl','cpu')][string]$ComputeBackend = 'auto',
     [ValidateRange(0,2147483647)][int]$MaxCpiFrames = 0,
-    [ValidateRange(0,2147483647)][int]$MaxRvFrames = 0, [switch]$SavePng,
+    [ValidateRange(0,2147483647)][int]$MaxRvFrames = 0, [switch]$SavePng, [switch]$NoSaveBin,
     [ValidateSet('receiver','relay','awg','all')][string]$Service = 'all',
     [ValidateSet('stdout','stderr')][string]$Stream = 'stdout',
     [ValidateRange(1,2147483647)][int]$Tail = 50, [switch]$Follow,
@@ -106,6 +106,9 @@ selftest_dds 默认检查 AWG 和 UXR，-SkipAwg 仅检查 UXR。
 十六进制可带 0x，纯数字为十进制。+N/-N 根据当前值增减总右移位数。清零也会清除共享触发及主机状态。
 .\exp.ps1 fft-scale -GrabFrames 3 -SavePng -ComputeBackend opencl -ViewerPhaseComp dominant -RunMatlabEval
 快采需释放 UDP 12001 并保持 relay 运行。-AllowWithoutRelay 可强制直收。单用 -RunMatlabEval 评估当前会话最新完整 CPI。
+SSH 可先用 capture start -MaxCpiFrames 1，接收器退出后保留 relay。快采始终无头，实时窗口须在服务器远程桌面 PowerShell 用 capture start -ShowGui 启动。
+.\exp.ps1 fft-scale -GrabFrames 3 -NoSaveBin -SavePng -ComputeBackend opencl
+-NoSaveBin 仅用于 -GrabFrames 或向导 [G]，保留成像指标和可选 PNG。快照不存 BIN 时无法用 [M] 或 -RunMatlabEval 精评该快照。
 @dds 先暂停 AWG B12 外触发，再配置 .1 标定与周期。
 .\exp.ps1 dds -SilenceMs 1.2 -Subframes 32 [-ModelFile 路径]
 .\exp.ps1 dds -CycleMode single -Mode B
@@ -132,8 +135,10 @@ selftest_dds 默认检查 AWG 和 UXR，-SkipAwg 仅检查 UXR。
 wait 默认读取本会话 logs\capture_meta.json 的帧数，可用 -MaxCpiFrames 覆盖。-WaitTimeoutSec 默认 180 秒。
 满帧后依次按需采集 CH1 ISAR（-WithUxr，可加 -NoPlots）和 .2 ILA（-WithIla）。-AutoStop 在成功或失败时停止本会话所有受管进程。
 .\bench\exp.ps1 capture start -CalibrationJson .\bench\profiles\selftest_calibration.json -DryRun
-.\exp.ps1 capture start -ShowGui -AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01
-SSH 默认 --no-gui。桌面用 -ShowGui 实时刷新 ISAR，仅限 viewer，与 -NoIsarRender 互斥。
+.\exp.ps1 capture start -ShowGui -NoSaveBin -MaxCpiFrames 0 -AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01
+-ShowGui 须在服务器远程桌面内直接打开的 PowerShell 中运行。VS Code Remote-SSH 受 Windows Session 0 隔离，窗口不可见，SSH 请保留默认 --no-gui。
+-ShowGui 仅限 viewer，与 -NoIsarRender 互斥。长时间观摩加 -NoSaveBin（仅限 viewer）避免约 78 MB/s（4.7 GB/min）写盘。
+默认保存 BIN。-NoSaveBin 传 --no-save-bin，仍可存 PNG。capture wait 按 BIN 计数，观摩结束用 capture stop。
 -CalibrationJson 自动启用校准，也可用 -AutoCalibrate 加至少一个自测目录。覆盖规则同 dryrun。
 .\exp.ps1 capture start -CyclicPlayback -EpochStepSec 0.2 -MaxCpiFrames 25 -ViewerPhaseComp dominant -ComputeBackend opencl
 循环模式使用固定步长，不能同时用 -UseSchedule 或 -DtSec。-MaxCpiFrames 计完整 CPI。
@@ -186,14 +191,14 @@ selftest_dds 默认使用 UXR CH4，推表后用 zxt4 恢复 33.2 ms 帧同步�
 前置结果缺省时须确认两项自测均已通过，可用 -SkipPrereqCheck 显式跳过。
 selftest_hrrp、single_zxt4、single_rcs10、multiframe 用 -CalibrationJson 自动校准验包和采集。
 也可用 -AutoCalibrate 加至少一个自测目录。命令行目录和偏移逐项优先。仅传目录不会自动改偏移。
-上述预设默认 --no-gui，桌面 viewer 可加 -ShowGui 实时刷新 ISAR，与 -NoIsarRender 互斥。
+上述预设默认 --no-gui。-ShowGui 仅限服务器远程桌面 PowerShell 中的 viewer，与 -NoIsarRender 互斥。
 .\exp.ps1 run-preset -Preset single_zxt4 -Mode A -Tag uxr -WithIla -WithUxr -MaxCpiFrames 20 -DryRun
 .\exp.ps1 run-preset -Preset single_rcs10 -LoOffsetUs -0.095 -RangeOffsetM -90 -SkipAwg -NoEval -DryRun
 .\exp.ps1 run-preset -Preset multiframe -Epochs "0:0.2:2.0" -TargetModel zxt4 -RcmcRadius 250 -DelayUs 1200 -WaitTimeoutSec 180 -DryRun
 .\exp.ps1 run-preset -Preset multiframe -CyclicPlayback -EpochStepSec 0.2 -MaxCpiFrames 25 -ExpectedCycleLength 11 -CyclicStrategy best_cycle -TargetIndices "1..4" -DryRun
 循环模式由外部 AWG 回放，默认采集 25 帧，-NoEval 跳过识别。可改用 -CyclicStrategy merge_cycles。
 预设支持 -TargetsJson 或 -TargetIndices，以及 -NoRvError、-RvMatchGateM、-RvErrorInterval。
-接收选项同 capture start，包括 -Receiver、-NoIsarRender、-SavePng、-ViewerPhaseComp、-ComputeBackend。
+普通采集预设支持 -Receiver、-NoIsarRender、-SavePng、-ViewerPhaseComp、-ComputeBackend。预设需保存 BIN，不支持 -NoSaveBin。
 #>
 if ($Command -eq 'help') {
     $docs = ([IO.File]::ReadAllText($PSCommandPath,[Text.Encoding]::UTF8) -split '<#',2)[1].Split('#')[0]
@@ -261,6 +266,8 @@ function Assert-FreePorts {
 #fft.Normal 当前未见 FFT 溢出。可尝试单路 -1，清零复读后比较信噪比和熵。
 #fft.Relative 预演：先读取当前有效缩放，再按 {0} {1} 调整总右移位数，写入计算得到的十六进制值。
 #fft.Frames 快采帧数 1..1000（默认 3）
+#fft.NoSaveBin 已启用 -NoSaveBin，本次快采不保存 BIN，仍可保存 PNG。
+#fft.NoBin 当前目录没有 cpi_*.bin 文件，无法精评。请在未启用 -NoSaveBin 时用 [G] 快采。
 #fft.Png 保存 PNG？[Y/n]
 #fft.Targets 选择 MATLAB 目标（默认 all，可输入 1 或 1,3,5）
 #fft.Relay relay 未运行，.2 上位机模式队列为空会忽略触发；请保持 capture 的 relay 运行，或加 -AllowWithoutRelay 强制直收
@@ -383,6 +390,7 @@ function Invoke-FftGrab {
     }
     $argv = @("$scripts\hrrp_realtime_isar_viewer.py",'--bind',$p.HostIp,'--port',$p.Hrrp.HostPort,
         '--peer',$p.Hrrp.Ip,'--board',$p.Hrrp.BoardId,'--output',$snap,'--no-gui','--max-frames',$Frames)
+    if ($NoSaveBin) { $argv += '--no-save-bin' }
     if ($Png) { $argv += '--save-png' }
     $argv += @('--phase-comp',$ViewerPhaseComp.ToLowerInvariant(),'--compute-backend',$ComputeBackend.ToLowerInvariant())
     Write-Host "$($ui.Snapshot) $snap"
@@ -457,6 +465,7 @@ function Invoke-FftMenu {
                     $State = Invoke-FftTransaction -Clear -WaitMs 250
                 }
                 G {
+                    if ($NoSaveBin) { Write-Host $ui.NoSaveBin }
                     $frames = ([string](Read-Host $ui.Frames)).Trim()
                     if (!$frames) { $frames = '3' }
                     if ($frames -notmatch '^[1-9][0-9]{0,2}$|^1000$') { throw 'GrabFrames must be in 1..1000' }
@@ -464,6 +473,11 @@ function Invoke-FftMenu {
                     $EvalDir = Invoke-FftGrab $frames $png
                 }
                 M {
+                    $unsavedGrab = $NoSaveBin -and $EvalDir -ne $Session
+                    if ($unsavedGrab -or (!$DryRun -and $EvalDir -and
+                        !(Get-ChildItem -LiteralPath $EvalDir -Filter 'cpi_*.bin' -File | Select-Object -First 1))) {
+                        throw $ui.NoBin
+                    }
                     $selection = ([string](Read-Host $ui.Targets)).Trim()
                     if (!$selection) { $selection = 'all' }
                     Invoke-FftEval $EvalDir $selection
@@ -665,6 +679,7 @@ function Start-Capture {
     $rx = @("$scripts\$file",'--bind',$p.HostIp,'--port',$p.Hrrp.HostPort,
             '--peer',$p.Hrrp.Ip,'--board',$p.Hrrp.BoardId,'--output',$Session)
     if ($Receiver -eq 'viewer' -and !$ShowGui) { $rx += '--no-gui' }
+    if ($NoSaveBin) { $rx += '--no-save-bin' }
     if ($SavePng) { $rx += '--save-png' }
     if ($MaxCpiFrames) { $rx += @('--max-frames',$MaxCpiFrames) }
     if ($Receiver -eq 'viewer') {
@@ -943,13 +958,13 @@ $scaleOptions = "Image StatusOnly $($scaleKeys -join ' ') ClearOverflow"
 $allowed = @{
     init='Tag TargetsJson TargetIndices'; preflight='SkipJtag SkipInstruments Preset'; boot='Target Image SkipUartCheck BootSettleSec UartWatchSec'
     bias='Com'; arm="Target RcmcRadius DelayUs Samples BiasKhz $scaleOptions"; dds='ModelFile SilenceMs Subframes CycleMode'
-    'fft-scale'="$scaleOptions CheckIla WatchMs FailOnOverflow Interactive GrabFrames SavePng ViewerPhaseComp ComputeBackend AllowWithoutRelay RunMatlabEval"
+    'fft-scale'="$scaleOptions CheckIla WatchMs FailOnOverflow Interactive GrabFrames NoSaveBin SavePng ViewerPhaseComp ComputeBackend AllowWithoutRelay RunMatlabEval"
     'dds-push'='TargetsJson LoOffsetUs'
     'lo-eval'='TargetsJson Channel SampleRateGSa CaptureDurationMs TimebaseDelayMs PushedTableJson CaptureMat NoPlots'
     'eval-latency'=''
     dryrun="MaxFrames DtSec $liveOptions"
     'rv-error'="RvCsv JsonOut $rvOptions"
-    'capture start'="$receiverOptions $liveOptions DtSec UseSchedule MaxCpiFrames MaxRvFrames CyclicPlayback EpochStepSec"
+    'capture start'="$receiverOptions NoSaveBin $liveOptions DtSec UseSchedule MaxCpiFrames MaxRvFrames CyclicPlayback EpochStepSec"
     'capture wait'='MaxCpiFrames WaitTimeoutSec WithUxr WithIla AutoStop NoPlots'
     'capture status'=''; 'capture logs'='Service Stream Tail Follow'; 'capture stop'='Service'
     ila='Target Image TimeoutSec Immediate'; uxr='Channels Assess Waveform AllowWithoutRelay Process TargetsJson NoPlots'
@@ -1013,6 +1028,12 @@ foreach ($keyName in $scaleKeys) {
     if ($PSBoundParameters.ContainsKey($keyName)) { $scaleInputs[$keyName] = $PSBoundParameters[$keyName].Trim() }
 }
 $hasScaleWrite = $scaleInputs.Count -gt 0 -or $ClearOverflow
+if ($Command -eq 'fft-scale') {
+    $wizard = $Interactive -or (!$DryRun -and !$StatusOnly -and !$hasScaleWrite -and
+        !$PSBoundParameters.ContainsKey('GrabFrames') -and !$RunMatlabEval)
+    if ($NoSaveBin -and !$GrabFrames -and !$wizard) { throw 'NoSaveBin requires -GrabFrames 1..1000 or interactive mode' }
+    if ($NoSaveBin -and $GrabFrames -and $RunMatlabEval) { throw 'NoSaveBin conflicts with -RunMatlabEval: MATLAB requires .bin files' }
+}
 if ($StatusOnly -and ($hasScaleWrite -or $BiasKhz)) { throw '-StatusOnly conflicts with scale writes, -ClearOverflow or -BiasKhz' }
 if ($Target -eq 'count' -and ($hasScaleWrite -or $BiasKhz)) { throw 'FFT scales, -ClearOverflow and -BiasKhz require hrrp' }
 if ($BiasKhz) {
@@ -1039,6 +1060,7 @@ if ($CalibrationJson) {
 if ($AutoCalibrate -and !$CountSelfTestSession -and !$DdsSelfTestSession) {
     throw '-AutoCalibrate requires -CalibrationJson, -CountSelfTestSession or -DdsSelfTestSession'
 }
+if ($NoSaveBin -and $Receiver -ne 'viewer') { throw 'NoSaveBin requires -Receiver viewer' }
 if ($ShowGui -and $Receiver -ne 'viewer') { throw 'ShowGui requires -Receiver viewer' }
 if ($ShowGui -and $NoIsarRender) { throw 'ShowGui conflicts with NoIsarRender' }
 if ($TargetsJson -and $TargetIndices) { throw 'TargetsJson conflicts with TargetIndices' }
@@ -1143,8 +1165,6 @@ if ($standaloneFft) {
 if (!$Mode) { $Mode = $p.DefaultMode }
 $cfg = Resolve-BenchModeConfig $p $Mode $Image
 if ($Command -eq 'fft-scale') {
-    $wizard = $Interactive -or (!$DryRun -and !$StatusOnly -and !$hasScaleWrite -and
-        !$PSBoundParameters.ContainsKey('GrabFrames') -and !$RunMatlabEval)
     $ui = Get-FftMessages
     if ($wizard -and !$Image) {
         $Image = Read-FftImage $cfg.ImageName

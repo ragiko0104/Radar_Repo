@@ -63,10 +63,10 @@
 
 ```powershell
 .\bench\exp.ps1 dryrun -CalibrationJson .\bench\profiles\selftest_calibration.json -DryRun
-.\bench\exp.ps1 capture start -CalibrationJson .\bench\profiles\selftest_calibration.json -ShowGui -DryRun
+.\bench\exp.ps1 capture start -CalibrationJson .\bench\profiles\selftest_calibration.json -ShowGui -NoSaveBin -MaxCpiFrames 0 -DryRun
 ```
 
-命令行的 `-CountSelfTestSession` 和 `-DdsSelfTestSession` 可分别覆盖 JSON 中的目录。也可沿用 `-AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01`，两个目录至少给一个。
+实际启动 `-ShowGui` 时，须在服务器远程桌面内直接打开 PowerShell。命令行的 `-CountSelfTestSession` 和 `-DdsSelfTestSession` 可分别覆盖 JSON 中的目录。也可沿用 `-AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01`，两个目录至少给一个。
 
 `.3` 的 `suggest_range_offset_m`（缺失时取 `-range_err_m.mean`）直接替换 `RangeOffsetM`。中继已将距偏用于 HRRP 和 LO，`.1` 仅补偿硬件公共时延，`LoOffsetUs = -commonOffsetUs`，**不重复扣除距偏**。显式偏移逐项优先，缺省侧沿用配置。分步调用时两步都要传校准参数。使用 `run-preset` 时，`selftest_hrrp`、`single_zxt4`、`single_rcs10`、`multiframe` 的验包和采集共用一次换算结果。
 
@@ -79,7 +79,7 @@
 .\bench\exp.ps1 eval-md -TargetIds auto -CyclicMode force -CyclicEpochStepSec 0.2 -CyclicStrategy best_cycle -ExpectedCycleLength 11 -NoPlots -DryRun
 ```
 
-循环预设使用已备好的外部 AWG 多帧波形，目标列表和步长须与回放内容一致。预设在预检、人工确认、可选冷启动、arm 和 DDS 后做 3 帧 RV 验包，提示确认循环播放，再启动接收器与中继。采满 `-MaxCpiFrames` 个完整 CPI 后停止采集并以 `force` 评估，`-NoEval` 可跳过。预设默认 25 帧，可按周期及丢帧情况调整。单独 `capture start` 默认不限帧，帧数上限只控制 viewer。可用 `capture wait -AutoStop` 等待并停采，或用 `capture stop` 手动停采。
+循环预设使用已备好的外部 AWG 多帧波形，目标列表和步长须与回放内容一致。预设在预检、人工确认、可选冷启动、arm 和 DDS 后做 3 帧 RV 验包，提示确认循环播放，再启动接收器与中继。采满 `-MaxCpiFrames` 个完整 CPI 后停止采集并以 `force` 评估，`-NoEval` 可跳过。预设默认 25 帧，可按周期及丢帧情况调整。单独 `capture start` 默认不限帧，帧数上限只控制 viewer。保存 BIN 时可用 `capture wait -AutoStop` 等待并停采，或用 `capture stop` 手动停采。
 
 | 参数 | 作用 |
 |---|---|
@@ -87,12 +87,13 @@
 | `-TargetIds auto` | MD_ZT 按 BIN 中出现的零基编号选取目标，也接受 `"0..9"`、`"0,2,5"`。真值随结果归档，真值标签和 BIN 槽号可不同 |
 | `-CyclicMode off/auto/force` | 默认关闭，auto 检测到回卷才解卷，force 强制重建历元。无等步长计划时请传正数 `-CyclicEpochStepSec` |
 | `-CyclicStrategy best_cycle/merge_cycles` | 默认选最佳周期，或跨周期按历元择优。可传正整数 `-ExpectedCycleLength` 指定每周期帧数，省略则由 MD_ZT 推断 |
-| `-ShowGui` | 在桌面在线刷新 ISAR 窗口。SSH 下省略，默认传 `--no-gui`。与 `-Receiver udp`、`-NoIsarRender` 互斥 |
-| `-NoIsarRender` | 默认开启实时成像。关闭后只记录 BIN 和日志，与 `-SavePng` 互斥 |
+| `-ShowGui` | 须在服务器远程桌面内直接打开的 PowerShell 中运行。SSH 保留默认 `--no-gui`。与 `-Receiver udp`、`-NoIsarRender` 互斥 |
+| `-NoSaveBin` | viewer 默认保存 BIN。长时间观摩用 `-ShowGui -NoSaveBin -MaxCpiFrames 0`，可另加 `-SavePng` 存图。预设不支持 `-NoSaveBin` |
+| `-NoIsarRender` | 默认开启实时成像。关闭后默认只记录 BIN 和日志，与 `-SavePng` 互斥 |
 | `-ViewerPhaseComp dominant/none` | 实时特显点补偿默认 dominant，none 关闭补偿。单帧离线参数为 `-PhaseComp` |
 | `-ComputeBackend auto/opencl/cpu` | 默认 auto，可指定 OpenCL 或 CPU。仅改变实时 viewer 的计算后端 |
 
-`capture start` 和上述四个预设均可加 `-ShowGui`。后面三项和 `-SavePng` 适用于 `capture start` 与普通采集预设的默认 `-Receiver viewer`，存图须显式开启。`eval_md_*.json` 中的 `cyclicInfo` 记录是否解卷、首末帧号、周期长度、完整周期数、选中周期及排除的回卷 CPI。
+服务器远程桌面 PowerShell 中的 `capture start` 和上述四个预设均可加 `-ShowGui`。表中最后三项和 `-SavePng` 适用于 `capture start` 与普通采集预设的默认 `-Receiver viewer`，存图须显式开启。`eval_md_*.json` 中的 `cyclicInfo` 记录是否解卷、首末帧号、周期长度、完整周期数、选中周期及排除的回卷 CPI。
 
 ## 操作前核对
 
@@ -122,15 +123,34 @@
 
 **改完直接看 ISAR**　三机箱连续回放时无需重跑 `init`、`arm`、`dds`、`awg`。保持本会话 `relay` 运行，`.2` 上位机模式的 4 级 FIFO 为空会忽略触发。
 
-- **桌面**　让 `capture start -ShowGui -MaxCpiFrames 0` 持续运行，另开终端调 `fft-scale`，下一完整 CPI 到达时窗口刷新（约 33 ms 一帧）。
-- **SSH**　只停接收器释放 UDP 12001，再选 `[G]`（默认 3 帧并存 PNG，后端默认 `auto`）或运行第二行。快采参数也可追加到调参行。
+**桌面实时刷新**　长时间观摩用下列命令启动采集。另开终端，把 `$s` 设为同一会话的绝对路径，再用 `fft-scale` 调参。新值从下一个 CPI 生效，窗口随完整帧刷新（帧周期约 33 ms）。此时 viewer 占用 UDP 12001，勿同时快采。
+
+**必须在服务器远程桌面内直接打开的 PowerShell 窗口中运行 `-ShowGui`。不要在 VS Code Remote-SSH 终端里启动，Windows Session 0 隔离会使 GUI 窗口不可见。不加 `-NoSaveBin` 时，viewer 默认保存 BIN，约按 78 MB/s（4.7 GB/min）持续写盘，容易占满存储。**
 
 ```powershell
-.\bench\exp.ps1 capture stop -Service receiver -Session $s
-.\bench\exp.ps1 fft-scale -GrabFrames 3 -SavePng -ComputeBackend opencl -Session $s
+.\bench\exp.ps1 capture start -ShowGui -NoSaveBin -MaxCpiFrames 0 -Session $s
 ```
 
-上例指定 OpenCL，连续来帧时默认 10 目标快采 3 帧预计不到 1 秒。脚本在 `$s\fft_scale_snap_<yyyyMMdd_HHmmssfff>_<8位随机串>` 保存 PNG 和 `viewer.log`，终端显示最后完整 CPI 的逐目标指标。`[G]` 后选 `[M]` 或在快采行加 `-RunMatlabEval`，对快照做 MATLAB 16 列精评。单用 `-RunMatlabEval` 取会话根目录最新完整 CPI。详见[分步流程第 3.3 节](../docs/THREE_CHASSIS_SCRIPTED_EXPERIMENT_WORKFLOW.md#33-在线调节三路-fft-缩放)。
+`-NoSaveBin` 仅适用于 `capture start` 的默认 `-Receiver viewer` 和 `fft-scale` 快采。它向 viewer 传 `--no-save-bin`，仍会写日志，可用 `-SavePng` 另存图像。`run-preset` 不接受 `-NoSaveBin`。
+
+`capture wait` 和 `complete_cpi` 按落盘的 `cpi_*.bin` 计数。无 BIN 时看窗口或接收器日志中的 `ISAR_TIMING`，观摩结束用 `capture stop -Session $s` 停采。
+
+**SSH 无头快采**　在终端 1 启动本轮采集。默认 viewer 保存 1 个完整 CPI 后自动退出，停止写 BIN 并释放 UDP 12001。**此时不要执行 `capture stop`，调参期间保持 `relay` 运行。**
+
+```powershell
+.\bench\exp.ps1 capture start -MaxCpiFrames 1 -Session $s
+```
+
+若本会话已在持续采集，跳过启动命令，只用 `.\bench\exp.ps1 capture stop -Service receiver -Session $s` 释放端口。终端 2 将 `$s` 设为同一会话路径，任选一行。用第一行启动向导，按 `[G]` 快采（1–1000 帧，默认 3 帧并存 PNG），第二行直接快采 3 帧，也可把快采参数追加到调参命令末尾。
+
+```powershell
+.\bench\exp.ps1 fft-scale -Interactive -NoSaveBin -ComputeBackend opencl -Session $s
+.\bench\exp.ps1 fft-scale -GrabFrames 3 -NoSaveBin -SavePng -ComputeBackend opencl -Session $s
+```
+
+以上两例仅查看 OpenCL 指标和所选 PNG，不保存快照 `.bin`。终端显示最后一个完整 CPI 的逐目标信噪比、熵等指标，`viewer.log` 和 PNG 存入 `$s\fft_scale_snap_<yyyyMMdd_HHmmssfff>_<8位随机串>`。连续来帧时，默认 10 目标快采 3 帧预计不到 1 秒。省略 `-ComputeBackend opencl` 时默认 `auto`，可回退 CPU。完成全部调参和快采后用 `.\bench\exp.ps1 capture stop -Session $s` 停采。
+
+**MATLAB 16 列精评**　需保留快照 BIN。去掉 `-NoSaveBin` 后，在向导中按 `[G]` 再按 `[M]`，或给 `-GrabFrames` 命令加 `-RunMatlabEval`。非交互模式下 `-NoSaveBin` 需要正数 `-GrabFrames`，不能同时加 `-RunMatlabEval`。单用 `-RunMatlabEval` 取会话根目录最新完整 CPI，不搜索快照子目录。详见[分步流程第 3.3 节](../docs/THREE_CHASSIS_SCRIPTED_EXPERIMENT_WORKFLOW.md#33-在线调节三路-fft-缩放)。
 
 ## 6 µs 宽带双机箱回放
 

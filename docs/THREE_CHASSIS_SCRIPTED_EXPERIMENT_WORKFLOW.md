@@ -287,7 +287,7 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 
 上例将第 4.4 节的校准值同时用于验包和采集。已有自测报告须有布尔值 `passed=true`。未指定目录或自动校准时只有原始测量文件，按提示人工确认。单独传 `-CountSelfTestSession` 和 `-DdsSelfTestSession` 时只检查前置报告，缺报告会停止。
 
-`-SkipPrereqCheck` 显式跳过前置检查。`-ColdBoot` 可重烧 `.3` 和 `.2`。桌面可加 `-ShowGui` 观摩实时 ISAR，SSH 保持默认无头模式。
+`-SkipPrereqCheck` 显式跳过前置检查。`-ColdBoot` 可重烧 `.3` 和 `.2`。仅在服务器远程桌面内直接打开的 PowerShell 中加 `-ShowGui`，SSH 保持默认无头模式。预设需保留 BIN，长时间观摩请按第 3.3 节单独运行 `capture start -ShowGui -NoSaveBin -MaxCpiFrames 0`。
 
 手动时先核验前两项。接收器可在收满后退出，中继须保留至 UXR 和 ILA 都完成。
 
@@ -455,22 +455,34 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag hrrp) -replace '^SESSION=', ''
 
 **无需重跑 `init`、`arm`、`dds`、`awg`。** 三机箱连续回放时保持本会话的 `relay` 运行，持续给 `.2` 下发参数。上位机模式下 4 级 FIFO 为空时，`.2` 会忽略触发。以下两种接收方式二选一。
 
-**桌面实时刷新**　首次启动采集时执行下行，已有实时窗口就保持运行。在另一终端用同一 `$s` 调 `fft-scale`。新值从下一个 CPI 生效，窗口随完整帧刷新（帧周期约 33 ms）。
+**桌面实时刷新**　长时间观摩用下列命令启动采集。另开终端，把 `$s` 设为同一会话的绝对路径，再用 `fft-scale` 调参。新值从下一个 CPI 生效，窗口随完整帧刷新（帧周期约 33 ms）。此时 viewer 占用 UDP 12001，勿同时快采。
+
+**必须在服务器远程桌面内直接打开的 PowerShell 窗口中运行 `-ShowGui`。不要在 VS Code Remote-SSH 终端里启动，Windows Session 0 隔离会使 GUI 窗口不可见。不加 `-NoSaveBin` 时，viewer 默认保存 BIN，约按 78 MB/s（4.7 GB/min）持续写盘，容易占满存储。**
 
 ```powershell
-.\bench\exp.ps1 capture start -ShowGui -MaxCpiFrames 0 -Session $s
+.\bench\exp.ps1 capture start -ShowGui -NoSaveBin -MaxCpiFrames 0 -Session $s
 ```
 
-**SSH 无头快照**　若接收器仍占用 UDP 12001，先只停 `receiver`。随后在向导选 `[G]`（1–1000 帧，默认 3 帧并保存 PNG），或执行第二行。也可把快采参数直接加到调参命令末尾。
+`-NoSaveBin` 仅适用于 `capture start` 的默认 `-Receiver viewer` 和 `fft-scale` 快采。它向 viewer 传 `--no-save-bin`，仍会写日志，可用 `-SavePng` 另存图像。`run-preset` 不接受 `-NoSaveBin`。
+
+`capture wait` 和 `complete_cpi` 按落盘的 `cpi_*.bin` 计数。无 BIN 时看窗口或接收器日志中的 `ISAR_TIMING`，观摩结束用 `capture stop -Session $s` 停采。
+
+**SSH 无头快采**　在终端 1 启动本轮采集。默认 viewer 保存 1 个完整 CPI 后自动退出，停止写 BIN 并释放 UDP 12001。**此时不要执行 `capture stop`，调参期间保持 `relay` 运行。**
 
 ```powershell
-.\bench\exp.ps1 capture stop -Service receiver -Session $s
-.\bench\exp.ps1 fft-scale -GrabFrames 3 -SavePng -ComputeBackend opencl -Session $s
+.\bench\exp.ps1 capture start -MaxCpiFrames 1 -Session $s
 ```
 
-快照保存在 `$s\fft_scale_snap_<yyyyMMdd_HHmmssfff>_<8位随机串>`，包含 `viewer.log`、完整帧和所选 PNG。终端列出最后一个完整 CPI 的逐目标信噪比、熵等指标。连续来帧时，默认 10 目标的 OpenCL 快采 3 帧预计不到 1 秒，实际耗时取决于启动和成像速度。省略 `-ComputeBackend opencl` 时默认 `auto`，可回退 CPU。
+若本会话已在持续采集，跳过启动命令，只用 `.\bench\exp.ps1 capture stop -Service receiver -Session $s` 释放端口。终端 2 将 `$s` 设为同一会话路径，任选一行。用第一行启动向导，按 `[G]` 快采（1–1000 帧，默认 3 帧并存 PNG），第二行直接快采 3 帧，也可把快采参数追加到调参命令末尾。
 
-**MATLAB 16 列精评**　在同一向导中 `[G]` 后选 `[M]`，或在快采命令加 `-RunMatlabEval`。下例一次完成快采和精评。
+```powershell
+.\bench\exp.ps1 fft-scale -Interactive -NoSaveBin -ComputeBackend opencl -Session $s
+.\bench\exp.ps1 fft-scale -GrabFrames 3 -NoSaveBin -SavePng -ComputeBackend opencl -Session $s
+```
+
+以上两例仅查看 OpenCL 指标和所选 PNG，不保存快照 `.bin`。终端显示最后一个完整 CPI 的逐目标信噪比、熵等指标，`viewer.log` 和 PNG 存入 `$s\fft_scale_snap_<yyyyMMdd_HHmmssfff>_<8位随机串>`。连续来帧时，默认 10 目标快采 3 帧预计不到 1 秒。省略 `-ComputeBackend opencl` 时默认 `auto`，可回退 CPU。完成全部调参和快采后用 `.\bench\exp.ps1 capture stop -Session $s` 停采。
+
+**MATLAB 16 列精评**　需保留快照 BIN。去掉 `-NoSaveBin` 后，在向导中按 `[G]` 再按 `[M]`，或给 `-GrabFrames` 命令加 `-RunMatlabEval`。非交互模式下 `-NoSaveBin` 需要正数 `-GrabFrames`，不能同时加 `-RunMatlabEval`。下例一次完成快采和精评。
 
 ```powershell
 .\bench\exp.ps1 fft-scale -GrabFrames 3 -SavePng -ComputeBackend opencl -RunMatlabEval -Session $s
@@ -600,12 +612,13 @@ JSON 中对应的三个字段为 `mean_range_err_m`、`mean_vel_err_mps`、`equi
 .\bench\exp.ps1 capture start -DtSec 0 -MaxCpiFrames 20 -ComputeBackend auto -ViewerPhaseComp dominant -RangeOffsetM -90 -LoOffsetUs -0.095 -Session $s
 ```
 
-先启动接收器（`READY HRRP`），再启动中继（`READY RV`）。首轮转发自动重新锁定 LO。接收器先写完整 `cpi_*.bin` 和 `hrrp_frames.jsonl`，独立进程读取已关闭的 BIN 成像。
+先启动接收器（`READY HRRP`），再启动中继（`READY RV`）。首轮转发自动重新锁定 LO。默认情况下，接收器先写完整 `cpi_*.bin` 和 `hrrp_frames.jsonl`，独立进程读取已关闭的 BIN 成像。
 
 | `capture start` 选项 | 对应 viewer 行为 |
 |---|---|
 | `-Receiver viewer`（默认） | 默认传 `--no-gui`。Python 的 `--isar-render` 默认开启，SSH 下输出成像指标，无弹窗 |
-| `-ShowGui` | 在交互式桌面在线刷新 ISAR 窗口。仅适用于 viewer，与 `-Receiver udp`、`-NoIsarRender` 互斥 |
+| `-ShowGui` | 须在服务器远程桌面内直接打开的 PowerShell 中运行。SSH 保留默认 `--no-gui`。与 `-Receiver udp`、`-NoIsarRender` 互斥 |
+| `-NoSaveBin` | viewer 默认保存 BIN。长时间观摩用 `-ShowGui -NoSaveBin -MaxCpiFrames 0`，可另加 `-SavePng` 存图。预设不支持 `-NoSaveBin` |
 | `-ViewerPhaseComp dominant` / `none` | `--phase-comp` 默认 `dominant` 做特显点补偿，`none` 保留成像并关闭该补偿 |
 | `-ComputeBackend auto` / `opencl` / `cpu` | `--compute-backend` 默认先试 OpenCL GPU，`auto` 遇 OpenCL 错误可回退 CPU。显式 `opencl` 失败会报错，`cpu` 强制走 CPU |
 | `-SavePng` | 额外用 Matplotlib 保存处理到的图像，默认关闭 |
@@ -614,7 +627,7 @@ JSON 中对应的三个字段为 `mean_range_err_m`、`mean_vel_err_mps`、`equi
 
 需要改变采集方式时，**在新会话中**用下列任一行替代上面的启动行。`-Receiver udp` 不接受 viewer 成像参数，也不能在手工启动时指定 `-MaxCpiFrames`。
 
-在服务器桌面实时查看图像，并沿用前两机箱的校准。第 4.4 节列出的四种预设也可直接加 `-ShowGui`。
+下面的命令在服务器远程桌面的 PowerShell 中实时查看图像，沿用前两机箱的校准并保存 20 帧供第 5.2 节评估。第 4.4 节列出的四种预设也可加 `-ShowGui`。仅需持续观摩时，改用第 3.3 节的 `-ShowGui -NoSaveBin -MaxCpiFrames 0`。
 
 ```powershell
 .\bench\exp.ps1 capture start -Receiver viewer -ShowGui -MaxCpiFrames 20 -Session $s -CalibrationJson .\bench\profiles\selftest_calibration.json
