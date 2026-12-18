@@ -300,20 +300,12 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag hrrp) -replace '^SESSION=', ''
 .\bench\exp.ps1 awg -Waveform zxt4 -Session $s
 .\bench\exp.ps1 dryrun -MaxFrames 3 -Session $s
 .\bench\exp.ps1 capture start -MaxCpiFrames 20 -Session $s
-try {
-    do {
-        .\bench\exp.ps1 capture status -Session $s
-        $answer = Read-Host '满 20 个完整 CPI、lo_error=0 且 relay 运行时输入 YES，回车刷新，异常输入 STOP'
-        if ($answer -eq 'STOP') { throw '停止采集' }
-    } until ($answer -eq 'YES')
-    .\bench\exp.ps1 uxr -Channels CH1 -Process isar -Session $s
-    .\bench\exp.ps1 ila -Target hrrp -Session $s
-} finally {
-    .\bench\exp.ps1 capture stop -Session $s
-}
+.\bench\exp.ps1 capture wait -WithUxr -WithIla -AutoStop -Session $s
 .\bench\exp.ps1 eval-single -Waveform zxt4 -Session $s
 .\bench\exp.ps1 eval-latency -Session $s
 ```
+
+`capture wait` 自动读取上一行 `capture start` 设置的 `-MaxCpiFrames`，如需分步观察，仍可随时用 `capture status` 查看进度、`capture stop` 手动停采。
 
 **验收**　`complete_cpi` 达到 `-MaxCpiFrames`（默认 20），无 LO 错误。`processing.isar.validCount` 覆盖全部目标，`eval_single` 有逐目标 2D NCC 与位移。有效图像只表示有可用信号，聚焦程度需对照预览图和基准 NCC，未设统一 NCC 分值门槛。`.2` 的 `processing start to MAC complete` 最大耗时不得超过 33.2 ms。
 

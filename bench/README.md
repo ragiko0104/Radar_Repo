@@ -79,7 +79,7 @@
 .\bench\exp.ps1 eval-md -TargetIds auto -CyclicMode force -CyclicEpochStepSec 0.2 -CyclicStrategy best_cycle -ExpectedCycleLength 11 -NoPlots -DryRun
 ```
 
-循环预设使用已备好的外部 AWG 多帧波形，目标列表和步长须与回放内容一致。预设在预检、人工确认、可选冷启动、arm 和 DDS 后做 3 帧 RV 验包，提示确认循环播放，再启动接收器与中继。采满 `-MaxCpiFrames` 个完整 CPI 后停止采集并以 `force` 评估，`-NoEval` 可跳过。预设默认 25 帧，可按周期及丢帧情况调整。单独 `capture start` 默认不限帧，帧数上限只控制 viewer，结束后仍需 `capture stop` 停中继。
+循环预设使用已备好的外部 AWG 多帧波形，目标列表和步长须与回放内容一致。预设在预检、人工确认、可选冷启动、arm 和 DDS 后做 3 帧 RV 验包，提示确认循环播放，再启动接收器与中继。采满 `-MaxCpiFrames` 个完整 CPI 后停止采集并以 `force` 评估，`-NoEval` 可跳过。预设默认 25 帧，可按周期及丢帧情况调整。单独 `capture start` 默认不限帧，帧数上限只控制 viewer。可用 `capture wait -AutoStop` 等待并停采，或用 `capture stop` 手动停采。
 
 | 参数 | 作用 |
 |---|---|
@@ -220,20 +220,14 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 .\bench\exp.ps1 awg -Waveform zxt4
 .\bench\exp.ps1 dryrun -MaxFrames 3
 .\bench\exp.ps1 capture start -MaxCpiFrames 20
-try {
-    do {
-        .\bench\exp.ps1 capture status
-        $answer = Read-Host '满 20 个 CPI、lo_error=0 且 relay 运行后输入 YES，回车刷新，异常输入 STOP'
-        if ($answer -eq 'STOP') { throw '暂停' }
-    } until ($answer -eq 'YES')
-    .\bench\exp.ps1 uxr -Channels CH1 -Process isar
-    .\bench\exp.ps1 ila -Target hrrp
-} finally {
-    .\bench\exp.ps1 capture stop
-}
+.\bench\exp.ps1 capture wait -WithUxr -WithIla -AutoStop
 .\bench\exp.ps1 eval-single
 .\bench\exp.ps1 eval-latency
 ```
+
+`capture wait` 从本会话的 `logs\capture_meta.json` 读取 `capture start` 设置的 `-MaxCpiFrames`。启动时未限帧或需覆盖目标时，在 `wait` 上指定正整数 `-MaxCpiFrames`。默认最多等 180 秒，可用 `-WaitTimeoutSec` 调整。
+
+满帧后，中继保持运行，`-WithUxr` 先采集 CH1 并做 ISAR 处理（可加 `-NoPlots`），`-WithIla` 再导出 `.2` ILA。`-AutoStop` 在成功或失败后停止本会话所有受管进程，包括后台 AWG 进程。也可用 `capture status` 查看进度、`capture stop` 手动停采。
 
 `uxr -Process none` 保留原采集速度，`rv` 处理 CH3，`isar` 处理 CH1，`both` 处理所选通道。`uxr\uxr_*.json` 记录 `processing.rv`、`processing.isar`。逐目标查看图像质量和 NCC，脚本不设统一 NCC 分值门槛。
 

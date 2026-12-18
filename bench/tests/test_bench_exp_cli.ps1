@@ -386,6 +386,102 @@ function Test-PresetTimeoutOffline {
     Assert-Result (($trace -join ',') -match 'complete,capture stop') 'no grace for an unbounded viewer without PNGs'
 }
 
+function Test-CaptureStartOffline {
+    $dir = New-BenchSession $root B
+    $path = "$dir\logs\capture_meta.json"
+    # Load the CLI's own setup, then simulate both READY banners and port ownership locally.
+    . $cli capture start -Session $dir -MaxCpiFrames 15 -DryRun 6>$null
+    Assert-Result (![IO.File]::Exists($path)) 'capture start preview did not write metadata'
+    $DryRun = $false
+    $p.Python = "$dir\unused.exe"
+    function Assert-FreePorts {}
+    function Start-BenchManagedProcess {
+        param($Session,$Name)
+        Assert-Result (![IO.File]::Exists($path)) "metadata not published before $Name starts"
+        $log = "$Session\logs\$Name.log"
+        Write-BenchText $log 'READY HRRP READY RV'
+        [pscustomobject]@{pid=123; stdout_log=$log}
+    }
+    function Get-BenchManagedProcesses { [pscustomobject]@{state='running'} }
+    function Get-BenchUdpPortOwners {
+        param([int[]]$Ports)
+        foreach ($port in $Ports) { [pscustomobject]@{LocalPort=$port; OwningProcess=123} }
+    }
+    Start-Capture
+    $saved = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path))
+    Assert-Result ([IO.File]::ReadAllBytes($path)[0] -eq 123 -and $saved.max_cpi_frames -eq 15 -and
+        $saved.receiver -eq 'viewer' -and $saved.mode -eq 'B' -and [datetime]::Parse($saved.started_at)) 'capture metadata without BOM'
+}
+
+function Test-CaptureWaitOffline {
+    param([byte[]]$Payload)
+    $dir = New-BenchSession $root B
+    $path = "$dir\logs\capture_meta.json"
+    $hint = 'positive integer.*-MaxCpiFrames.*capture start.*-MaxCpiFrames.*capture wait'
+    Assert-Preview capture wait @{Session=$dir} @('WAIT complete_cpi >= max_cpi_frames from capture_meta.json timeout=180 s') @(
+        'bench_uxr_capture','hrrp_ila_export','Stop-BenchManagedProcess')
+    Assert-Rejected { & $cli capture wait -Session $dir } $hint
+    foreach ($bad in '{"max_cpi_frames":0}','{"max_cpi_frames":1.5}','{}','{') {
+        Write-BenchText $path $bad
+        Assert-Rejected { & $cli capture wait -Session $dir } $hint
+    }
+    Write-BenchText $path '{"max_cpi_frames":15}'
+    Assert-Preview capture wait @{Session=$dir; MaxCpiFrames=0} @('WAIT complete_cpi >= 15 timeout=180 s')
+    Assert-Preview capture wait @{Session=$dir; WithUxr=$true; NoPlots=$true; WaitTimeoutSec=7} @(
+        'WAIT complete_cpi >= 15 timeout=7 s','"mode":"B"','"targetsJson"','targets_truth.json','"noPlots":true')
+    $trace = & $cli capture wait -MaxCpiFrames 20 -WithUxr -WithIla -AutoStop -DryRun -Session $dir 6>&1 | Out-String -Width 8192
+    Assert-Result ($trace -match '(?s)WAIT complete_cpi >= 20 timeout=180 s.*bench_uxr_capture.*hrrp_ila_export.tcl.*hrrp_stage_timing.py.*Stop-BenchManagedProcess ' -and
+        $trace.Contains('"channels":["CH1"]') -and $trace.Contains('"processMode":"isar"') -and
+        $trace.Contains('"noPlots":false') -and $trace.Contains("Stop-BenchManagedProcess $dir all")) 'capture wait preview order and override'
+    Assert-Result (!(Get-ChildItem -LiteralPath "$dir\logs" -Filter 'matlab_cfg_*') -and
+        ![IO.Directory]::Exists("$dir\ila")) 'capture wait preview did not write files'
+    Assert-Rejected { & $cli capture wait -Session $dir -Service all -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli capture start -Session $dir -AutoStop -DryRun } 'Invalid option'
+
+    Write-BenchText $path '{"max_cpi_frames":1}'
+    $sleepArgs = @('-NoProfile','-Command','Start-Sleep -Seconds 60')
+    try {
+        $null = Start-BenchManagedProcess $dir relay "$PSHOME\powershell.exe" $sleepArgs
+        $null = Start-BenchManagedProcess $dir receiver "$PSHOME\powershell.exe" $sleepArgs
+        Assert-Rejected { & $cli capture wait -Session $dir -WaitTimeoutSec 1 } 'Timed out waiting for complete_cpi >= 1 \(got 0\)'
+        Stop-BenchManagedProcess $dir receiver
+        Assert-Rejected { & $cli capture wait -Session $dir -WaitTimeoutSec 1 } 'Receiver exited'
+        [IO.File]::WriteAllBytes("$dir\cpi_ok.bin",$Payload)
+        Write-BenchText "$dir\frame_manifest.jsonl" '{"rv_frame_id":1,"lo_error":0}'
+        $trace = & $cli capture wait -Session $dir -WaitTimeoutSec 1 6>&1 | Out-String
+        Assert-Result ($trace.Contains('WAIT complete_cpi=1/1 lo_error=0') -and
+            (Get-BenchManagedProcesses $dir relay).state -eq 'running') 'full CPI with exited receiver keeps relay'
+        Write-BenchText "$dir\frame_manifest.jsonl" '{"rv_frame_id":1,"lo_error":1}'
+        Assert-Rejected { & $cli capture wait -Session $dir -WaitTimeoutSec 1 -AutoStop } 'LO error during capture'
+        Assert-Result ((Get-BenchManagedProcesses $dir relay).state -eq 'exited') 'LO error triggers AutoStop despite full CPI'
+        Write-BenchText "$dir\frame_manifest.jsonl" '{"rv_frame_id":1,"lo_error":0}'
+        Assert-Rejected { & $cli capture wait -Session $dir -WaitTimeoutSec 1 } 'Relay exited'
+
+        # Keep the real CLI and config writer, substituting only the instrument executables.
+        $fake = "$dir\capture_tools.cmd"
+        $stubProfile = "$dir\capture.psd1"
+        Write-BenchText $stubProfile ($profileText.Replace($p.Python,$fake).Replace($p.Vivado,$fake).Replace($p.Matlab,$fake))
+        Write-BenchText $fake (@('@echo off','if "%1"=="-batch" exit /b 0','if "%1"=="-mode" exit /b 0',
+            'if not "%3"=="--out" exit /b 9','>%4 echo cpi,measurement,ms_at_200MHz,status',
+            '>>%4 echo 1,processing start to MAC complete,18,ok') -join [Environment]::NewLine)
+        $null = Start-BenchManagedProcess $dir relay "$PSHOME\powershell.exe" $sleepArgs
+        $trace = & $cli capture wait -Session $dir -Profile $stubProfile -WithUxr -WithIla -NoPlots -AutoStop -WaitTimeoutSec 1 6>&1 | Out-String -Width 8192
+        $config = Get-ChildItem -LiteralPath "$dir\logs" -Filter 'matlab_cfg_uxr_*.json'
+        $job = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($config.FullName))
+        Assert-Result ($job.mode -eq 'B' -and $job.targetsJson -eq "$dir\targets_truth.json" -and $job.noPlots -and
+            $job.processMode -eq 'isar' -and ($job.channels -join ',') -eq 'CH1') 'capture wait UXR config'
+        Assert-Result ($trace -match '(?s)bench_uxr_capture.*hrrp_ila_export.tcl.*CPI 1 processing' -and
+            (Get-BenchManagedProcesses $dir relay).state -eq 'exited') 'AutoStop after UXR and HRRP ILA'
+
+        $null = Start-BenchManagedProcess $dir relay "$PSHOME\powershell.exe" $sleepArgs
+        Write-BenchText "$dir\targets_truth.json" '{"targets":[]}'
+        Assert-Rejected { & $cli capture wait -Session $dir -Profile $stubProfile -WithUxr -AutoStop } 'TargetsJson'
+        Assert-Result ((Get-BenchManagedProcesses $dir relay).state -eq 'exited') 'AutoStop on invalid UXR truth'
+    } finally {
+        Stop-BenchManagedProcess $dir all
+    }
+}
+
 function Test-DetachedAwgOffline {
     # Exercise the SSH-only launcher without WMI or a real MATLAB process.
     $observed = & (Get-Module BenchProcess) {
@@ -550,7 +646,8 @@ try {
     Assert-Preview help rv-error @{} @('-RvCsv','-RangeOffsetM','-LoOffsetUs','-JsonOut','-RvMatchGateM')
     $calibrationExample = '-CalibrationJson .\bench\profiles\selftest_calibration.json'
     Assert-Preview help dryrun @{} @($calibrationExample,'-AutoCalibrate','-CountSelfTestSession','-DdsSelfTestSession')
-    Assert-Preview help capture @{} @($calibrationExample,'-NoIsarRender','-ComputeBackend','-ViewerPhaseComp','-CyclicPlayback','-AutoCalibrate','-ShowGui')
+    Assert-Preview help capture @{} @($calibrationExample,'-NoIsarRender','-ComputeBackend','-ViewerPhaseComp','-CyclicPlayback','-AutoCalibrate','-ShowGui',
+        'capture wait -WithUxr -WithIla -AutoStop')
     Assert-Preview help run-preset @{} @($calibrationExample,'single_zxt4','single_rcs10','multiframe','-ColdBoot','-AutoCalibrate','-ShowGui')
     Assert-Preview init '' @{Tag='trial'} @('SESSION=','_trial')
     # A new powershell.exe -File binds script parameter defaults before PSScriptRoot is set.
@@ -985,6 +1082,8 @@ try {
     $stats = Get-BenchCaptureStats $one
     Assert-Result ($stats.complete_cpi -eq 1 -and $stats.lo_error -eq 1 -and $stats.rv_frame_id -eq 3) 'capture stats'
 
+    Test-CaptureStartOffline
+    Test-CaptureWaitOffline $payload
     Test-DetachedAwgOffline
     $record = Start-BenchManagedProcess $two relay "$PSHOME\powershell.exe" @('-NoProfile','-Command','Start-Sleep -Seconds 60')
     $child = Get-Process -Id $record.pid

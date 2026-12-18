@@ -291,20 +291,12 @@ $hrrp = (.\bench\exp.ps1 init -Mode A -Tag hrrp) -replace '^SESSION=', ''
 .\bench\exp.ps1 awg -Waveform zxt4 -Session $hrrp
 .\bench\exp.ps1 dryrun -MaxFrames 3 -Session $hrrp
 .\bench\exp.ps1 capture start -MaxCpiFrames 20 -Session $hrrp
-try {
-    do {
-        .\bench\exp.ps1 capture status -Session $hrrp
-        $answer = Read-Host 'complete_cpi >= 20、lo_error = 0 且 relay 运行中输入 YES，等待按回车，异常输入 STOP'
-        if ($answer -eq 'STOP') { throw '停止本次采集' }
-    } until ($answer -eq 'YES')
-    .\bench\exp.ps1 uxr -Channels CH1 -Process isar -Session $hrrp
-    .\bench\exp.ps1 ila -Target hrrp -Session $hrrp
-} finally {
-    .\bench\exp.ps1 capture stop -Session $hrrp
-}
+.\bench\exp.ps1 capture wait -WithUxr -WithIla -AutoStop -Session $hrrp
 .\bench\exp.ps1 eval-single -Waveform zxt4 -Session $hrrp
 .\bench\exp.ps1 eval-latency -Session $hrrp
 ```
+
+`capture wait` 自动读取上一行 `capture start` 设置的 `-MaxCpiFrames`，如需分步观察，仍可随时用 `capture status` 查看进度、`capture stop` 手动停采。
 
 **验收**　完整 CPI 数达到指定值且无 LO 错误。CH1 的 `processing.isar` 有效成像，`eval-single` 的二维归一化互相关（NCC）覆盖全部真值，逐目标复核分值及位移，不设统一分值门槛。确认 `.2` 的 ILA 从处理开始到 MAC 完成的最大耗时 ≤ 33.2 ms。`latency_summary.json` 应同时有 RV 处理、主机收发与 LO 应答、`.2` ILA 和 HRRP 到包记录，`.3` ILA 可选。一键结果见 `selftest_hrrp_result.json`。
 

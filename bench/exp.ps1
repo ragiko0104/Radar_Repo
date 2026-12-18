@@ -54,7 +54,7 @@ param(
     [ValidateNotNullOrEmpty()][string]$CalibrationJson,
     [ValidateNotNullOrEmpty()][string]$CountSelfTestSession, [ValidateNotNullOrEmpty()][string]$DdsSelfTestSession,
     [switch]$AutoCalibrate, [switch]$SkipPrereqCheck,
-    [switch]$ColdBoot, [switch]$SkipAwg, [switch]$WithIla, [switch]$WithUxr, [switch]$NoEval,
+    [switch]$ColdBoot, [switch]$SkipAwg, [switch]$WithIla, [switch]$WithUxr, [switch]$AutoStop, [switch]$NoEval,
     [ValidateRange(1,2147483647)][int]$WaitTimeoutSec = 180, [switch]$Yes,
     [ValidatePattern('^(last|[1-9][0-9]*)$')][string]$BinIndex = 'last',
     [string]$BinFile, [ValidateSet('auto','model_ca')][string]$PhaseComp = 'auto', [switch]$NoPlots
@@ -113,6 +113,9 @@ selftest_dds 默认检查 AWG 和 UXR，-SkipAwg 仅检查 UXR。
 真值缺省取会话或 default10。按 t=0 比较，距离和本振两种校准建议不要同时应用。
 @capture 先启动接收器，随后启动中继。单帧用 -DtSec 0，多帧可改用 -UseSchedule。
 .\exp.ps1 capture start -Receiver viewer -SavePng -MaxCpiFrames 10 -MaxRvFrames 0
+.\exp.ps1 capture wait -WithUxr -WithIla -AutoStop
+wait 默认读取本会话 logs\capture_meta.json 的帧数，可用 -MaxCpiFrames 覆盖。-WaitTimeoutSec 默认 180 秒。
+满帧后依次按需采集 CH1 ISAR（-WithUxr，可加 -NoPlots）和 .2 ILA（-WithIla）。-AutoStop 在成功或失败时停止本会话所有受管进程。
 .\bench\exp.ps1 capture start -CalibrationJson .\bench\profiles\selftest_calibration.json -DryRun
 .\exp.ps1 capture start -ShowGui -AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01
 SSH 默认 --no-gui。桌面用 -ShowGui 实时刷新 ISAR，仅限 viewer，与 -NoIsarRender 互斥。
@@ -438,15 +441,92 @@ function Start-Capture {
                 Start-Sleep -Milliseconds 200
             } while ($true)
         }
+        if (!$DryRun) {
+            $captureMeta = [ordered]@{
+                max_cpi_frames=$MaxCpiFrames; receiver=$Receiver; mode=$cfg.Mode; started_at=[datetime]::UtcNow.ToString('o')
+            }
+            Write-BenchText "$logs\capture_meta.json" (ConvertTo-Json -InputObject $captureMeta)
+        }
     } catch {
         foreach ($name in $started) { Stop-BenchManagedProcess $Session $name }
         throw
     }
 }
 
+function Resolve-CaptureFrameTarget {
+    if ($MaxCpiFrames -gt 0) { return $MaxCpiFrames }
+    $path = "$logs\capture_meta.json"
+    $hint = 'Specify a positive integer for -MaxCpiFrames on capture start or pass -MaxCpiFrames explicitly to capture wait.'
+    if (![IO.File]::Exists($path)) {
+        if ($DryRun) { return 'max_cpi_frames from capture_meta.json' }
+        throw "Missing $path. $hint"
+    }
+    try {
+        $captureMeta = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path))
+        $frames = $captureMeta.max_cpi_frames
+    } catch {
+        throw "Cannot read max_cpi_frames from $path. $hint"
+    }
+    if (($frames -isnot [int] -and $frames -isnot [long]) -or $frames -lt 0 -or
+        $frames -gt [int]::MaxValue -or (!$DryRun -and $frames -eq 0)) {
+        throw "Invalid max_cpi_frames in $path. $hint"
+    }
+    return [int]$frames
+}
+
+function Wait-CompleteCpi {
+    param([int]$TargetCpi)
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $previous = $null
+    while ($true) {
+        # Sample the viewer first so an exit after the last write cannot race an older CPI count.
+        $active = @(Get-BenchManagedProcesses $Session | Where-Object state -eq 'running' |
+            Select-Object -ExpandProperty service)
+        $stats = Get-BenchCaptureStats $Session
+        if (!$previous -or $stats.complete_cpi -ne $previous.complete_cpi -or $stats.lo_error -ne $previous.lo_error) {
+            Write-Host "WAIT complete_cpi=$($stats.complete_cpi)/$TargetCpi lo_error=$($stats.lo_error)"
+            $previous = $stats
+        }
+        if ($stats.lo_error -gt 0) { throw 'LO error during capture' }
+        if ($active -notcontains 'relay') { throw "Relay exited during capture. Check $logs" }
+        if ($stats.complete_cpi -ge $TargetCpi) { return }
+        if ($active -notcontains 'receiver') { throw "Receiver exited before completion. Check $logs" }
+        $remainingMs = 1000L * $WaitTimeoutSec - $timer.ElapsedMilliseconds
+        if ($remainingMs -le 0) {
+            throw "Timed out waiting for complete_cpi >= $TargetCpi (got $($stats.complete_cpi))"
+        }
+        Start-Sleep -Milliseconds ([Math]::Min(1000L,$remainingMs))
+    }
+}
+
+function Wait-Capture {
+    try {
+        $targetCpi = Resolve-CaptureFrameTarget
+        if ($WithUxr -and $TargetsJson) { $null = Resolve-BenchTargetsConfig -TargetsJson $TargetsJson }
+        if ($DryRun) {
+            Write-Host "WAIT complete_cpi >= $targetCpi timeout=$WaitTimeoutSec s"
+        } else {
+            Wait-CompleteCpi $targetCpi
+        }
+        if ($WithUxr) { Invoke-UxrCapture -Channels @('CH1') -Process isar -NoPlots ([bool]$NoPlots) }
+        if ($WithIla) {
+            if ($WithUxr -and !$DryRun -and !(Get-BenchManagedProcesses $Session relay | Where-Object state -eq 'running')) {
+                throw "Relay exited before ILA. Check $logs"
+            }
+            Invoke-IlaCapture -Target hrrp
+        }
+    } finally {
+        if ($AutoStop) {
+            if ($DryRun) { Write-Host "Stop-BenchManagedProcess $Session all" }
+            else { Stop-BenchManagedProcess $Session all }
+        }
+    }
+}
+
 function Invoke-Capture {
     switch ($SubCommand) {
         start { Start-Capture }
+        wait { Wait-Capture }
         status {
             Write-Host "Get-BenchManagedProcesses, Get-BenchCaptureStats $Session (logs: $logs)"
             if (!$DryRun -or [IO.Directory]::Exists($Session)) {
@@ -478,7 +558,14 @@ function Invoke-Capture {
     }
 }
 
-function Invoke-Ila {
+function Invoke-UxrCapture {
+    param([string[]]$Channels, [string]$Process, [bool]$NoPlots)
+    Invoke-MatlabEntry bench_uxr_capture @{channels=$Channels; doAssess=[bool]$Assess; waveform=$Waveform
+        processMode=$Process.ToLowerInvariant(); noPlots=$NoPlots; ipAddress=$p.UxrIp}
+}
+
+function Invoke-IlaCapture {
+    param([string]$Target)
     $board = $Target.ToLowerInvariant()
     Assert-BenchArchiveSafe "$Session\ila"
     $base = "$Session\ila\ila_$stamp"
@@ -579,7 +666,7 @@ function Resolve-SelfTestSession {
 $Command = $Command.ToLowerInvariant()
 $SubCommand = $SubCommand.ToLowerInvariant()
 if ($Command -eq 'capture') {
-    if ($SubCommand -notin 'start','stop','status','logs') { throw 'Use capture start|stop|status|logs' }
+    if ($SubCommand -notin 'start','wait','stop','status','logs') { throw 'Use capture start|wait|stop|status|logs' }
 } elseif ($Command -eq 'bias') {
     if ($SubCommand -notin 'start','stop') { throw 'Use bias start|stop' }
 } elseif ($SubCommand) { throw "Unexpected action: $SubCommand" }
@@ -598,6 +685,7 @@ $allowed = @{
     dryrun="MaxFrames DtSec $liveOptions"
     'rv-error'="RvCsv JsonOut $rvOptions"
     'capture start'="$receiverOptions $liveOptions DtSec UseSchedule MaxCpiFrames MaxRvFrames CyclicPlayback EpochStepSec"
+    'capture wait'='MaxCpiFrames WaitTimeoutSec WithUxr WithIla AutoStop NoPlots'
     'capture status'=''; 'capture logs'='Service Stream Tail Follow'; 'capture stop'='Service'
     ila='Target TimeoutSec Immediate'; uxr='Channels Assess Waveform AllowWithoutRelay Process TargetsJson NoPlots'
     'eval-single'='BinIndex BinFile Waveform RcmcRadius PhaseComp NoPlots TargetsJson'
@@ -740,14 +828,15 @@ if ($Command -notin 'init','preflight','bias','run-preset') {
         if ($Mode -ne $meta.mode) { throw 'Mode conflicts with session. Use init for a new mode.' }
     }
     if ($key -in 'awg','dryrun','rv-error','capture start','eval-single','eval-md','dds-push','lo-eval' -or
-        ($key -eq 'uxr' -and ($Process -ne 'none' -or $TargetsJson))) {
+        ($key -eq 'uxr' -and ($Process -ne 'none' -or $TargetsJson)) -or ($key -eq 'capture wait' -and $WithUxr)) {
         $archived = "$Session\targets_truth.json"
         if ($TargetsJson) { $TargetsJson = Get-BenchPath $TargetsJson }
         elseif ([IO.File]::Exists($archived) -or ($meta -and $meta.PSObject.Properties['targets_truth'])) {
             $TargetsJson = $archived
         }
-        # A preset preview models init without creating the session on disk.
-        if ($TargetsJson -and !($DryRun -and $TargetsJson -eq $archived -and ![IO.Directory]::Exists($Session))) {
+        # Wait-Capture validates inside its AutoStop guard. Preset previews model init without creating the session.
+        if ($TargetsJson -and $key -ne 'capture wait' -and
+            !($DryRun -and $TargetsJson -eq $archived -and ![IO.Directory]::Exists($Session))) {
             $truthConfig = Resolve-BenchTargetsConfig -TargetsJson $TargetsJson
         }
     }
@@ -937,7 +1026,7 @@ switch ($Command) {
         . "$PSScriptRoot\lib\BenchPreset.ps1"
         Invoke-BenchPreset $PSCommandPath
     }
-    ila { Invoke-Ila }
+    ila { Invoke-IlaCapture -Target $Target }
     uxr {
         $Channels = @(($Channels -join ',').Split(',') | ForEach-Object { $_.Trim().ToUpperInvariant() })
         if (($Channels | Where-Object { $_ -notin 'CH1','CH3' } | Measure-Object).Count -or
@@ -947,8 +1036,7 @@ switch ($Command) {
             $running = Get-BenchManagedProcesses $Session relay | Where-Object state -eq 'running'
             if (!$running -and (!$DryRun -or [IO.Directory]::Exists($Session))) { throw 'No running relay. Use -AllowWithoutRelay for standalone capture.' }
         }
-        Invoke-MatlabEntry bench_uxr_capture @{channels=$Channels; doAssess=[bool]$Assess; waveform=$Waveform
-            processMode=$Process.ToLowerInvariant(); noPlots=[bool]$NoPlots; ipAddress=$p.UxrIp}
+        Invoke-UxrCapture -Channels $Channels -Process $Process -NoPlots ([bool]$NoPlots)
     }
     eval-single {
         if ($BinFile -and $PSBoundParameters.ContainsKey('BinIndex')) { throw 'Use BinFile or BinIndex' }
