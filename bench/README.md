@@ -59,12 +59,14 @@
 
 中继将原始观测与固定的 **t=0** 真值按距离配对，输出平均距离误差、平均速度误差、标准差和等效时延。移动多历元数据中含有目标自身运动，应选与初始时刻一致的数据做校准。只选一种建议，`-RangeOffsetM` 替换当前距偏并作用于 HRRP 和本振，或在距离偏移为零时用 `-LoOffsetUs` 单独调整本振。脚本不自动修改配置，无匹配时不提供校准值。
 
-**用前两机箱自测结果自动校准**　将下例的 `count01`、`dds01` 换成 `-SessionRoot` 下的会话短名或绝对路径。至少提供一侧，`-DryRun` 也会读取真实文件并打印 `AUTO_CAL`。
+**用前两机箱自测结果自动校准**　推荐在 [selftest_calibration.json](profiles/selftest_calibration.json) 中填写 `countSession`（`.3`）和 `ddsSession`（`.1`），可用 `-SessionRoot` 下的短目录名或绝对路径。至少填一侧。`-CalibrationJson` 自动启用校准，`-DryRun` 也会读取真实报告并打印 `AUTO_CAL`。
 
 ```powershell
-.\bench\exp.ps1 dryrun -AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01 -DryRun
-.\bench\exp.ps1 capture start -AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01 -ShowGui -DryRun
+.\bench\exp.ps1 dryrun -CalibrationJson .\bench\profiles\selftest_calibration.json -DryRun
+.\bench\exp.ps1 capture start -CalibrationJson .\bench\profiles\selftest_calibration.json -ShowGui -DryRun
 ```
+
+命令行的 `-CountSelfTestSession` 和 `-DdsSelfTestSession` 可分别覆盖 JSON 中的目录。也可沿用 `-AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01`，两个目录至少给一个。
 
 `.3` 的 `suggest_range_offset_m`（缺失时取 `-range_err_m.mean`）直接替换 `RangeOffsetM`。中继已将距偏用于 HRRP 和 LO，`.1` 仅补偿硬件公共时延，`LoOffsetUs = -commonOffsetUs`，**不重复扣除距偏**。显式偏移逐项优先，缺省侧沿用配置。分步调用时两步都要传校准参数。使用 `run-preset` 时，`selftest_hrrp`、`single_zxt4`、`single_rcs10`、`multiframe` 的验包和采集共用一次换算结果。
 
@@ -168,17 +170,15 @@ $plan = ".\results\plan_6us_$(Get-Date -Format 'yyyyMMdd_HHmmss_fff')"
 
 ### 一键自测
 
-先加 `-DryRun` 核对。以下每条分别执行，切换接线后再运行下一项。保存前两轮打印的 `SESSION=` 目录，用于第三项校验。
+先加 `-DryRun` 核对。以下每条分别执行，切换接线后再运行下一项。将前两轮 `SESSION=` 的目录短名分别写入 `selftest_calibration.json` 的 `countSession` 和 `ddsSession`，第三项 `.2` 联调即可复用，无需重复输入长路径。
 
 ```powershell
 .\bench\exp.ps1 run-preset -Preset selftest_count -WithIla
 .\bench\exp.ps1 run-preset -Preset selftest_dds
-$countDir = Read-Host 'selftest_count 会话目录'
-$ddsDir = Read-Host 'selftest_dds 会话目录'
-.\bench\exp.ps1 run-preset -Preset selftest_hrrp -CountSelfTestSession $countDir -DdsSelfTestSession $ddsDir
+.\bench\exp.ps1 run-preset -Preset selftest_hrrp -CalibrationJson .\bench\profiles\selftest_calibration.json
 ```
 
-预设在会话根写同名 `selftest_*_result.json`，通过时 `passed=true`。上例只核对前置报告，加 `-AutoCalibrate` 才会采用测量值。缺省目录或自动校准时仅有原始测量文件，按提示人工确认。`-SkipPrereqCheck` 跳过前置检查。`-ColdBoot` 在第一项只烧 `.3`，第三项烧 `.3`、`.2`。第一项已有外部短帧时可加 `-SkipAwg`，`-WithIla` 可省略。
+预设在会话根写同名 `selftest_*_result.json`，通过时 `passed=true`。上例校验前置报告并自动校准。若只想校验，单独传 `-CountSelfTestSession` 和 `-DdsSelfTestSession`。缺省目录或自动校准时仅有原始测量文件，按提示人工确认。`-SkipPrereqCheck` 跳过前置检查。`-ColdBoot` 在第一项只烧 `.3`，第三项烧 `.3`、`.2`。第一项已有外部短帧时可加 `-SkipAwg`，`-WithIla` 可省略。
 
 ### 分步手动命令
 

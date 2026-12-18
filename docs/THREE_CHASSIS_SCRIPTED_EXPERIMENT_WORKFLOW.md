@@ -279,15 +279,15 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 
 **从 UXR CH4 拆下 `.1` 合路 RF，接回混频器 LO 口，核对 UXR CH1 仍接拍频 −20 dB 抽头。** 恢复 AWG CH4 功分至 `.3` 和 `.2`，手动确认 COM23 偏压，DDS 配置完成前暂停 B12。此轮用 33.2 ms 的完整 `zxt4`。
 
-一键执行时传入前两项预设的目录。已有自测报告须有布尔值 `passed=true`。未传目录时按提示人工确认，`-SkipPrereqCheck` 显式跳过前置检查。`-ColdBoot` 可重烧 `.3` 和 `.2`。
+推荐将前两项 `SESSION=` 的目录短名分别填入 [selftest_calibration.json](../bench/profiles/selftest_calibration.json) 的 `countSession`（`.3`）和 `ddsSession`（`.1`）。联调时只需指定这个文件，无需反复输入两个长目录名。
 
 ```powershell
-$countDir = Read-Host 'selftest_count 会话目录'
-$ddsDir = Read-Host 'selftest_dds 会话目录'
-.\bench\exp.ps1 run-preset -Preset selftest_hrrp -AutoCalibrate -CountSelfTestSession $countDir -DdsSelfTestSession $ddsDir
+.\bench\exp.ps1 run-preset -Preset selftest_hrrp -CalibrationJson .\bench\profiles\selftest_calibration.json
 ```
 
-上例将第 4 节的校准值同时用于验包和正式采集。去掉 `-AutoCalibrate` 则只检查前置报告，缺报告会停止。开启校准且只有原始测量文件时，仍需人工确认自测通过。桌面可加 `-ShowGui` 观摩实时 ISAR，SSH 保持默认无头模式。
+上例将第 4.4 节的校准值同时用于验包和采集。已有自测报告须有布尔值 `passed=true`。未指定目录或自动校准时只有原始测量文件，按提示人工确认。单独传 `-CountSelfTestSession` 和 `-DdsSelfTestSession` 时只检查前置报告，缺报告会停止。
+
+`-SkipPrereqCheck` 显式跳过前置检查。`-ColdBoot` 可重烧 `.3` 和 `.2`。桌面可加 `-ShowGui` 观摩实时 ISAR，SSH 保持默认无头模式。
 
 手动时先核验前两项。接收器可在收满后退出，中继须保留至 UXR 和 ILA 都完成。
 
@@ -542,11 +542,13 @@ JSON 中对应的三个字段为 `mean_range_err_m`、`mean_vel_err_mps`、`equi
 
 ### 4.4 用前两机箱自测结果自动校准
 
-`dryrun`、`capture start` 和 `run-preset` 的 `selftest_hrrp`、`single_zxt4`、`single_rcs10`、`multiframe` 均支持 `-AutoCalibrate`。至少给一个自测会话，填绝对路径或 `-SessionRoot` 下的短目录名。先用 `-DryRun` 读取真实结果，核对 `AUTO_CAL` 中的来源、公式和生效值。
+`dryrun`、`capture start` 和 `run-preset` 的 `selftest_hrrp`、`single_zxt4`、`single_rcs10`、`multiframe` 均可用 `-CalibrationJson` 自动启用校准。`countSession` 和 `ddsSession` 至少填一项，支持 `-SessionRoot` 下的短目录名或绝对路径。先用 `-DryRun` 读取真实结果，核对 `AUTO_CAL` 中的配置文件、报告来源、公式和生效值。
 
 ```powershell
-.\bench\exp.ps1 dryrun -Session $s -AutoCalibrate -CountSelfTestSession $countDir -DdsSelfTestSession $ddsDir -DryRun
+.\bench\exp.ps1 dryrun -Session $s -CalibrationJson .\bench\profiles\selftest_calibration.json -DryRun
 ```
+
+`-CountSelfTestSession` 和 `-DdsSelfTestSession` 可逐项覆盖 JSON 中的目录。不用 JSON 时，仍可用 `-AutoCalibrate` 加其中一个或两个目录。
 
 - `.3` 优先读 `selftest_count_result.json` 的 `rv`，否则取最新的 `dryrun_*\rv_error_summary.json`。`RangeOffsetM` 直接采用 `suggest_range_offset_m`，缺字段时取 `-range_err_m.mean`。
 - `.1` 优先读 `selftest_dds_result.json` 的 `lo`，否则取最新的 `lo_eval_*.json`。`LoOffsetUs = -commonOffsetUs`，仅补偿硬件公共时延。中继已将 `.3` 距偏用于 HRRP 和 LO，**不要再扣一次等效时延**。
@@ -581,7 +583,7 @@ JSON 中对应的三个字段为 `mean_range_err_m`、`mean_vel_err_mps`、`equi
 在服务器桌面实时查看图像，并沿用前两机箱的校准。第 4.4 节列出的四种预设也可直接加 `-ShowGui`。
 
 ```powershell
-.\bench\exp.ps1 capture start -Receiver viewer -ShowGui -MaxCpiFrames 20 -Session $s -AutoCalibrate -CountSelfTestSession $countDir -DdsSelfTestSession $ddsDir
+.\bench\exp.ps1 capture start -Receiver viewer -ShowGui -MaxCpiFrames 20 -Session $s -CalibrationJson .\bench\profiles\selftest_calibration.json
 ```
 
 强制 OpenCL，做特显点补偿并存图。

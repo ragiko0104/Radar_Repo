@@ -107,6 +107,59 @@ function Test-SelfTestPreviews {
         'SKIP selftest_count','CONFIRM .1 SD') @('CONFIRM selftest_count','CONFIRM selftest_dds')
 }
 
+function Test-CalibrationJsonPreviews {
+    param([string]$Base, [string]$Offsets)
+    $template = "$bench\profiles\selftest_calibration.json"
+    $cfg = Read-BenchCalibrationConfig $template
+    Assert-Result ($cfg.path -eq $template -and ($cfg.countSession -or $cfg.ddsSession)) 'repository calibration template'
+
+    $path = "$Base\selftest calibration.json"
+    $opts = @{SessionRoot=$Base; CalibrationJson=$path}
+    Assert-Rejected { & $cli dryrun @opts -DryRun } 'Missing CalibrationJson'
+    foreach ($sessions in @{countSession='count'; ddsSession='dds'}, @{countSession="$Base\count"; ddsSession="$Base\dds"}) {
+        Write-BenchText $path (ConvertTo-Json $sessions)
+        Assert-Preview dryrun '' $opts @("calibrationJson='$path'",$Offsets)
+        Assert-Preview capture start ($opts.Clone()) @("calibrationJson='$path'",$Offsets)
+        $text = & $cli run-preset -Preset selftest_hrrp @opts -DryRun 6>&1 | Out-String -Width 8192
+        Assert-Result ([regex]::Matches($text,[regex]::Escape($Offsets)).Count -eq 2) 'JSON offsets for HRRP dryrun and capture'
+        foreach ($side in 'count','dds') {
+            Assert-Result ($text.Contains("Only raw calibration data available in $Base\$side")) "confirm raw $side data"
+        }
+    }
+    foreach ($name in 'single_zxt4','single_rcs10','multiframe') {
+        Assert-Preview run-preset '' ($opts + @{Preset=$name}) @("calibrationJson='$path'",$Offsets)
+    }
+    Assert-Preview dryrun '' ($opts + @{AutoCalibrate=$true; LoOffsetUs=0}) @('CLI override','--range-offset-m -32.55 --lo-offset-us 0')
+    Write-BenchText $path '{"countSession":"count","ddsSession":"missing"}'
+    Assert-Preview dryrun '' ($opts + @{DdsSelfTestSession='dds'}) @($Offsets)
+    Write-BenchText $path '{"countSession":"missing","ddsSession":"dds"}'
+    Assert-Preview dryrun '' ($opts + @{CountSelfTestSession='count'; RangeOffsetM=0}) @('--range-offset-m 0 --lo-offset-us -0.141')
+
+    Write-BenchText $path '{"countSession":" count ","note":"RV only"}'
+    $cfg = Read-BenchCalibrationConfig $path
+    Assert-Result ($cfg.countSession -eq 'count' -and $null -eq $cfg.ddsSession) 'trimmed count and absent DDS'
+    Assert-Preview dryrun '' $opts @('--range-offset-m -32.55 --lo-offset-us -0.095')
+    Write-BenchText $path '{"countSession":"  ","ddsSession":"dds","comment":"LO only"}'
+    Assert-Result ($null -eq (Read-BenchCalibrationConfig $path).countSession) 'blank count normalized to null'
+    Assert-Preview dryrun '' $opts @('--range-offset-m -90 --lo-offset-us -0.141')
+
+    foreach ($bad in '{}','{"countSession":"","ddsSession":" "}','{"countSession":null}') {
+        Write-BenchText $path $bad
+        Assert-Rejected { & $cli dryrun @opts -DryRun } 'at least one.*countSession.*ddsSession'
+    }
+    foreach ($bad in '[{"countSession":"count"}]','[]','null','"count"','42') {
+        Write-BenchText $path $bad
+        Assert-Rejected { & $cli dryrun @opts -DryRun } 'JSON object'
+    }
+    Write-BenchText $path '{"countSession":'
+    Assert-Rejected { & $cli dryrun @opts -DryRun } 'Cannot read calibration JSON'
+    Write-BenchText $path '{"countSession":["count"]}'
+    Assert-Rejected { & $cli dryrun @opts -DryRun } 'string.*countSession'
+    Write-BenchText $path '{"countSession":"count","ddsSesion":"dds"}'
+    Assert-Rejected { & $cli dryrun @opts -DryRun } 'Unknown.*ddsSesion'
+    Assert-Rejected { & $cli run-preset -Preset selftest_dds @opts -DryRun } 'Invalid option'
+}
+
 function Test-CalibrationPreviews {
     $base = "$root\calibration"
     $count = "$base\count"
@@ -123,6 +176,7 @@ function Test-CalibrationPreviews {
     Write-BenchText $loPath '{"commonOffsetUs":0.141}'
     $opts = @{SessionRoot=$base; AutoCalibrate=$true; CountSelfTestSession='count'; DdsSelfTestSession=$dds}
     $offsets = '--range-offset-m -32.55 --lo-offset-us -0.141'
+    Test-CalibrationJsonPreviews $base $offsets
     Assert-Preview dryrun '' $opts @('AUTO_CAL',$rvPath,$loPath,'-commonOffsetUs','RangeOffsetM=-32.55 LoOffsetUs=-0.141',$offsets)
     Assert-Preview capture start ($opts + @{ShowGui=$true}) @($offsets,'hrrp_realtime_isar_viewer.py') @('--no-gui')
     Assert-Preview dryrun '' ($opts + @{LoOffsetUs=-0.2}) @('CLI override','--range-offset-m -32.55 --lo-offset-us -0.2')
@@ -150,10 +204,15 @@ function Test-CalibrationPreviews {
         $null -eq $cal.rangeOffsetM -and $null -eq $cal.countSource) 'DDS only, zero delay'
     Assert-Preview run-preset '' ($opts + @{Preset='selftest_hrrp'}) @("CHECK $countResult","CHECK $ddsResult",
         '--range-offset-m -12.5 --lo-offset-us 0','--no-gui')
+    $jsonOpts = @{SessionRoot=$base; Preset='selftest_hrrp'; CalibrationJson="$base\prerequisites.json"}
+    Write-BenchText $jsonOpts.CalibrationJson '{"countSession":"count","ddsSession":"dds"}'
+    Assert-Preview run-preset '' $jsonOpts @("CHECK $countResult passed=true","CHECK $ddsResult passed=true",
+        '--range-offset-m -12.5 --lo-offset-us 0')
     Assert-Preview dryrun '' @{AutoCalibrate=$true; CountSelfTestSession=$count} @('--range-offset-m -12.5 --lo-offset-us -0.095')
     Assert-Preview dryrun '' @{SessionRoot=$base; AutoCalibrate=$true; DdsSelfTestSession='dds'} @('--range-offset-m -90 --lo-offset-us 0')
     Write-BenchText $ddsResult '{"passed":false,"lo":{"commonOffsetUs":0.14}}'
     Assert-Rejected { & $cli run-preset -Preset selftest_hrrp @opts -DryRun } 'Prerequisite failed'
+    Assert-Rejected { & $cli run-preset @jsonOpts -DryRun } 'Prerequisite failed'
     Write-BenchText $ddsResult '{"lo":{"commonOffsetUs":"Infinity"}}'
     Assert-Rejected { & $cli dryrun @opts -DryRun } 'finite.*commonOffsetUs'
     Write-BenchText $ddsResult '{"lo":{}}'
@@ -489,9 +548,10 @@ try {
     Assert-Preview help eval-md @{} @('-TipGateBounds','-HrrpFrameIds','-Sessions','-BatchFrameSelection','-TrackGateM')
     Assert-Preview help init @{} @('-TargetIndices','-TargetsJson','targets_truth.json')
     Assert-Preview help rv-error @{} @('-RvCsv','-RangeOffsetM','-LoOffsetUs','-JsonOut','-RvMatchGateM')
-    Assert-Preview help dryrun @{} @('-AutoCalibrate','-CountSelfTestSession','-DdsSelfTestSession')
-    Assert-Preview help capture @{} @('-NoIsarRender','-ComputeBackend','-ViewerPhaseComp','-CyclicPlayback','-AutoCalibrate','-ShowGui')
-    Assert-Preview help run-preset @{} @('single_zxt4','single_rcs10','multiframe','-ColdBoot','-AutoCalibrate','-ShowGui')
+    $calibrationExample = '-CalibrationJson .\bench\profiles\selftest_calibration.json'
+    Assert-Preview help dryrun @{} @($calibrationExample,'-AutoCalibrate','-CountSelfTestSession','-DdsSelfTestSession')
+    Assert-Preview help capture @{} @($calibrationExample,'-NoIsarRender','-ComputeBackend','-ViewerPhaseComp','-CyclicPlayback','-AutoCalibrate','-ShowGui')
+    Assert-Preview help run-preset @{} @($calibrationExample,'single_zxt4','single_rcs10','multiframe','-ColdBoot','-AutoCalibrate','-ShowGui')
     Assert-Preview init '' @{Tag='trial'} @('SESSION=','_trial')
     # A new powershell.exe -File binds script parameter defaults before PSScriptRoot is set.
     $external = & "$PSHOME\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $cli capture start -SessionRoot $preview -Mode B -RangeOffsetM -90 -LoOffsetUs -0.095 -DryRun

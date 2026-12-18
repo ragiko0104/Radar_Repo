@@ -270,15 +270,15 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 
 **从 UXR CH4 拆下 `.1` 合路 RF，接回混频器 LO 口，核对 UXR CH1 仍接去斜拍频的 −20 dB 耦合抽头。** 核对 AWG CH4 两路功分至 `.3`、`.2`，手动确认 `.2` 的 COM23 偏压。配置 DDS 前暂停 B12。本项改用 33.2 ms 完整 `zxt4` 帧。
 
-一键执行时输入前两项**预设会话目录**，脚本检查两份结果均为 `passed=true`。省略目录时按提示人工确认，`-SkipPrereqCheck` 显式跳过前置检查。需要重烧两块接收板时加 `-ColdBoot`。
+推荐将前两项 `SESSION=` 的目录短名分别填入 [selftest_calibration.json](../bench/profiles/selftest_calibration.json) 的 `countSession`（`.3`）和 `ddsSession`（`.1`）。后续联调复用该文件，无需每次输入两个长目录名。
 
 ```powershell
-$countSession = Read-Host 'selftest_count 会话目录'
-$ddsSession = Read-Host 'selftest_dds 会话目录'
-.\bench\exp.ps1 run-preset -Preset selftest_hrrp -Mode A -MaxCpiFrames 20 -AutoCalibrate -CountSelfTestSession $countSession -DdsSelfTestSession $ddsSession
+.\bench\exp.ps1 run-preset -Preset selftest_hrrp -Mode A -MaxCpiFrames 20 -CalibrationJson .\bench\profiles\selftest_calibration.json
 ```
 
-上例同时为验包和采集换算偏移，见第 4 节。省略 `-AutoCalibrate` 时只检查前置报告。开启校准且只有原始测量文件时，仍需人工确认自测通过。桌面可加 `-ShowGui` 观摩实时 ISAR，SSH 保持默认无头模式。
+上例同时为验包和采集换算偏移，见第 4 节。已有自测报告须满足 `passed=true`。未指定目录或自动校准时只有原始测量文件，按提示人工确认。若只需核对前置报告，单独传 `-CountSelfTestSession` 和 `-DdsSelfTestSession`。
+
+`-SkipPrereqCheck` 显式跳过前置检查。需要重烧两块接收板时加 `-ColdBoot`。桌面可加 `-ShowGui` 观摩实时 ISAR，SSH 保持默认无头模式。
 
 分步时先按前两项判据核验。接收器采满 20 个完整 CPI 后，保持中继运行至 CH1 处理和 ILA 导出完成。
 
@@ -721,13 +721,15 @@ fprintf('DDS_COLDBOOT_CONFIG_PASS\n');
 
 ### 用前两机箱自测结果校准中继
 
-在 RV 工程根目录沿用分步自测中的 `$countSession`、`$ddsSession` 和第 1.2 节的本轮目录。以下参数作用于后续中继，不改变 DDS 配置文件。
+在 RV 工程根目录沿用联调时填写的 `selftest_calibration.json` 和第 1.2 节的本轮目录。以下参数作用于后续中继，不改变 DDS 配置文件。
 
-`dryrun`、`capture start` 和 `run-preset` 的 `selftest_hrrp`、`single_zxt4`、`single_rcs10`、`multiframe` 均支持 `-AutoCalibrate`。至少给一个自测会话，填绝对路径或 `-SessionRoot` 下的短目录名。先用 `-DryRun` 读取真实结果，核对 `AUTO_CAL` 中的来源、公式和生效值。
+`dryrun`、`capture start` 和 `run-preset` 的 `selftest_hrrp`、`single_zxt4`、`single_rcs10`、`multiframe` 均可用 `-CalibrationJson` 自动启用校准。`countSession` 和 `ddsSession` 至少填一项，支持 `-SessionRoot` 下的短目录名或绝对路径。先用 `-DryRun` 读取真实结果，核对 `AUTO_CAL` 中的配置文件、报告来源、公式和生效值。
 
 ```powershell
-.\bench\exp.ps1 dryrun -Session $env:SESSION -Mode $HRRP_MODE -AutoCalibrate -CountSelfTestSession $countSession -DdsSelfTestSession $ddsSession -DryRun
+.\bench\exp.ps1 dryrun -Session $env:SESSION -Mode $HRRP_MODE -CalibrationJson .\bench\profiles\selftest_calibration.json -DryRun
 ```
+
+`-CountSelfTestSession` 和 `-DdsSelfTestSession` 可逐项覆盖 JSON 中的目录。不用 JSON 时，仍可用 `-AutoCalibrate` 加其中一个或两个目录。
 
 - `.3` 优先读 `selftest_count_result.json` 的 `rv`，否则取最新的 `dryrun_*\rv_error_summary.json`。`RangeOffsetM` 直接采用 `suggest_range_offset_m`，缺字段时取 `-range_err_m.mean`。
 - `.1` 优先读 `selftest_dds_result.json` 的 `lo`，否则取最新的 `lo_eval_*.json`。`LoOffsetUs = -commonOffsetUs`，仅补偿硬件公共时延。中继已将 `.3` 距偏用于 HRRP 和 LO，**不要再扣一次等效时延**。
@@ -878,7 +880,7 @@ $smokeDir = Join-Path $env:SESSION ("net_smoke_{0:yyyyMMdd_HHmmssfff}" -f (Get-D
 以下单帧命令会同时启动接收器与中继，**与下方双窗口方案任选其一**。在 RV 工程根目录运行，沿用第 4 节的自测会话。验收及示波器采集结束后执行 `.\bench\exp.ps1 capture stop -Session $env:SESSION`。
 
 ```powershell
-.\bench\exp.ps1 capture start -Session $env:SESSION -Mode $HRRP_MODE -Receiver viewer -ShowGui -AutoCalibrate -CountSelfTestSession $countSession -DdsSelfTestSession $ddsSession
+.\bench\exp.ps1 capture start -Session $env:SESSION -Mode $HRRP_MODE -Receiver viewer -ShowGui -CalibrationJson .\bench\profiles\selftest_calibration.json
 ```
 
 第 4 节列出的四种 `run-preset` 也支持 `-ShowGui`。仅限 viewer，不能与 `-Receiver udp` 或 `-NoIsarRender` 同用。SSH 下省略 `-ShowGui`，脚本默认传 `--no-gui`，仍会成像，可加 `-SavePng` 存图。

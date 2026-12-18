@@ -194,9 +194,35 @@ function Parse-BenchDryRunSummary {
 }
 
 function Read-CalibrationJson {
-    param([string]$Path)
-    try { ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Path)) }
+    param([string]$Path, [switch]$RequireObject)
+    try {
+        $json = [IO.File]::ReadAllText($Path)
+        # Check the root before PowerShell can unwrap a single-element array.
+        if ($RequireObject -and !$json.TrimStart().StartsWith('{')) { throw 'Expected a JSON object' }
+        ConvertFrom-Json -InputObject $json
+    }
     catch { throw "Cannot read calibration JSON '$Path': $($_.Exception.Message)" }
+}
+
+function Read-BenchCalibrationConfig {
+    param([string]$Path)
+    $file = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    if ($file -isnot [IO.FileInfo]) { throw "Missing CalibrationJson file: $Path" }
+    $doc = Read-CalibrationJson $file.FullName -RequireObject
+    $config = [pscustomobject]@{path=$file.FullName; countSession=$null; ddsSession=$null}
+    foreach ($property in $doc.PSObject.Properties) {
+        $field = $property.Name
+        if ($field -cin 'comment','note') { continue }
+        if ($field -cnotin 'countSession','ddsSession') { throw "Unknown CalibrationJson field '$field' in $Path" }
+        $value = $property.Value
+        if ($null -eq $value) { continue }
+        if ($value -isnot [string]) { throw "Expected a session path string for $field in $Path" }
+        if ($value.Trim()) { $config.$field = $value.Trim() }
+    }
+    if (!$config.countSession -and !$config.ddsSession) {
+        throw "CalibrationJson requires at least one of countSession or ddsSession in $Path"
+    }
+    $config
 }
 
 function Read-CalibrationReport {

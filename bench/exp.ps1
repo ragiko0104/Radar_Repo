@@ -51,6 +51,7 @@ param(
     [string]$TargetIds = 'auto', [string]$TipGateBounds = '-0.85,-0.36', [double]$TipGateOffset = 0,
     [ValidateNotNullOrEmpty()][string]$HrrpFrameIds,
     [ValidateSet('single_zxt4','single_rcs10','multiframe','selftest_count','selftest_dds','selftest_hrrp')][string]$Preset,
+    [ValidateNotNullOrEmpty()][string]$CalibrationJson,
     [ValidateNotNullOrEmpty()][string]$CountSelfTestSession, [ValidateNotNullOrEmpty()][string]$DdsSelfTestSession,
     [switch]$AutoCalibrate, [switch]$SkipPrereqCheck,
     [switch]$ColdBoot, [switch]$SkipAwg, [switch]$WithIla, [switch]$WithUxr, [switch]$NoEval,
@@ -100,8 +101,10 @@ selftest_dds 默认检查 AWG 和 UXR，-SkipAwg 仅检查 UXR。
 @dryrun 接收 RV 数据并验证打包，不向 .1 或 .2 发包。
 .\exp.ps1 dryrun -MaxFrames 3 -DtSec 0 -RangeOffsetM -90 -LoOffsetUs -0.095
 .\exp.ps1 dryrun -TargetsJson .\motion.json -RvMatchGateM 500 -RvErrorInterval 1
+.\bench\exp.ps1 dryrun -CalibrationJson .\bench\profiles\selftest_calibration.json -DryRun
 .\exp.ps1 dryrun -AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01 -DryRun
-使用 -AutoCalibrate 时至少指定一侧自测目录（绝对路径或 -SessionRoot 下短名）。.3 修正距离，.1 只取 -commonOffsetUs。
+-CalibrationJson 自动启用校准。countSession 和 ddsSession 至少填一项（绝对路径或 -SessionRoot 下短名），命令行目录逐项优先。
+.3 修正距离，.1 只取 -commonOffsetUs。
 显式 -RangeOffsetM、-LoOffsetUs 分别优先。-DryRun 也读取真实校准文件。
 默认打印距速误差，-NoRvError 可关闭。
 @rv-error 离线评估 RV 平均误差和链路时延。默认优先会话 CSV，其次最新 dryrun 的 CSV。
@@ -110,9 +113,10 @@ selftest_dds 默认检查 AWG 和 UXR，-SkipAwg 仅检查 UXR。
 真值缺省取会话或 default10。按 t=0 比较，距离和本振两种校准建议不要同时应用。
 @capture 先启动接收器，随后启动中继。单帧用 -DtSec 0，多帧可改用 -UseSchedule。
 .\exp.ps1 capture start -Receiver viewer -SavePng -MaxCpiFrames 10 -MaxRvFrames 0
+.\bench\exp.ps1 capture start -CalibrationJson .\bench\profiles\selftest_calibration.json -DryRun
 .\exp.ps1 capture start -ShowGui -AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01
 SSH 默认 --no-gui。桌面用 -ShowGui 实时刷新 ISAR，仅限 viewer，与 -NoIsarRender 互斥。
--AutoCalibrate 至少给一个自测目录，偏移换算和显式覆盖规则同 dryrun。
+-CalibrationJson 自动启用校准，也可用 -AutoCalibrate 加至少一个自测目录。覆盖规则同 dryrun。
 .\exp.ps1 capture start -CyclicPlayback -EpochStepSec 0.2 -MaxCpiFrames 25 -ViewerPhaseComp dominant -ComputeBackend opencl
 循环模式使用固定步长，不能同时用 -UseSchedule 或 -DtSec。-MaxCpiFrames 计完整 CPI。
 viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu，首项为默认值。
@@ -159,10 +163,11 @@ viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu�
 .\exp.ps1 run-preset -Preset selftest_count [-ColdBoot] [-SkipAwg] [-WithIla] -DryRun
 .\exp.ps1 run-preset -Preset selftest_dds [-Channel 1..4] [-SkipAwg] -DryRun
 selftest_dds 默认使用 UXR CH4，推表后用 zxt4 恢复 33.2 ms 帧同步。已有外部 33.2 ms 触发或已播放 zxt4 时可用 -SkipAwg 跳过 AWG 预检与下发。
+.\bench\exp.ps1 run-preset -Preset selftest_hrrp -CalibrationJson .\bench\profiles\selftest_calibration.json -DryRun
 .\exp.ps1 run-preset -Preset selftest_hrrp -CountSelfTestSession 目录 -DdsSelfTestSession 目录 -DryRun
 前置结果缺省时须确认两项自测均已通过，可用 -SkipPrereqCheck 显式跳过。
-selftest_hrrp、single_zxt4、single_rcs10、multiframe 可加 -AutoCalibrate 自动校准 dryrun 和采集。
-至少提供 -CountSelfTestSession 或 -DdsSelfTestSession，显式偏移优先。仅传目录不会自动改偏移。
+selftest_hrrp、single_zxt4、single_rcs10、multiframe 用 -CalibrationJson 自动校准验包和采集。
+也可用 -AutoCalibrate 加至少一个自测目录。命令行目录和偏移逐项优先。仅传目录不会自动改偏移。
 上述预设默认 --no-gui，桌面 viewer 可加 -ShowGui 实时刷新 ISAR，与 -NoIsarRender 互斥。
 .\exp.ps1 run-preset -Preset single_zxt4 -Mode A -Tag uxr -WithIla -WithUxr -MaxCpiFrames 20 -DryRun
 .\exp.ps1 run-preset -Preset single_rcs10 -LoOffsetUs -0.095 -RangeOffsetM -90 -SkipAwg -NoEval -DryRun
@@ -581,7 +586,7 @@ if ($Command -eq 'capture') {
 
 # Reject misplaced options so a typo cannot silently change a hardware command.
 $rvOptions = 'TargetsJson LoOffsetUs RangeOffsetM RvMatchGateM'
-$calibrationOptions = 'AutoCalibrate CountSelfTestSession DdsSelfTestSession'
+$calibrationOptions = 'AutoCalibrate CalibrationJson CountSelfTestSession DdsSelfTestSession'
 $liveOptions = "$rvOptions $calibrationOptions NoRvError RvErrorInterval"
 $receiverOptions = 'Receiver SavePng ShowGui NoIsarRender ViewerPhaseComp ComputeBackend'
 $allowed = @{
@@ -649,8 +654,18 @@ $valid = ('Command SubCommand Profile SessionRoot Session Mode DryRun Verbose De
 foreach ($option in $PSBoundParameters.Keys) {
     if ($option -notin $valid) { throw "Invalid option -$option for $key" }
 }
+if ($CalibrationJson) {
+    $calibrationConfig = Read-BenchCalibrationConfig (Get-BenchPath $CalibrationJson)
+    $AutoCalibrate = $true
+    if (!$PSBoundParameters.ContainsKey('CountSelfTestSession') -and $calibrationConfig.countSession) {
+        $CountSelfTestSession = $calibrationConfig.countSession
+    }
+    if (!$PSBoundParameters.ContainsKey('DdsSelfTestSession') -and $calibrationConfig.ddsSession) {
+        $DdsSelfTestSession = $calibrationConfig.ddsSession
+    }
+}
 if ($AutoCalibrate -and !$CountSelfTestSession -and !$DdsSelfTestSession) {
-    throw '-AutoCalibrate requires at least one self-test session directory: -CountSelfTestSession or -DdsSelfTestSession'
+    throw '-AutoCalibrate requires -CalibrationJson, -CountSelfTestSession or -DdsSelfTestSession'
 }
 if ($ShowGui -and $Receiver -ne 'viewer') { throw 'ShowGui requires -Receiver viewer' }
 if ($ShowGui -and $NoIsarRender) { throw 'ShowGui conflicts with NoIsarRender' }
@@ -693,7 +708,9 @@ if ($AutoCalibrate) {
     }
     if ($PSBoundParameters.ContainsKey('RangeOffsetM')) { $rangeRule += ' (CLI override)' }
     if ($PSBoundParameters.ContainsKey('LoOffsetUs')) { $loRule += ' (CLI override)' }
-    Write-Host "AUTO_CAL .3 $rangeRule | .1 $loRule | RangeOffsetM=$RangeOffsetM LoOffsetUs=$LoOffsetUs"
+    $calibrationLog = "AUTO_CAL .3 $rangeRule | .1 $loRule | RangeOffsetM=$RangeOffsetM LoOffsetUs=$LoOffsetUs"
+    if ($CalibrationJson) { $calibrationLog += " | calibrationJson='$($calibrationConfig.path)'" }
+    Write-Host $calibrationLog
 }
 $meta = $null
 if ($Command -notin 'init','preflight','bias','run-preset') {
