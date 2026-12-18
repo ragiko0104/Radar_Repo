@@ -285,9 +285,9 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 .\bench\exp.ps1 run-preset -Preset selftest_hrrp -CalibrationJson .\bench\profiles\selftest_calibration.json
 ```
 
-上例将第 4.4 节的校准值同时用于验包和采集。已有自测报告须有布尔值 `passed=true`。未指定目录或自动校准时只有原始测量文件，按提示人工确认。单独传 `-CountSelfTestSession` 和 `-DdsSelfTestSession` 时只检查前置报告，缺报告会停止。
+上例将第 4.4 节的距偏和本振校准值同时用于验包和采集。`selftest_hrrp` 两步的外推时间均为 `0`，不接受 `-DtSec`。需补偿帧内 `1.2 ms` 时用下方手工流程。已有自测报告须有布尔值 `passed=true`。未指定目录或自动校准时只有原始测量文件，按提示人工确认。单独传 `-CountSelfTestSession` 和 `-DdsSelfTestSession` 时只检查前置报告，缺报告会停止。
 
-`-SkipPrereqCheck` 显式跳过前置检查。`-ColdBoot` 可重烧 `.3` 和 `.2`。仅在服务器远程桌面内直接打开的 PowerShell 中加 `-ShowGui`，SSH 保持默认无头模式。预设需保留 BIN，长时间观摩请按第 3.3 节单独运行 `capture start -ShowGui -NoSaveBin -MaxCpiFrames 0`。
+`-SkipPrereqCheck` 显式跳过前置检查。`-ColdBoot` 可重烧 `.3` 和 `.2`。仅在服务器远程桌面内直接打开的 PowerShell 中加 `-ShowGui`，SSH 保持默认无头模式。预设需保留 BIN，长时间观摩请按第 3.3 节单独运行 `capture start -DtSec 0.0012 -ShowGui -NoSaveBin -MaxCpiFrames 0`。
 
 手动时先核验前两项。接收器可在收满后退出，中继须保留至 UXR 和 ILA 都完成。
 
@@ -555,7 +555,7 @@ Get-Content -Encoding UTF8 -Raw "$plan\rv_push_summary.json" | ConvertFrom-Json
 .\bench\exp.ps1 awg -Waveform rcs10 -Background -Session $s
 ```
 
-后台上传先按第 5.1 节查 `awg` 日志。确认 `AWG_TX_DONE`、`logs\result_awg_*.json` 中的目标数、电平和点数，再验包。连续重播同一帧时保持 `-DtSec 0`，33.2 ms 是播放周期，场景历元没有前进。
+后台上传先按第 5.1 节查 `awg` 日志。确认 `AWG_TX_DONE`、`logs\result_awg_*.json` 中的目标数、电平和点数，再验包。本步 `dryrun` 固定用 `-DtSec 0`，只核对 `.3` 在 `t=0` 的测速测距与真值，不下发本振。第 5.1 节手工采集要补偿同帧 RV 到 ISAR 的 `1.2 ms`，传 `-DtSec 0.0012`。
 
 ```powershell
 .\bench\exp.ps1 dryrun -MaxFrames 3 -DtSec 0 -RvMatchGateM 500 -RvErrorInterval 1 -Session $s
@@ -622,7 +622,7 @@ JSON 中对应的三个字段为 `mean_range_err_m`、`mean_vel_err_mps`、`equi
 
 ### 5.1 启动并监看实时特显点 ISAR
 
-沿用第 4 节验包通过的会话、自测校准文件和 `zxt4` 连续波形。将 RV 测距结果外推 1.2 ms 至 ISAR 首脉冲，采集 20 个完整 CPI 供第 5.2 节评估。需要手动调整时，可用 `-RangeOffsetM`、`-LoOffsetUs` 逐项覆盖校准值。
+沿用第 4 节验包通过的会话、自测校准文件和 `zxt4` 连续波形。`capture start` 的 `-DtSec` 默认为 `0`，仅做零外推基线对比或纯链路联测时保留该值。手工传 `-DtSec 0.0012` 将 RV 测距结果外推 1.2 ms 至 ISAR 首脉冲，采集 20 个完整 CPI 供第 5.2 节评估。需要手动调整时，可用 `-RangeOffsetM`、`-LoOffsetUs` 逐项覆盖校准值。
 
 ```powershell
 .\bench\exp.ps1 capture start -DtSec 0.0012 -MaxCpiFrames 20 -ComputeBackend auto -ViewerPhaseComp dominant -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s
@@ -729,6 +729,8 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag gui) -replace '^SESSION=', ''
 
 单帧预设依次新建会话、预检、人工确认、可选烧录、`arm`、`dds`、上传单帧、实收 3 帧验包、启动接收器和中继。默认等 20 个完整 CPI，按选项抓 ILA、UXR，停采后评估最后一个完整帧。`-NoEval` 可跳过评估。若用 `-SkipAwg` 复用已核实的连续波形，须在 DDS 完成后自行恢复触发。
 
+`single_zxt4`、`single_rcs10` 和 `selftest_hrrp` 均不接受独立的 `-DtSec`，验包和采集均沿用 `--dt-sec 0`。需精确补偿 `1.2 ms` 时，按第 5.1 节手工执行 `capture start -DtSec 0.0012`。
+
 **P0-2** 固定模式、目标、波形和已校准的距偏。每轮结束先停 AWG 输出，下一轮 DDS 前再次核对 B12。下例用相同距偏分别试两个 LO 偏移。
 
 ```powershell
@@ -747,42 +749,78 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag gui) -replace '^SESSION=', ''
 
 **先算段容量。** 64 GSa/s × 33.2 ms = **2.1248 GSa = 2,124,800,000 点/帧**。2 GiSa = 2,147,483,648 点，单段仅容一帧。连续存放 K 帧至少需要 K 倍单帧点数，另计间隙、段对齐等开销。先确认当前 AWG 模式的可用内存和波形长度。只能容纳一帧时走路径 B，或改用已备好的外部多帧循环源。
 
-路径 A / B 只区分播放方式，两者都可使用第 1 节的板卡模式。手工采集均从**新会话**开始，先完成第 2–3 节并沿用已确认的校准值。`0.2 s` 是相邻场景历元的物理步长，与 AWG 帧长、换批等待时间无关。
+路径 A / B 只区分播放方式，两者都可使用第 1 节的板卡模式。手工采集均从**新会话**开始，先完成第 2–3 节并沿用已确认的校准值。
+
+**物理历元步长与 `1.2 ms` RV→ISAR 偏置规则**
+
+- **硬件播放**　AWG 默认每帧 `33.2 ms = 1.2 ms RV + 32 ms ISAR`，`rvDurationSec = 1.2e-3`、`rvIsarGapSec = 0`。
+- **场景演化**　`Δt_scene = t_{k+1} - t_k` 表示生成相邻帧回波时目标飞行和微动推进的物理时间，与播放周期、换批等待无关。稀疏抽帧 `0:0.2:2.0` 共 11 帧，覆盖 2.0 s，步长为 `0.2 s`。连续实时帧 `0, 0.0332, 0.0664, … s` 的步长为 `0.0332 s`。
+- **单帧重播**　同一 `t=0` 帧反复播放时场景不推进。走第 5 节单帧采集，不能用 `-CyclicPlayback`，否则中继会按非零步长错误外推距离。需要多个物理历元时可按第 6.2 节分批生成。
+
+默认 RV 参考时刻为 `t_k`（`rv_ref_offset_s = 0`），同帧 ISAR PRI 0 在 `t_k + 0.0012 s`。除循环回卷边界外，中继从 `RV(k)` 外推到 `ISAR(k+1)` 需要 `Δt_scene + 0.0012 s`。MD_ZT 重建 ISAR 时刻时已计入帧内偏置，两个首脉冲相减后只剩 `Δt_scene`。
+
+| 指令或场景 | 是否手动加 `0.0012 s` | 填值与行为 |
+|---|---|---|
+| `dryrun` 验包 | 不加 | 保持 `-DtSec 0`（`--dt-sec 0`），核对 `.3` 的初始距速与真值，不发本振 |
+| 单帧 `capture start` | 物理补偿时加 | 默认 `-DtSec 0`，手工传 `-DtSec 0.0012` 将 RV 前推到同一场景的 ISAR 首脉冲 |
+| `selftest_hrrp`、`single_zxt4`、`single_rcs10` | 预设不加 | 内部均用 `0`，不接受独立 `-DtSec`。需补偿时改手工采集 |
+| 路径 A `capture start -CyclicPlayback -EpochStepSec` | 严格外推时加 | 原值传给 `--dt-sec`。稀疏填 `0.2012`，连续填 `0.0344` |
+| 路径 A `run-preset -Preset multiframe -CyclicPlayback` | 补偿时配 `-NoEval` | 默认中继和自动评估共用 `-EpochStepSec`，不能另传 `-CyclicEpochStepSec` |
+| 路径 A `eval-md -CyclicMode force -CyclicEpochStepSec` | 不加 | 填真实步长 `0.2` 或 `0.0332` |
+| 路径 B `awg -Waveform multiframe`、`run-preset -Preset multiframe` | 不加 | `-Epochs` 填 RV 段起始历元，如 `"0:0.2:2.0"` |
+| 路径 B `capture start -UseSchedule` | 中继自动加 | 按计划逐帧计算，不可再传 `-DtSec` |
+| 路径 B `eval-md` 默认读计划 | 不加 | 自动恢复 RV 和 ISAR 首脉冲时刻 |
+| `eval-md -Epochs` 显式覆盖 | 从 RV 历元换算时加 | 按 CPI 升序填对应的 ISAR 首脉冲绝对时刻 |
+| `eval-md -Sessions … -EpochStepSec` | 不加 | 填相邻选中帧的真实物理间隔 |
 
 ### 6.1 路径 A · 多帧循环回放，自动识别首末帧
 
 **手工路线**
 
-1. DDS 成功后，在 AWG 或外部源上启动已备好的 K 帧循环。确认目标配置、历元顺序、物理步长及帧同步一致。`-CyclicPlayback` 只设置中继步长，不生成、上传或启动循环波形。
+1. DDS 成功后，在 AWG 或外部源上启动已备好的 K 帧循环。确认目标配置、历元顺序、物理步长及帧同步一致。`-CyclicPlayback` 在手工采集时只设置中继外推时间，不生成、上传或启动循环波形。
 2. 先验包，核对 `Passed`、RV 误差和匹配数。循环中只有与初始历元对应的帧适合复核固定真值。若需要校准，回到第 4 节单帧操作。
 
 ```powershell
 .\bench\exp.ps1 dryrun -MaxFrames 3 -RvErrorInterval 1 -Session $s
 ```
 
-3. 建议采集 **M ≥ 2K** 个完整 CPI，给任意起录相位留出至少一个完整周期的覆盖量。K = 11 时建议 M = 25，若有丢帧再增加。`-EpochStepSec` 默认 0.2，须为正，直接传给中继 `--dt-sec`。`-CyclicPlayback` 不能与 `-DtSec` 或 `-UseSchedule` 并用。
+3. 建议采集 **M ≥ 2K** 个完整 CPI，给任意起录相位留出至少一个完整周期的覆盖量。K = 11 时建议 M = 25，若有丢帧再增加。
+
+`-CyclicPlayback` 与 `-DtSec`、`-UseSchedule` 互斥。`-EpochStepSec` 须为正，默认 `0.2`，脚本将原值传给中继 `--dt-sec`，**不会自动加 `0.0012`**。下例将采集和评估分开设置，采集传 `0.2 + 0.0012 = 0.2012`。
 
 ```powershell
-.\bench\exp.ps1 capture start -CyclicPlayback -EpochStepSec 0.2 -MaxCpiFrames 25 -Session $s
+.\bench\exp.ps1 capture start -CyclicPlayback -EpochStepSec 0.2012 -MaxCpiFrames 25 -Session $s
 .\bench\exp.ps1 capture status -Session $s
 ```
 
-4. 反复查 `capture status`。确认 `complete_cpi=25`、`lo_error=0` 且 viewer 已完成后，及时停中继并暂停循环源，避免继续追加无对应 BIN 的 RV。用与采集相同的步长评估。
+4. 反复查 `capture status`。确认 `complete_cpi=25`、`lo_error=0` 且 viewer 已完成后，及时停中继并暂停循环源，避免继续追加无对应 BIN 的 RV。评估用 `-CyclicMode force` 和真实步长 `0.2`。连续实时帧则将采集值改为 `0.0344`，评估值改为 `0.0332`。
 
 ```powershell
 .\bench\exp.ps1 capture stop -Service all -Session $s
 .\bench\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.2 -CyclicStrategy best_cycle -TargetIds auto -Session $s
 ```
 
-**一键路线**　外部循环波形先备好，启动预设前保持 B12 暂停。预设完成 DDS 并提示提供 RV 触发时，开始循环供 3 帧验包。确认仍在循环后输入 `YES`。默认采 25 个完整 CPI，停采后自动以 `force` 和同一步长评估。
+**一键路线**　外部循环波形先备好，启动预设前保持 B12 暂停。预设完成 DDS 并提示提供 RV 触发时，开始循环供 3 帧验包。确认仍在循环后输入 `YES`。默认采 25 个完整 CPI。
+
+预设停采后默认用 `force` 自动评估。中继 `--dt-sec` 和评估 `-CyclicEpochStepSec` 共用预设的 `-EpochStepSec`，预设不接受独立的 `-CyclicEpochStepSec`。下例保留正确的 `0.2 s` 评估步长，中继未补偿 `1.2 ms`。
 
 ```powershell
 .\bench\exp.ps1 run-preset -Preset multiframe -CyclicPlayback -MaxCpiFrames 25 -EpochStepSec 0.2 -Tag loop25
 ```
 
-已知 K 时可给循环预设或 `eval-md` 加 `-ExpectedCycleLength` 辅助选周期，例如 K = 11 时传 `-ExpectedCycleLength 11`。循环预设不传 `-Epochs`、`-TargetModel`，目标与循环源不同时须先按第 2 节指定匹配的目标配置。
+**需严格补偿时改用下列两步。** 加 `-NoEval` 避免将 `0.2012` 用作评估步长。采完后按预设打印的 `SESSION=` 指定新会话。连续实时帧同样分别传 `0.0344` 和 `0.0332`。
+
+```powershell
+.\bench\exp.ps1 run-preset -Preset multiframe -CyclicPlayback -MaxCpiFrames 25 -EpochStepSec 0.2012 -NoEval -Tag loop25
+$s = Read-Host '粘贴本轮预设打印的 SESSION 绝对路径（仅路径）'
+.\bench\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.2 -CyclicStrategy best_cycle -TargetIds auto -Session $s
+```
+
+已知 K 时可用 `-ExpectedCycleLength` 辅助选周期。例如 K = 11 时，自动评估将 `-ExpectedCycleLength 11` 传给循环预设，使用 `-NoEval` 时则传给后续的 `eval-md`。循环预设不传 `-Epochs`、`-TargetModel`，目标与循环源不同时须先按第 2 节指定匹配的目标配置。
 
 **怎样判断自动首末帧是否可信**
+
+> **路径 A 务必用 `-CyclicMode force`。** `auto` 未检出回卷时，若无计划且未显式指定历元，MD_ZT 会从 `frame_manifest.jsonl` 按 `dt_sec - 0.0012` 反推步长。若采集只传 `0.2`，会得到 `0.1988 s`。`force` 始终按给定的真实物理步长重建时间。
 
 | 环节 | MD_ZT 的行为与操作员复核项 |
 |---|---|
@@ -795,6 +833,10 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag gui) -replace '^SESSION=', ''
 ### 6.2 路径 B · 2 GiSa 分批单次播放
 
 > **先确认验包已开始，再给 3 次触发。** 前台 `dryrun` 会等中继结束后才集中显示输出。不要等屏幕出现 `READY RV` 才触发。可在另一个远端 PowerShell 窗口用 `Get-NetUDPEndpoint -LocalPort 12002` 确认本次中继已绑定 RV 端口。
+
+`awg -Waveform multiframe` 和 `run-preset -Preset multiframe` 的 `-Epochs` 都填 **RV 段起始物理历元**，不加 `0.0012 s`。`epoch_schedule.json` 保存 `epochs`、`isar_delay_s = 0.0012`（`rv_duration_sec + rv_isar_gap_sec`） 和 `rv_ref_offset_s = 0`，不存逐帧 `dt_sec`。
+
+`capture start -UseSchedule` 让中继使用 `--epoch-schedule`，自动计算 `dt_k = epochs[k+1] - epochs[k] + isar_delay_s - rv_ref_offset_s`。步长为 `0.2 s` 时，中继将 `dt_sec = 0.2012` 写入 `frame_manifest.jsonl`，不能再传 `-DtSec`。
 
 **一键路线**　以下为 0 到 2.0 s、间隔 0.2 s，共 11 个历元。默认 `-TargetModel zxt4`，RCS 场景加 `-TargetModel rcs10`。
 
@@ -842,7 +884,7 @@ Get-Content -LiteralPath "$s\frame_manifest.jsonl" -Tail 1 -Encoding UTF8
 .\bench\exp.ps1 eval-md -TargetIds auto -Session $s
 ```
 
-默认按计划和清单恢复时间。若 CPI 与线缆帧号独立计数，核实后用 `-HrrpFrameIds` 按 CPI 升序指定逐帧线缆号。`eval-md -Epochs` 表示按 CPI 升序的 **ISAR 首脉冲时刻**，与 AWG 的 RV 段起始历元有区别。
+`eval-md` 默认按计划和清单匹配帧号，RV 时刻为 `epochs`，ISAR 首脉冲时刻为 `epochs + 0.0012`，无需手工加偏置。若 CPI 与线缆帧号独立计数，核实后用 `-HrrpFrameIds` 按 CPI 升序指定逐帧线缆号。显式覆盖时，`eval-md -Epochs` 填各 CPI 的 **ISAR 首脉冲绝对时刻**。例如只评估两个 CPI，对应的 RV 历元为 `0.2 s` 和 `0.4 s`，则传 `-Epochs "0.2012,0.4012"`。
 
 ### 6.3 两条路径的验收
 
@@ -860,11 +902,11 @@ Get-Content -LiteralPath "$s\frame_manifest.jsonl" -Tail 1 -Encoding UTF8
 .\bench\exp.ps1 eval-md -Sessions "batch1,batch2,batch3" -BatchFrameSelection all -EpochStepSec 0.2 -TrackGateM 800
 ```
 
-`-EpochStepSec` 从 0 起按**选中的每一帧**递增。非等间隔时改用 `-Epochs` 给出等长、严格递增的 ISAR 首脉冲时刻。结果默认写到 `-SessionRoot` 下新建的 `eval_md_merged_<时间戳>\eval_md`，不改当前会话指针。可用 `-Session` 指定新的输出根目录。
+`-EpochStepSec` 填**相邻选中帧的真实物理间隔**，不加 `0.0012 s`。脚本从 0 起按该步长生成 ISAR 首脉冲相对时刻，再逐帧减 `0.0012 s` 还原 RV 时刻。非等间隔或需保留绝对起点时，用 `-Epochs` 给出与选中帧等长、严格递增的 ISAR 首脉冲绝对时刻。结果默认写到 `-SessionRoot` 下新建的 `eval_md_merged_<时间戳>\eval_md`，不改当前会话指针。可用 `-Session` 指定新的输出根目录。
 
 有轨迹时，`tip_trajectories_*.csv` 按目标和帧记录 `targetIndex`、`epochSec`、`tipPeakHz`、`tipRangeBin` 和拟合状态。默认导出 `eval_md_*_fig*.png`，无评估图窗时绘制 `eval_md_*_tip_tracks.png`。`-NoPlots` 跳过 PNG，保留 CSV。可从汇总 JSON 的 `tipCsvPath` 和 `pngPaths` 定位。
 
-> **同一 `t=0` 单帧重复播放**时，锥尖轨迹可能近似直线。采集仍用 `-DtSec 0`。离线测试关联时建议历元步长 **≤ 0.1 s**（如 `-EpochStepSec 0.0332`），或适当放宽 `-TrackGateM` 并核对有无串轨。重复帧只能验证处理流程，微动识别仍需每目标至少 9 个有效物理历元。
+> **重复播放同一 `t=0` 帧**不会产生新历元。手工采集用 `-DtSec 0.0012` 补偿帧内时差，仅零外推基线或纯链路联测用 `-DtSec 0`。离线测试关联时可模拟 ≤ 0.1 s 的间隔（如 `-EpochStepSec 0.0332`），或放宽 `-TrackGateM` 并核对有无串轨。轨迹可能近似直线，重复帧不能替代每目标至少 9 个有效微动历元。
 
 ## 7. 红线、排障与收尾
 

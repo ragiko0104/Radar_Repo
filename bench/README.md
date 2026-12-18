@@ -63,7 +63,7 @@
 
 ```powershell
 .\bench\exp.ps1 dryrun -CalibrationJson .\bench\profiles\selftest_calibration.json -DryRun
-.\bench\exp.ps1 capture start -CalibrationJson .\bench\profiles\selftest_calibration.json -ShowGui -NoSaveBin -MaxCpiFrames 0 -DryRun
+.\bench\exp.ps1 capture start -DtSec 0.0012 -CalibrationJson .\bench\profiles\selftest_calibration.json -ShowGui -NoSaveBin -MaxCpiFrames 0 -DryRun
 ```
 
 实际启动 `-ShowGui` 时，须在服务器远程桌面内直接打开 PowerShell。命令行的 `-CountSelfTestSession` 和 `-DdsSelfTestSession` 可分别覆盖 JSON 中的目录。也可沿用 `-AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01`，两个目录至少给一个。
@@ -72,20 +72,38 @@
 
 ## 循环多帧与实时成像
 
+**先看场景步长。** AWG 默认每帧 `33.2 ms = 1.2 ms RV + 32 ms ISAR`，段间无间隙。`Δt_scene = t_{k+1} - t_k` 是生成相邻帧回波时目标飞行和微动推进的物理时间，与播放周期、换批等待无关。稀疏 `0:0.2:2.0` 共 11 帧，步长 `0.2 s`。连续实时帧 `0, 0.0332, 0.0664, … s` 的步长为 `0.0332 s`。重复同一 `t=0` 帧须用单帧采集，不能用 `-CyclicPlayback`，否则会按非零步长错误外推距离。需要多个历元可用 P0-3 分批生成。
+
+**`1.2 ms` 偏置归属**　默认 RV 时刻为 `t_k`，ISAR PRI 0 在 `t_k + 0.0012 s`。除回卷边界外，`RV(k)` 到 `ISAR(k+1)` 要外推 `Δt_scene + 0.0012 s`。MD_ZT 已在重建 ISAR 时刻时计入偏置，相邻首脉冲间隔仍为 `Δt_scene`。
+
+| 指令 | `0.0012 s` 如何计入 |
+|---|---|
+| `dryrun` 验包 | 不加。保持 `-DtSec 0`（`--dt-sec 0`），核对 `.3` 在 `t=0` 的距速与真值，不发本振 |
+| 单帧 `capture start` | 手工传 `-DtSec 0.0012` 补偿。代码默认 `0`，仅零外推基线或纯链路联测保留 `-DtSec 0` |
+| `selftest_hrrp`、`single_zxt4`、`single_rcs10` | 均用 `0`，不接受独立 `-DtSec`。需补偿时改手工采集 |
+| 路径 A `capture start -CyclicPlayback` | 严格补偿时给 `-EpochStepSec` 加偏置，稀疏填 `0.2012`，连续填 `0.0344` |
+| 路径 A `run-preset -Preset multiframe -CyclicPlayback` | 默认中继和自动评估共用 `-EpochStepSec`，不接受独立 `-CyclicEpochStepSec`。加偏置时用 `-NoEval` 后手工评估 |
+| 路径 A `eval-md -CyclicMode force` | `-CyclicEpochStepSec` 填 `0.2` 或 `0.0332`，不加 |
+| 路径 B 分批生成、采集与评估 | `-Epochs` 填 RV 段起始历元，不加。`capture start -UseSchedule` 由中继自动加，`eval-md` 读计划时无需再加 |
+| `eval-md -Epochs` | 填 ISAR 首脉冲绝对时刻，从对应 RV 历元换算时加 |
+| `eval-md -Sessions … -EpochStepSec` | 填相邻选中帧的真实物理间隔，不加 |
+
+下例按 `0.2 s` 步长预演。前两行任选一种采集方式，停采后在同一会话执行第三行。最后一行是单帧关闭成像的独立示例。
+
 ```powershell
-.\bench\exp.ps1 run-preset -Preset multiframe -CyclicPlayback -TargetIndices "1..4" -EpochStepSec 0.2 -ExpectedCycleLength 11 -MaxCpiFrames 25 -ComputeBackend opencl -DryRun
-.\bench\exp.ps1 capture start -Receiver viewer -CyclicPlayback -EpochStepSec 0.2 -MaxCpiFrames 32 -ViewerPhaseComp dominant -ComputeBackend auto -SavePng -DryRun
-.\bench\exp.ps1 capture start -Receiver viewer -NoIsarRender -MaxCpiFrames 25 -DryRun
+.\bench\exp.ps1 run-preset -Preset multiframe -CyclicPlayback -TargetIndices "1..4" -EpochStepSec 0.2012 -NoEval -MaxCpiFrames 25 -ComputeBackend opencl -DryRun
+.\bench\exp.ps1 capture start -Receiver viewer -CyclicPlayback -EpochStepSec 0.2012 -MaxCpiFrames 32 -ViewerPhaseComp dominant -ComputeBackend auto -SavePng -DryRun
 .\bench\exp.ps1 eval-md -TargetIds auto -CyclicMode force -CyclicEpochStepSec 0.2 -CyclicStrategy best_cycle -ExpectedCycleLength 11 -NoPlots -DryRun
+.\bench\exp.ps1 capture start -DtSec 0.0012 -Receiver viewer -NoIsarRender -MaxCpiFrames 25 -DryRun
 ```
 
-循环预设使用已备好的外部 AWG 多帧波形，目标列表和步长须与回放内容一致。预设在预检、人工确认、可选冷启动、arm 和 DDS 后做 3 帧 RV 验包，提示确认循环播放，再启动接收器与中继。采满 `-MaxCpiFrames` 个完整 CPI 后停止采集并以 `force` 评估，`-NoEval` 可跳过。预设默认 25 帧，可按周期及丢帧情况调整。单独 `capture start` 默认不限帧，帧数上限只控制 viewer。保存 BIN 时可用 `capture wait -AutoStop` 等待并停采，或用 `capture stop` 手动停采。
+循环预设使用已备好的外部 AWG 多帧波形，目标列表和评估步长须与回放内容一致。预设在预检、人工确认、可选冷启动、arm 和 DDS 后做 3 帧 RV 验包，提示确认循环播放，再启动接收器与中继。采满 `-MaxCpiFrames` 个完整 CPI 后停止采集，默认以 `force` 自动评估。上例用 `-NoEval` 跳过自动评估，避免把 `0.2012` 当作场景步长。预设默认 25 帧，可按周期及丢帧情况调整。单独 `capture start` 默认不限帧，帧数上限只控制 viewer。保存 BIN 时可用 `capture wait -AutoStop` 等待并停采，或用 `capture stop` 手动停采。
 
 | 参数 | 作用 |
 |---|---|
-| `-CyclicPlayback -EpochStepSec 0.2` | 按固定物理步长传 `--dt-sec`，默认 0.2 s。与 `-UseSchedule`、`-DtSec` 互斥。循环预设不生成计划或逐批上传 |
+| `-CyclicPlayback -EpochStepSec` | 正数，默认 `0.2`，原值传给中继 `--dt-sec`，不自动加 `0.0012`。与 `-UseSchedule`、`-DtSec` 互斥。循环预设不生成计划或逐批上传 |
 | `-TargetIds auto` | MD_ZT 按 BIN 中出现的零基编号选取目标，也接受 `"0..9"`、`"0,2,5"`。真值随结果归档，真值标签和 BIN 槽号可不同 |
-| `-CyclicMode off/auto/force` | 默认关闭，auto 检测到回卷才解卷，force 强制重建历元。无等步长计划时请传正数 `-CyclicEpochStepSec` |
+| `-CyclicMode off/auto/force` | 默认 `off`。路径 A 务必用 `force` 加正数 `-CyclicEpochStepSec` 按真实步长重建时间。`auto` 未检出回卷且无计划、无显式历元时，从 `frame_manifest.jsonl` 按 `dt_sec - 0.0012` 反推，采集若填 `0.2` 会得到 `0.1988 s` |
 | `-CyclicStrategy best_cycle/merge_cycles` | 默认选最佳周期，或跨周期按历元择优。可传正整数 `-ExpectedCycleLength` 指定每周期帧数，省略则由 MD_ZT 推断 |
 | `-ShowGui` | 须在服务器远程桌面内直接打开的 PowerShell 中运行。SSH 保留默认 `--no-gui`。与 `-Receiver udp`、`-NoIsarRender` 互斥 |
 | `-NoSaveBin` | viewer 默认保存 BIN。长时间观摩用 `-ShowGui -NoSaveBin -MaxCpiFrames 0`，可另加 `-SavePng` 存图。预设不支持 `-NoSaveBin` |
@@ -310,6 +328,8 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 .\bench\exp.ps1 run-preset -Preset multiframe -TargetModel rcs10 -Epochs "0:0.2:2.0" -Tag md11 -DryRun
 ```
 
+**路径 B · 计划分批**　`awg -Waveform multiframe` 和 `run-preset -Preset multiframe` 的 `-Epochs` 均填 RV 段起始历元，如 `"0:0.2:2.0"`。`epoch_schedule.json` 保存 `epochs`、`isar_delay_s = 0.0012`、`rv_ref_offset_s = 0`，不存逐帧 `dt_sec`。`-UseSchedule` 与 `-DtSec` 互斥。中继按 `--epoch-schedule` 自动计算 `dt_k = epochs[k+1] - epochs[k] + isar_delay_s - rv_ref_offset_s`，本例在 `frame_manifest.jsonl` 记录 `dt_sec = 0.2012`。
+
 多帧默认 `zxt4`、11 个历元、每批 1 帧。为 `dryrun` 提供 3 次 RV 触发后暂停，避免额外脉冲。脚本按最后一个 `rv_frame_id` 加 1 并按 uint32 回卷，确认后生成 `epoch_schedule.json`。预演以 0 占位。正式采集每批核对 RV 与转发清单，末条应为 `no_next_epoch`。RV 第 k 帧用于下一帧，预设在停止前等待至少 N−1 个完整 CPI。`-SkipAwg` 仍生成计划，由外部逐批提供触发。`-WaitTimeoutSec` 默认 180 秒，分别适用于采满和每批回读，不含 MATLAB 上传耗时。超时或校验失败会清理已启动的采集服务。
 
 手工分批时，先在已初始化和配置好的会话中核对实际首帧号。下面的 42 仅作示例。完整帧需要 2,124,800,000 点（64 GSa/s × 33.2 ms）。单独的 `awg` 默认上限 2e9 点，规划器会拒绝超限。确认本机段容量后显式给出上限，预设按一帧所需点数传参。
@@ -322,20 +342,22 @@ $plan = @{ Waveform='multiframe'; TargetModel='zxt4'; Epochs='0:0.2:2.0'; FirstF
 .\bench\exp.ps1 capture status
 ```
 
-保持同一计划，确认每批 RV 帧号后再上传下一批，直至第 11 批。不同计划会被拒绝。采完用 `capture stop`，再评估。`eval-md` 默认从计划和清单取时刻，另传 `-Epochs` 表示按 CPI 升序给出的 **ISAR 首脉冲秒数**，可同时传等长的 `-HrrpFrameIds`。查看 `eval_md` 下每次独立的 CSV 和 JSON，`numFrames` 为该目标有效历元数，达到 9 才满足识别门槛。
+保持同一计划，确认每批 RV 帧号后再上传下一批，直至第 11 批。不同计划会被拒绝。采完用 `capture stop`，再评估。`eval-md` 默认按计划和清单恢复 RV 时刻 `epochs` 与 ISAR 时刻 `epochs + 0.0012`，不用再加。显式 `eval-md -Epochs` 按 CPI 升序填 **ISAR 首脉冲绝对时刻**（对应 RV 历元加 `0.0012 s`），可同时传等长的 `-HrrpFrameIds`。查看 `eval_md` 下每次独立的 CSV 和 JSON，`numFrames` 为该目标有效历元数，达到 9 才满足识别门槛。
 
 ```powershell
 .\bench\exp.ps1 eval-md -TargetIds "0..9" -TipGateBounds "-0.85,-0.36" -TipGateOffset 0 -NoPlots -DryRun
 ```
 
-**多批次独立会话联合评估**　按历元顺序给出绝对路径或 `-SessionRoot` 下的短名。`-BatchFrameSelection last` 默认每批选 CPI 最大的完整帧，`all` 选全部完整帧，步长按选中的帧计算。
+**多批次独立会话联合评估**　按历元顺序给出绝对路径或 `-SessionRoot` 下的短名。`-BatchFrameSelection last` 默认每批选 CPI 最大的完整帧，`all` 选全部完整帧。`-EpochStepSec` 填**相邻选中帧的真实物理间隔**，不加 `0.0012 s`。脚本从 0 起按该步长生成 ISAR 首脉冲相对时刻，再逐帧减 `0.0012 s` 还原 RV 时刻。非等间隔或需保留绝对起点时，用 `-Epochs` 给出与选中帧等长、严格递增的 ISAR 首脉冲绝对时刻。
 
 ```powershell
 .\bench\exp.ps1 eval-md -Sessions "batch1,batch2,batch3" -BatchFrameSelection last -EpochStepSec 0.2
 .\bench\exp.ps1 eval-md -Sessions "batch1,batch2,batch3" -BatchFrameSelection all -EpochStepSec 0.2 -TrackGateM 800
 ```
 
-结果默认另存于 `eval_md_merged_<时间戳>\eval_md`。逐目标锥尖轨迹见 `tip_trajectories_*.csv` 和 PNG，汇总 JSON 的 `tipCsvPath`、`pngPaths` 记录路径。`-NoPlots` 跳过 PNG。同一 `t=0` 单帧重复播时轨迹可能近似直线，采集保持 `-DtSec 0`，离线测试宜用 **≤ 0.1 s** 的步长（如 `-EpochStepSec 0.0332`）或放宽 `-TrackGateM`。重复帧不能替代真实微动历元。
+结果默认另存于 `eval_md_merged_<时间戳>\eval_md`。逐目标锥尖轨迹见 `tip_trajectories_*.csv` 和 PNG，汇总 JSON 的 `tipCsvPath`、`pngPaths` 记录路径。`-NoPlots` 跳过 PNG。
+
+> 重复同一 `t=0` 帧时，手工采集仍用 `-DtSec 0.0012` 补偿帧内时差。离线测试关联时可模拟 ≤ 0.1 s 的间隔（如 `-EpochStepSec 0.0332`）或放宽 `-TrackGateM`。轨迹可能近似直线，重复帧不能替代真实微动历元。
 
 ## 后台运维
 
