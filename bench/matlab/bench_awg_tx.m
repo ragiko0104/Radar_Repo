@@ -7,7 +7,8 @@ function result = bench_awg_tx(cfg)
 %
 % 输入参数：
 %   cfg - JSON 文件路径或标量 struct。waveform 默认 zxt4，可选 rcs10、
-%         multiframe 或 rv_rf。rv_rf 仅发射 1.2 ms 六段 RV，采用 zxt4，
+%         multiframe 或 rv_rf。zxt4、rcs10 用 epochSec 指定单帧 RV 起始历元
+%         (s，非负有限实数标量，默认 0)。rv_rf 仅发射 1.2 ms 六段 RV，采用 zxt4，
 %         applyMicroMotion 默认 false。多帧需 sessionDir，targetModel 默认 zxt4，可选 rcs10。
 %         frameEpochsSec 为递增秒向量，默认 0:0.2:2。firstFrameId 默认 0
 %         (uint32 范围)，framesPerBatch、batchIndex 默认 1，maxBatchSamplesAwg
@@ -19,6 +20,7 @@ function result = bench_awg_tx(cfg)
 %
 % 输出参数：
 %   result - 标量 struct，含波形、目标数、电平 (V)、计划路径、批数和上传摘要。
+%            单帧另含 epochSec (1×1 double，s)，rv_rf 固定为 0。
 
 if ~isstruct(cfg)
     mustBeTextScalar(cfg);
@@ -26,7 +28,7 @@ if ~isstruct(cfg)
 end
 validateattributes(cfg,{'struct'},{'scalar'});
 defaults = struct('waveform',"zxt4",'targetModel',"zxt4",'sessionDir',"", ...
-    'frameEpochsSec',0:0.2:2,'firstFrameId',0,'framesPerBatch',1,'batchIndex',1, ...
+    'epochSec',0,'frameEpochsSec',0:0.2:2,'firstFrameId',0,'framesPerBatch',1,'batchIndex',1, ...
     'maxBatchSamplesAwg',2e9,'scheduleOnly',false,'useMock',false,'applyMicroMotion',false, ...
     'targetIndices',[],'targetsJson',"",'customTargets',[], ...
     'ipAddress',"192.168.1.102",'resultJsonPath',"");
@@ -42,6 +44,7 @@ waveform = lower(string(cfg.waveform));
 model = lower(string(cfg.targetModel));
 mustBeMember(waveform,["zxt4","rcs10","multiframe","rv_rf"]);
 mustBeMember(model,["zxt4","rcs10"]);
+validateattributes(cfg.epochSec,{'numeric'},{'real','finite','scalar','nonnegative'});
 validateattributes(cfg.useMock,{'logical','numeric'},{'scalar','binary'});
 validateattributes(cfg.scheduleOnly,{'logical','numeric'},{'scalar','binary'});
 validateattributes(cfg.applyMicroMotion,{'logical','numeric'},{'scalar','binary'});
@@ -69,7 +72,10 @@ end
 [sim,summary] = bench_apply_targets_config(rv_isar_default_config(),cfg);
 sim.switches.runMode = "both";
 waveformType = "composite_rf";
-if waveform == "rv_rf"
+epochSec = 0;
+if ismember(waveform,["zxt4","rcs10"])
+    epochSec = cfg.epochSec;
+elseif waveform == "rv_rf"
     model = "zxt4";
     sim.switches.runMode = "rv";
     waveformType = waveform;
@@ -87,7 +93,7 @@ awg = struct('ipAddress',string(cfg.ipAddress),'useMock',logical(cfg.useMock), .
     'timeoutSec',240,'markerMode',"ch3_ch4",'ch3MarkerType',"frame_sync", ...
     'ch4MarkerType',"frame_sync",'amplitudeVpp',[0.5 0.8 1.0],'offsetV',[0 0.4 0.5]);
 hilCfg = hil_default_config(struct('simCfg',sim,'awg',awg, ...
-    'tx',struct('waveformType',waveformType,'frameEpochsSec',0)));
+    'tx',struct('waveformType',waveformType,'frameEpochsSec',epochSec)));
 result = struct('waveform',waveform,'targetModel',model,'targetCount',summary.targetCount, ...
     'targets',summary.targets, ...
     'awg',awg,'scheduleOnly',logical(cfg.scheduleOnly),'schedulePath',"", ...
@@ -107,6 +113,7 @@ else
     else
         stream = hil_stream_composite_rf(scene,hilCfg,struct('priorMotion',[]));
     end
+    result.epochSec = stream.plan.frames.epochSec;
     info = upload_continuous(stream,hilCfg);
 end
 marker = 'AWG_SCHEDULE_DONE';

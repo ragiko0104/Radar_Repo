@@ -108,12 +108,14 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             file = fullfile(tc.folder,'input.json');
             write_text(file,jsonencode(cfg));
             out = bench_awg_tx(file);
+            tc.verifyEqual(out.epochSec,0);
             tc.verifyEqual(out.targetCount,1);
             tc.verifyEqual(out.awg.amplitudeVpp,[0.5 0.8 1]);
             tc.verifyEqual(out.awg.offsetV,[0 0.4 0.5]);
             tc.verifyEqual([out.awg.ch3MarkerType,out.awg.ch4MarkerType],["frame_sync","frame_sync"]);
             tc.verifyTrue(out.awg.useMock);
             saved = jsondecode(fileread(cfg.resultJsonPath));
+            tc.verifyEqual(saved.epochSec,0);
             tc.verifyGreaterThan(saved.upload.totalSamples,0);
             tc.verifyEqual(saved.upload.totalBytesSent,2*out.upload.totalSamples);
             tc.verifyEqual(string(saved.upload.markerMode),"ch3_ch4");
@@ -124,11 +126,43 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyError(@() bench_awg_tx(cfg),'bench:AwgConfig');
         end
 
+        function test_awg_epoch_mock(tc)
+            %TEST_AWG_EPOCH_MOCK 验证指定历元的单帧模拟上传。
+            % 功能说明：核对波形计划、结果 JSON 中的 RV 起始历元和上传完成标记。
+            % 输入参数：tc - 1×1 test_bench_matlab_wrappers 测试实例。
+            % 输出参数：无，由测试框架记录断言结果。
+            cfg = struct('waveform','zxt4','useMock',true,'targetIndices',1, ...
+                'epochSec',0.2,'resultJsonPath',fullfile(tc.folder,'epoch_upload.json'));
+            logText = evalc('out = bench_awg_tx(cfg);');
+            tc.verifyTrue(contains(logText,'AWG_TX_DONE'));
+            tc.verifyTrue(out.awg.useMock);
+            tc.verifyGreaterThan(out.upload.totalBytesSent,0);
+            tc.verifyEqual(out.epochSec,0.2);
+            saved = jsondecode(fileread(cfg.resultJsonPath));
+            tc.verifyEqual(saved.epochSec,0.2);
+        end
+
+        function test_awg_invalid_epoch(tc)
+            %TEST_AWG_INVALID_EPOCH 验证单帧历元的取值范围和维度。
+            % 功能说明：检查模拟上传前对非法历元的拒绝行为。
+            % 输入参数：tc - 1×1 test_bench_matlab_wrappers 测试实例。
+            % 输出参数：无，由测试框架记录断言结果。
+            cfg = struct('waveform','zxt4','useMock',true,'epochSec',-0.1);
+            tc.verifyError(@() bench_awg_tx(cfg),'MATLAB:expectedNonnegative');
+            cfg.epochSec = NaN;
+            tc.verifyError(@() bench_awg_tx(cfg),'MATLAB:expectedFinite');
+            cfg.epochSec = 1i;
+            tc.verifyError(@() bench_awg_tx(cfg),'MATLAB:expectedReal');
+            cfg.epochSec = [0 0.2];
+            tc.verifyError(@() bench_awg_tx(cfg),'MATLAB:expectedScalar');
+        end
+
         function test_awg_rv_rf_mock(tc)
             cfg = struct('waveform','rv_rf','useMock',true, ...
                 'resultJsonPath',fullfile(tc.folder,'rv_upload.json'));
             out = bench_awg_tx(cfg);
             tc.verifyEqual(out.waveform,"rv_rf");
+            tc.verifyEqual(out.epochSec,0);
             tc.verifyEqual(out.targetModel,"zxt4");
             tc.verifyEqual(out.targetCount,10);
             tc.verifyFalse(out.applyMicroMotion);
@@ -156,7 +190,9 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             cfg = struct('sessionDir',tc.folder,'waveform','multiframe','targetIndices',1, ...
                 'useMock',true,'frameEpochsSec',[0 0.2 0.4],'scheduleOnly',true, ...
                 'firstFrameId',2^32-1,'resultJsonPath',fullfile(tc.folder,'plan.json'));
-            out = bench_awg_tx(cfg);
+            logText = evalc('out = bench_awg_tx(cfg);');
+            tc.verifyTrue(contains(logText,'AWG_SCHEDULE_DONE'));
+            tc.verifyFalse(isfield(out,'epochSec'));
             tc.verifyEqual(out.numBatches,3);
             tc.verifyEmpty(out.upload);
             path = fullfile(tc.folder,'epoch_schedule.json');

@@ -52,7 +52,7 @@ function Test-SelfTestPreviews {
         'UXR CH4','zxt4','33.2 ms','selftest_hrrp','SkipPrereqCheck')
     Assert-Preview preflight '' @{Preset='selftest_dds'} @('Test-Connection 192.168.1.102','Test-Connection 192.168.1.100')
     Assert-Preview preflight '' @{Preset='selftest_dds'; SkipAwg=$true} @('Test-Connection 192.168.1.100') @('192.168.1.102')
-    Assert-Preview awg '' @{Waveform='rv_rf'; ApplyMicroMotion=$true} @('"waveform":"rv_rf"','"applyMicroMotion":true')
+    Assert-Preview awg '' @{Waveform='rv_rf'; ApplyMicroMotion=$true} @('"waveform":"rv_rf"','"applyMicroMotion":true') @('"epochSec"')
     Assert-Preview dds '' @{Mode='B'; CycleMode='single'} @('"cycleMode":"single"','"silenceMs":0') @('setBurstCycle')
     Assert-Preview dds-push '' @{} @('--push-lo-truth default10','--lo-push-out','lo_pushed_table.json',
         '--lo-host 192.168.10.1 --lo-port 5000 --lo-board 1','--lo-bind 192.168.10.100 --lo-local-port 12000',
@@ -942,7 +942,7 @@ try {
     }
     Assert-Preview help '' @{} @('preflight','capture start','eval-single')
     Assert-Preview help arm @{} @('StatusOnly')
-    Assert-Preview help awg @{} @('-ScheduleOnly','-BatchIndex','-Background')
+    Assert-Preview help awg @{} @('-ScheduleOnly','-BatchIndex','-Background','[-EpochSec 0.2]')
     Assert-Preview help eval-md @{} @('-TipGateBounds','-HrrpFrameIds','-Sessions','-BatchFrameSelection','-TrackGateM')
     Assert-Preview help init @{} @('-TargetIndices','-TargetsJson','targets_truth.json')
     Assert-Preview help rv-error @{} @('-RvCsv','-RangeOffsetM','-LoOffsetUs','-JsonOut','-RvMatchGateM')
@@ -980,11 +980,15 @@ try {
     foreach ($wave in 'zxt4','rcs10') {
         Assert-Preview awg '' @{Waveform=$wave} @('bench_awg_tx','RV_ISAR_Path\startup_project.m','result_awg_',
             ('"waveform":"'+$wave+'"'),'192.168.1.102','isfolder(','isempty(getenv(') @('MD_ZT\startup_project.m','Start-Process awg')
+        $text = & $cli awg -Waveform $wave -SessionRoot $preview -DryRun 6>&1 | Out-String -Width 8192
+        Assert-Result ($text -match '"epochSec":0(?:\.0+)?[,}]') "Default epoch for $wave"
     }
+    Assert-Preview awg '' @{Waveform='zxt4'; EpochSec=0.2} @('"waveform":"zxt4"','"epochSec":0.2')
+    Assert-Preview awg '' @{Waveform='rcs10'; EpochSec=0.4} @('"waveform":"rcs10"','"epochSec":0.4')
     Assert-Preview awg '' @{Waveform='rcs10'; Background=$true} @('Start-Process awg','-wait -batch','bench_awg_tx')
     $times = '"frameEpochsSec":[0,0.2,0.4,0.6,0.8,1,1.2,1.4,1.6,1.8,2]'
     Assert-Preview awg '' @{Waveform='multiframe'; Epochs='0:0.2:2.0'; ScheduleOnly=$true} @(
-        $times,'"firstFrameId":0','"scheduleOnly":true','"targetModel":"zxt4"','"framesPerBatch":1','"maxBatchSamplesAwg":2000000000')
+        $times,'"firstFrameId":0','"scheduleOnly":true','"targetModel":"zxt4"','"framesPerBatch":1','"maxBatchSamplesAwg":2000000000') @('"epochSec"')
     Assert-Preview awg '' @{Waveform='multiframe'; TargetModel='rcs10'; Epochs='0,0.2,0.4'; FirstFrameId=4294967295L
         FramesPerBatch=2; MaxBatchSamples=5e9; BatchIndex=2} @('"firstFrameId":4294967295','"scheduleOnly":false',
         '"targetModel":"rcs10"','"frameEpochsSec":[0,0.2,0.4]','"batchIndex":2','"framesPerBatch":2','"maxBatchSamplesAwg":5000000000')
@@ -1027,6 +1031,7 @@ try {
     Assert-Rejected { & $cli capture start -CyclicPlayback -EpochStepSec 0 -DryRun } 'EpochStepSec'
     foreach ($step in [double]::NaN,[double]::PositiveInfinity,[double]::NegativeInfinity) {
         Assert-Rejected { & $cli capture start -CyclicPlayback -EpochStepSec $step -DryRun } 'Non-finite'
+        Assert-Rejected { & $cli awg -Waveform zxt4 -EpochSec $step -DryRun } 'Non-finite'
     }
     Assert-Rejected { & $cli run-preset -Preset multiframe -CyclicPlayback -MaxCpiFrames 0 -DryRun } 'MaxCpiFrames'
     Assert-Rejected { & $cli eval-md -CyclicEpochStepSec -1 -DryRun } 'CyclicEpochStepSec'
@@ -1080,6 +1085,11 @@ try {
         'init','preflight','boot','arm','dds','dryrun','awg','capture start','awg','awg','capture stop') @('"targetModel":"rcs10"','"frameEpochsSec":[0,0.4]')
     Assert-Result (![IO.Directory]::Exists($preview)) 'previews created files'
     Assert-Rejected { & $cli awg -ScheduleOnly -DryRun } 'ScheduleOnly'
+    Assert-Rejected { & $cli awg -Waveform zxt4 -EpochSec -0.1 -DryRun } 'EpochSec must be non-negative'
+    Assert-Rejected { & $cli awg -Waveform multiframe -EpochSec 0.2 -DryRun } 'Invalid option -EpochSec'
+    Assert-Rejected { & $cli awg -Waveform rv_rf -EpochSec 0.2 -DryRun } 'Invalid option -EpochSec'
+    Assert-Rejected { & $cli eval-single -Waveform zxt4 -EpochSec 0 -DryRun } 'Invalid option -EpochSec'
+    Assert-Rejected { & $cli help awg -EpochSec 0.2 -DryRun } 'Invalid option -EpochSec'
     Assert-Rejected { & $cli awg -Waveform multiframe -ScheduleOnly -BatchIndex 1 -DryRun } 'BatchIndex'
     Assert-Rejected { & $cli awg -Waveform multiframe -Epochs '0:0:1' -DryRun } 'Epochs'
     Assert-Rejected { & $cli awg -Waveform multiframe -Epochs '0,0.2,0.2' -DryRun } 'Epochs'

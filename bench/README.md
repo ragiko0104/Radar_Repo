@@ -323,10 +323,17 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 
 ## P0-3 · RCS 与多历元
 
+**MATLAB 微动入口**　`exp.ps1` 无微动模式参数，`targets_default10.json` 只管平动距离、速度和加速度。`awg -Waveform multiframe`、`zxt4`、`rcs10` 均在 `bench/matlab/bench_awg_tx.m` 第 83 行设 `sim.isar.bodyRotationMode`。改该行或在 MATLAB 中预置 `hilCfg.simCfg.isar.bodyRotationMode` 再发波。
+
+- H0 静止锥尖 `'spin'`（完全停止自旋再设 `spinFrequencyHz = 0`），H1 纯进动 `'coneSpin'`（默认 10 个目标均为 H1），H2 纯摆动 `'swingSpin'`，H3 进动 + 摆动 `'coneSwingSpin'`。
+- 在 `config/rv_isar_default_config.m` 第 123–128 行调整频率和角度，全部目标共用这些标量。默认 `spinFrequencyHz`、`precessionFrequencyHz`、`swingFrequencyHz` 均为 1 Hz，`precessionHalfAngleDeg` 为 10°，`swingAngleMinDeg`、`swingAngleMaxDeg` 分别为 −5°、+5°。
+
 ```powershell
 .\bench\exp.ps1 run-preset -Preset single_rcs10 -Mode A -Tag rcs -DryRun
 .\bench\exp.ps1 run-preset -Preset multiframe -TargetModel rcs10 -Epochs "0:0.2:2.0" -Tag md11 -DryRun
 ```
+
+> **模式 A 换批必须重锁 `.1`。** `setMotionCycle(1.2, 32)` 仅在 `ARM` 后首个 B12 上升沿启动，此后按 `33.2 ms` 自由循环，后续 B12 只参与切表、不重置相位。中继的 `--lo-relock-first` 仅在启动后收到首帧有效 RV 时执行一次 `STOP → CLEAR → PUSH_MOTION → ARM`。路径 B（`-UseSchedule` 单播）不停中继、停 AWG 重烧会失步。循环播时手动停机，`.2` FIFO 也未必留着末帧参数。实板推荐下方独立循环方案。
 
 **路径 B · 计划分批**　`awg -Waveform multiframe` 和 `run-preset -Preset multiframe` 的 `-Epochs` 均填 RV 段起始历元，如 `"0:0.2:2.0"`。`epoch_schedule.json` 保存 `epochs`、`isar_delay_s = 0.0012`、`rv_ref_offset_s = 0`，不存逐帧 `dt_sec`。`-UseSchedule` 与 `-DtSec` 互斥。中继按 `--epoch-schedule` 自动计算 `dt_k = epochs[k+1] - epochs[k] + isar_delay_s - rv_ref_offset_s`，本例在 `frame_manifest.jsonl` 记录 `dt_sec = 0.2012`。
 
@@ -348,10 +355,15 @@ $plan = @{ Waveform='multiframe'; TargetModel='zxt4'; Epochs='0:0.2:2.0'; FirstF
 .\bench\exp.ps1 eval-md -TargetIds "0..9" -TipGateBounds "-0.85,-0.36" -TipGateOffset 0 -NoPlots -DryRun
 ```
 
-**多批次独立会话联合评估**　按历元顺序给出绝对路径或 `-SessionRoot` 下的短名。`-BatchFrameSelection last` 默认每批选 CPI 最大的完整帧，`all` 选全部完整帧。`-EpochStepSec` 填**相邻选中帧的真实物理间隔**，不加 `0.0012 s`。脚本从 0 起按该步长生成 ISAR 首脉冲相对时刻，再逐帧减 `0.0012 s` 还原 RV 时刻。非等间隔或需保留绝对起点时，用 `-Epochs` 给出与选中帧等长、严格递增的 ISAR 首脉冲绝对时刻。
+**推荐每批独立循环**　每批新建会话，重新 `capture start` 自动重锁 `.1`。采满后先 `capture stop`，再停 AWG 烧下一批，无需跨批保留运动参数。
+
+- **K = 1（当前 2 GiSa M8195A）**　用 `.\bench\exp.ps1 awg -Waveform zxt4 -EpochSec <t_k> -Session $s` 烧录并连续循环播放单帧。`$s` 为本批新会话，`<t_k>` 依次替换为 `0:0.2:2.0 s` 中的单个 RV 起始历元（默认 `0`，也支持 `rcs10`），见[完整指南](../docs/THREE_CHASSIS_END_TO_END_EXPERIMENT_GUIDE.md)第 5.1 节。每批用 `capture start -DtSec 0.0012 -MaxCpiFrames 10 -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s`，不用 `-CyclicPlayback` 或 `-UseSchedule`。首帧 `RV(t_k)` 驱动后续稳态 `ISAR(t_k + 0.0012)`。`t_k > 0` 时可加 `-NoRvError`，避免按 `t = 0` 真值误报距速偏差。采齐后用下例第一行。
+- **K ≥ 2（大内存多帧源）**　相邻批首尾重叠 1 帧，每批循环采 `M ≥ 2K + 1` 个完整 CPI。批 1 播 `[e_0 .. e_{K-1}]`，以 `e_0` 提供初始 RV，解卷保留 `e_1 .. e_{K-1}`。批 2 播 `[e_{K-1} .. e_{2K-2}]`，由本批的 `e_{K-1}` 驱动 `e_K`，保留 `e_K .. e_{2K-2}`，批界不丢历元。`eval-md -Sessions` 直接合并原始会话，须先逐批解卷、去重并整理有效帧，或扩展合并脚本。
+
+**多批次独立会话联合评估**　按历元顺序给出绝对路径或 `-SessionRoot` 下的短名（下例 `e00` 至 `e20` 须换成实际目录名）。`-BatchFrameSelection last` 默认每批选 CPI 最大的完整帧，`all` 选全部完整帧，只用于已按历元排序且无重复、无错配的数据。`-EpochStepSec` 填**相邻选中帧的真实物理间隔**，不加 `0.0012 s`。`bench_eval_md_zt.m` 从 0 起按该步长生成 ISAR 首脉冲相对时刻，按 `rv_time = isar_time - 0.0012` 还原 RV 时刻，与单帧采集的帧内偏置一致。非等间隔或需保留绝对起点时，用 `-Epochs` 给出与选中帧等长、严格递增的 ISAR 首脉冲绝对时刻。
 
 ```powershell
-.\bench\exp.ps1 eval-md -Sessions "batch1,batch2,batch3" -BatchFrameSelection last -EpochStepSec 0.2
+.\bench\exp.ps1 eval-md -Sessions "e00,e02,e04,e06,e08,e10,e12,e14,e16,e18,e20" -BatchFrameSelection last -EpochStepSec 0.2
 .\bench\exp.ps1 eval-md -Sessions "batch1,batch2,batch3" -BatchFrameSelection all -EpochStepSec 0.2 -TrackGateM 800
 ```
 

@@ -48,6 +48,7 @@ param(
     [string[]]$Channels = @('CH1','CH3'), [switch]$Assess, [switch]$AllowWithoutRelay,
     [ValidateSet('none','rv','isar','both')][string]$Process = 'none',
     [ValidateSet('zxt4','rcs10','multiframe','rv_rf')][string]$Waveform = 'zxt4', [switch]$ApplyMicroMotion,
+    [double]$EpochSec = 0,
     [ValidateSet('zxt4','rcs10')][string]$TargetModel = 'zxt4',
     [ValidateNotNullOrEmpty()][string]$Epochs, [switch]$ScheduleOnly, [switch]$Background,
     [ValidateRange(1,2147483647)][int]$BatchIndex = 1,
@@ -164,9 +165,10 @@ viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu�
 .\exp.ps1 eval-single -BinIndex last -Waveform rcs10 -PhaseComp model_ca -NoPlots
 默认从会话加载目标，-TargetsJson 路径可覆盖本次参考场景。
 @awg 单帧连续播放或分批单次播放。默认每批上限 2e9 点，完整帧需显式传 2124800000。
-.\exp.ps1 awg -Waveform zxt4 [-Background] [-TargetsJson 路径]
+zxt4 / rcs10 用 -EpochSec 指定单帧 RV 起始历元（秒，非负，默认 0），循环播放同一帧。
+.\exp.ps1 awg -Waveform zxt4 [-EpochSec 0.2] [-Background] [-TargetsJson 路径]
 .\exp.ps1 awg -Waveform rv_rf [-ApplyMicroMotion]
-.\exp.ps1 awg -Waveform rcs10 -DryRun
+.\exp.ps1 awg -Waveform rcs10 [-EpochSec 0.2] -DryRun
 .\exp.ps1 awg -Waveform multiframe -TargetModel zxt4 -Epochs "0:0.2:2.0" -FirstFrameId 0 -FramesPerBatch 1 -MaxBatchSamples 2124800000 -ScheduleOnly
 计划确认后用 -BatchIndex 1 替换 -ScheduleOnly，按批次递增。
 @eval-md MD_ZT 多历元评估，默认从计划匹配时间，-Epochs 可指定各 CPI 的 ISAR 时刻。
@@ -201,6 +203,7 @@ selftest_hrrp、single_zxt4、single_rcs10、multiframe 用 -CalibrationJson 自
 普通采集预设支持 -Receiver、-NoIsarRender、-SavePng、-ViewerPhaseComp、-ComputeBackend。预设需保存 BIN，不支持 -NoSaveBin。
 #>
 if ($Command -eq 'help') {
+    if ($PSBoundParameters.ContainsKey('EpochSec')) { throw 'Invalid option -EpochSec for help' }
     $docs = ([IO.File]::ReadAllText($PSCommandPath,[Text.Encoding]::UTF8) -split '<#',2)[1].Split('#')[0]
     $sections = @($docs.Trim() -split '(?m)^@' | Where-Object { $_ -and (!$SubCommand -or $_.StartsWith("$SubCommand ", 'OrdinalIgnoreCase')) })
     if (!$sections) { throw "Unknown command: $SubCommand" }
@@ -973,6 +976,8 @@ $allowed = @{
     'eval-md'='Sessions BatchFrameSelection TrackGateM EpochStepSec TargetIds TipGateBounds TipGateOffset HrrpFrameIds Epochs RcmcRadius LoOffsetUs NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
     'run-preset'="Preset Tag ColdBoot SkipAwg NoEval RcmcRadius DelayUs WaitTimeoutSec Yes TargetIndices $receiverOptions $liveOptions"
 }
+$supportsEpochSec = $Command -eq 'awg' -and $Waveform -in 'zxt4','rcs10'
+if ($supportsEpochSec) { $allowed.awg += ' EpochSec' }
 if ($Command -eq 'awg' -and $Waveform -eq 'multiframe') {
     $allowed.awg += ' TargetModel Epochs ScheduleOnly BatchIndex FramesPerBatch FirstFrameId MaxBatchSamples'
 } elseif ($Waveform -eq 'multiframe') { throw 'Use -Waveform multiframe only with awg' }
@@ -1197,10 +1202,11 @@ if (!$PSBoundParameters.ContainsKey('RcmcRadius')) {
 } elseif ($Command -eq 'arm' -and !$cfg.PassRcmcRadius) {
     throw "arm -RcmcRadius is not supported by $($cfg.ImageName). Omit -RcmcRadius for this board."
 }
-foreach ($number in $RangeOffsetM,$LoOffsetUs,$DtSec,$SilenceMs,$TipGateOffset,$MaxBatchSamples,$RvMatchGateM,$EpochStepSec,$CyclicEpochStepSec,$CaptureDurationMs,$TimebaseDelayMs) {
+foreach ($number in $RangeOffsetM,$LoOffsetUs,$DtSec,$SilenceMs,$TipGateOffset,$MaxBatchSamples,$RvMatchGateM,$EpochSec,$EpochStepSec,$CyclicEpochStepSec,$CaptureDurationMs,$TimebaseDelayMs) {
     if ([double]::IsNaN($number) -or [double]::IsInfinity($number)) { throw 'Non-finite input' }
 }
 if ($RvMatchGateM -lt 0) { throw 'RvMatchGateM must be nonnegative' }
+if ($EpochSec -lt 0) { throw 'EpochSec must be non-negative' }
 if ($EpochStepSec -le 0) { throw 'EpochStepSec must be positive' }
 if ($PSBoundParameters.ContainsKey('CyclicEpochStepSec') -and $CyclicEpochStepSec -le 0) { throw 'CyclicEpochStepSec must be positive' }
 if ($DtSec -lt 0) { throw 'Negative DtSec' }
@@ -1301,6 +1307,7 @@ switch ($Command) {
     capture { Invoke-Capture }
     awg {
         $options = @{waveform=$Waveform.ToLowerInvariant(); ipAddress=$p.AwgIp}
+        if ($supportsEpochSec) { $options.epochSec = $EpochSec }
         if ($Waveform -eq 'rv_rf') { $options.applyMicroMotion = [bool]$ApplyMicroMotion }
         if ($Waveform -eq 'multiframe') {
             if (!$Epochs) { $Epochs = '0:0.2:2.0' }
