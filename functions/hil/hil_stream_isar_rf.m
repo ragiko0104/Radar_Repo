@@ -253,6 +253,9 @@ end
 scale = peak * tx.peakHeadroom;
 if ~isfinite(scale), error('hil:NormalizationOverflow', '归一化峰值超出 double 范围。'); end
 if scale == 0, scale = 1; end
+if exactScan
+    fprintf('RF exactScan complete: %d chunks, peak=%.6g, scale=%.6g\n',numel(blocks),peak,scale);
+end
 stream = struct('plan', plan, 'peakScale', scale, 'numChunks', plan.numChunks, ...
     'getChunk', @(k) read_chunk(k, rf, blocks, tx.rfInterpSampleRateHz, scale));
 if any(isRcs), stream.getRcsCacheStats = getRcsCacheStats; end

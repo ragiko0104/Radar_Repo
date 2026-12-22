@@ -261,6 +261,7 @@ function Invoke-BenchPreset {
     if ($CyclicPlayback) {
         Confirm-PresetStep "AWG is playing the multiframe echo in a loop, epoch step $EpochStepSec s"
         $capture += @{CyclicPlayback=$true; EpochStepSec=$EpochStepSec}
+        if ($CompensateRvDelay) { $capture.CompensateRvDelay = $true }
     } elseif ($scheduled) {
         if ($DryRun) {
             Write-Host 'FirstFrameId = (dryrun.rv_frame_id + 1) mod 2^32 (preview uses 0)'

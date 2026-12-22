@@ -8,6 +8,10 @@ classdef test_bench_eval_md_zt_multisession < matlab.unittest.TestCase
         folder
     end
 
+    properties (TestParameter)
+        framesPerBatch = {3,4}
+    end
+
     methods (TestClassSetup)
         function load_paths(tc)
             root = fileparts(fileparts(mfilename('fullpath')));
@@ -28,6 +32,138 @@ classdef test_bench_eval_md_zt_multisession < matlab.unittest.TestCase
     end
 
     methods (Test)
+        function test_cyclic_batches_end_to_end(tc,framesPerBatch)
+            %TEST_CYCLIC_BATCHES_END_TO_END 验证重叠循环采集到微动识别的全流程。
+            % 功能说明：用阶段 2A 离线计划和实测格式文件验证双时基及尾批择优。
+            % 输入参数：tc 为测试实例，framesPerBatch 为每批上限 3 或 4 帧。
+            % 输出参数：无，核对评估结果、溯源 JSON、轨迹表和图像。
+            times = (0:10).'*0.2;
+            model = "zxt4";
+            lengths = [3 3 3 3 3];
+            n = 10;
+            if framesPerBatch==4
+                model = "rcs10";
+                lengths = [4 4 4 3];
+                n = 12;
+            end
+            dirs = fullfile(tc.folder,"cycle_"+(1:numel(lengths)));
+            badIndex = 3+(floor((n-1)/framesPerBatch)-1)*framesPerBatch;
+            for b = 1:numel(dirs)
+                mkdir(dirs(b));
+                plan = bench_awg_tx(struct('waveform',"multiframe",'targetModel',model, ...
+                    'useMock',true,'scheduleOnly',true,'sessionDir',dirs(b),'targetIndices',1, ...
+                    'cyclicSequence',true,'playbackMode',"sequence",'framesPerBatch',framesPerBatch,'overlapFrames',1, ...
+                    'frameEpochsSec',times.','batchIndex',b,'maxBatchSamplesAwg',8589934592));
+                bad = [];
+                if b==1, bad = badIndex; end
+                write_cyclic_batch(dirs(b),plan.batchEpochsSec,n,bad,b==2);
+            end
+            out = bench_eval_md_zt(struct('sessionDirs',dirs,'batchFrameSelection','cyclic', ...
+                'cyclicMode','force','noPlots',framesPerBatch==4,'evalFcn',@check_cyclic_evaluation));
+            tc.verifyEqual(out.batchFrameSelection,"cyclic");
+            tc.verifyEqual(out.mergedFrameCount,10);
+            tc.verifyEqual(out.summary.numFrames,10);
+            tc.verifyEqual(string(out.summary.status),"OK");
+            tc.verifyGreaterThan(strlength(string(out.summary.selectedMode)),0);
+            tc.verifyEqual(out.summary.fittedAccelMps2,0,'AbsTol',1e-6);
+            tc.verifyTrue(isfile(out.csvPath) && isfile(out.tipCsvPath));
+            if framesPerBatch==3
+                tc.verifyNumElements(out.pngPaths,2);
+                tc.verifyTrue(all(isfile(out.pngPaths)));
+            end
+            tips = readtable(out.tipCsvPath);
+            tc.verifyEqual(tips.cpi,(0:9).');
+            tc.verifyEqual(tips.epochSec,times(2:end)+0.0012,'AbsTol',1e-12);
+            tc.verifyEqual(tips.tipPeakHz,26*sin(2*pi*0.8*tips.epochSec),'AbsTol',0.1);
+            saved = jsondecode(fileread(out.jsonPath));
+            tc.verifyEqual(saved.mergedEpochsSec,times(2:end),'AbsTol',1e-12);
+            tc.verifyEqual(saved.mergedIsarEpochsSec,tips.epochSec,'AbsTol',1e-12);
+            tc.verifyEqual(saved.mergedRvEpochsSec,times,'AbsTol',1e-12);
+            info = saved.batchCyclicInfo;
+            tc.verifyEqual([info.cycleLength],lengths);
+            tc.verifyEqual(info(1).loErrorCpis,2+8*(badIndex-1));
+            for b = 1:numel(info)
+                item = info(b);
+                tc.verifyTrue(item.detected && item.applied && strcmp(item.strategy,'best_cycle'));
+                tc.verifyEqual(string(item.targetModel),model);
+                tc.verifyEqual(item.rawCpis,2+8*(0:n-1).');
+                tc.verifyEqual(saved.sourceBatches(b).rvFrameIds,(71:70+n).');
+                tc.verifyEqual(item.relayRvFrameIds,(70:69+n).');
+                tc.verifyEqual(item.selectedEpochsSec,item.batchEpochsSec(2:end),'AbsTol',1e-12);
+                tc.verifyEqual(item.rvEpochsSec,item.batchEpochsSec,'AbsTol',1e-12);
+                tc.verifyNotEmpty(item.excludedWrapCpis);
+                tc.verifyTrue(all(ismember([item.excludedWrapCpis(:);item.loErrorCpis(:)],item.excludedCpis)));
+                tc.verifyEqual(item.excludedCpis,setdiff(item.rawCpis,item.selectedCpis));
+            end
+            tc.verifyEqual(vertcat(info.mergedCpis),(0:9).');
+            if framesPerBatch==3
+                tc.verifyEmpty(saved.deduplicatedEpochsSec);
+                tc.verifyEqual(saved.deduplicatedRvEpochsSec,[0.4;0.8;1.2;1.6],'AbsTol',1e-12);
+            else
+                tc.verifyEqual(info(end).batchEpochsSec,[1.6;1.8;2],'AbsTol',1e-12);
+                tc.verifyEqual(saved.deduplicatedEpochsSec,1.8,'AbsTol',1e-12);
+                tc.verifyEqual(saved.deduplicatedRvEpochsSec,[0.6;1.2;1.6;1.8],'AbsTol',1e-12);
+            end
+        end
+
+        function test_cyclic_without_plan(tc)
+            %TEST_CYCLIC_WITHOUT_PLAN 验证无 AWG 记录时的步长与重叠回退。
+            % 功能说明：分别验证等步长默认推算和显式全局计划恢复短尾批。
+            % 输入参数：tc 为测试实例。
+            % 输出参数：无，检查缺参报错和合并后的逐帧时刻。
+            dirs = fullfile(tc.folder,"fallback_"+(1:2));
+            for b = 1:2
+                mkdir(dirs(b));
+                write_cyclic_batch(dirs(b),(0:2)*0.2+(b-1)*0.4,10,[],false);
+            end
+            cfg = struct('sessionDirs',dirs,'batchFrameSelection','cyclic','noPlots',true, ...
+                'cyclicStrategy','merge_cycles','expectedCycleLength',3);
+            tc.verifyError(@() bench_eval_md_zt(cfg),'bench:CyclicPlan');
+            cfg.cyclicEpochStepSec = 0.2;
+            out = bench_eval_md_zt(cfg);
+            tc.verifyEqual(out.mergedEpochsSec,(1:4).'*0.2,'AbsTol',1e-12);
+            tc.verifyEqual(out.mergedRvEpochsSec,(0:4).'*0.2,'AbsTol',1e-12);
+            tc.verifyEmpty(out.batchCyclicInfo(1).selectedCycleIndex);
+            cfg = rmfield(cfg,'cyclicEpochStepSec');
+            cfg.epochStepSec = 0.2;
+            cfg.overlapFrames = 1;
+            cfg.expectedCycleLength = 4;
+            cfg.frameEpochsSec = 0:0.2:0.8;
+            cfg.sessionDirs(1) = fullfile(tc.folder,"four");
+            mkdir(cfg.sessionDirs(1));
+            write_cyclic_batch(cfg.sessionDirs(1),(0:3)*0.2,12,[],false);
+            out = bench_eval_md_zt(cfg);
+            tc.verifyEqual([out.batchCyclicInfo.cycleLength],[4 3]);
+            tc.verifyEqual(out.mergedEpochsSec,(1:4).'*0.2,'AbsTol',1e-12);
+            tc.verifyEqual(out.deduplicatedEpochsSec,0.6,'AbsTol',1e-12);
+        end
+
+        function test_cyclic_overlap_quality(tc)
+            %TEST_CYCLIC_OVERLAP_QUALITY 验证微秒容差以及双流独立择优。
+            % 功能说明：第二次采集多一个目标，第二相位每圈均有本振错误。
+            % 输入参数：tc 为测试实例。
+            % 输出参数：无，检查两路实际入选的源帧及其精确时刻。
+            dirs = fullfile(tc.folder,"quality_"+(1:2));
+            delta = 0.5e-6;
+            for b = 1:2
+                mkdir(dirs(b));
+                times = (0:2)*0.2+(b-1)*delta;
+                plan = struct('targetModel','zxt4','epochStepSec',0.2,'cycleLength',3, ...
+                    'batchEpochsSec',times,'isarDelaySec',0.0012);
+                writelines(string(jsonencode(plan)),fullfile(dirs(b),'awg_cyclic_batch.json'));
+                bad = [];
+                if b==2, bad = 3:3:9; end
+                write_cyclic_batch(dirs(b),times,10,bad,false,b);
+            end
+            out = bench_eval_md_zt(struct('sessionDirs',dirs,'batchFrameSelection','cyclic', ...
+                'noPlots',true,'targetIds',0));
+            tc.verifyEqual(out.mergedEpochsSec,[0.2;0.4+delta],'AbsTol',1e-12);
+            tc.verifyEqual(out.mergedRvEpochsSec,[delta;0.2;0.4+delta],'AbsTol',1e-12);
+            tc.verifyEqual(out.batchCyclicInfo(1).mergedCpis,0);
+            tc.verifyEqual(out.batchCyclicInfo(2).mergedCpis,1);
+            tc.verifyEqual(numel(out.batchCyclicInfo(2).retainedRvFrameIds),2);
+        end
+
         function test_multisession_last_frame_merge_end_to_end(tc)
             times = (0:10)*0.2;
             dirs = fullfile(tc.folder,"batch_"+(1:11));
@@ -181,6 +317,73 @@ classdef test_bench_eval_md_zt_multisession < matlab.unittest.TestCase
     end
 end
 
+function write_cyclic_batch(folder,times,n,bad,startAtFirst,numTargets)
+%WRITE_CYCLIC_BATCH 合成循环回放会话，独立编号并逆序写入目的帧清单。
+% 功能说明：首相位锁存上一周期末尾的错误外推，RV 始终对应当前相位。
+%   LO 报错帧破坏回波。首相位起采的批次省略 viewer，使用标准 UDP 文件名。
+% 输入参数：folder 为已有目录，times 为批内 RV 历元向量 (s)，n 为采集帧数，
+%   bad 为 LO 报错的一基下标向量或 []，startAtFirst 为是否从首相位开始的
+%   逻辑量，numTargets 为目标数（默认 1，额外目标仅用于重叠择优）。
+% 输出参数：无，在临时目录生成 BIN、CSV 与 JSONL。
+if nargin<6 || isempty(numTargets), numTargets = 1; end
+k = numel(times);
+viewer = strings(n,1);
+manifest = strings(n,1);
+csv = strings(numTargets,n);
+offsetsM = (0:numTargets-1)*2000;
+for j = 1:n
+    phase = mod(j-2+startAtFirst,k)+1;
+    t = times(phase);
+    cpi = 2+8*(j-1);
+    wire = 70+j;
+    csv(:,j) = compose("%d,%d,%.5f,-375",wire*ones(numTargets,1), ...
+        (0:numTargets-1).',round((12000+offsetsM.'-375*t)*32)/32);
+    if phase==1, t = times(end)+0.2; end
+    t = t+0.0012;
+    rangeM = round((12000-375*t)*32)/32;
+    [iq,lo] = synthetic_frame(t,rangeM,-375,true);
+    lo.hrrp_frame_id = wire;
+    lo.rv_frame_id = wire-1;
+    lo.dt_sec = 0.2012;
+    lo.status = 'sent';
+    if ismember(j,bad)
+        lo.status = 'lo_error';
+        lo.lo_error = 'timeout';
+        iq(:) = 0;
+    end
+    write_bin(folder,cpi,rangeM+offsetsM,-375*ones(1,numTargets),repmat(iq,1,1,numTargets));
+    if startAtFirst
+        movefile(fullfile(folder,"cpi_"+cpi+".bin"), ...
+            fullfile(folder,sprintf('cpi_%08x_frame_%08x_%d.bin',cpi,wire,j)));
+    end
+    viewer(j) = jsonencode(struct('cpi',cpi,'frame_id',wire));
+    manifest(j) = jsonencode(lo);
+end
+if ~startAtFirst, writelines(viewer,fullfile(folder,'hrrp_frames.jsonl')); end
+writelines(flipud(manifest),fullfile(folder,'frame_manifest.jsonl'));
+writelines(["frame_id,target_index,range_m,vel_mps";csv(:)],fullfile(folder,'rv_frames.csv'));
+end
+
+function evaluation = check_cyclic_evaluation(session,opts)
+%CHECK_CYCLIC_EVALUATION 在真实 MD_ZT 入口前后检查独立时基。
+% 功能说明：核对当前帧 RV、错配剔除和 LO 传递，复查实际加速度拟合记录。
+% 输入参数：session 为内存会话，opts 为评估选项标量结构。
+% 输出参数：evaluation 为 MD_ZT 原始评估结果结构。
+assert(opts.cyclicMode=="off" && ~isfield(opts,'frameEpochsSec'));
+rv = session.rvMeasurements;
+times = (0:10)*0.2;
+assert(max(abs([rv.epochSec]-times))<1e-12 && isequal([rv.rangeM],12000-375*times));
+for j = 1:10
+    f = session.hrrpFrames{j};
+    t = times(j+1)+0.0012;
+    assert(f.cpi==j-1 && abs(f.epochSec-t)<1e-12 && f.rangeM==round((12000-375*t)*32)/32);
+    assert(strcmp(f.status,'sent') && f.lo_step_ticks_10(1)==-1);
+end
+evaluation = md_zt_eval_measured_session(session,opts);
+record = evaluation.perTarget.fitRecord;
+assert(all(record.isCount) && max(abs(record.epochSec-times.'))<1e-12);
+end
+
 function write_batch(folder,times)
 %WRITE_BATCH 创建一次独立采集的模式 A 会话。
 % 功能说明：每批重新计数，CPI 与线缆帧号独立，清单逆序以检验按号匹配。
@@ -244,20 +447,23 @@ iq(:,bin) = round(2^20*exp(2i*pi*hz*pulse*w.Ta).*conj(ref.phaseCorrection));
 end
 
 function write_bin(folder,cpi,rangeM,velocityMps,iq)
-%WRITE_BIN 将单槽距离像编码为接收器的 HRRP v1 格式。
-% 功能说明：写入 32 字节小端头、Q5 描述符及逐脉冲交织的 int32 I/Q。
-% 输入参数：folder 为目录，cpi 为帧号，rangeM、velocityMps 为距速 (m、m/s)，
-%   iq 为复数矩阵，完整载荷尺寸为 32×1024。
+%WRITE_BIN 将多槽距离像编码为接收器的 HRRP v1 格式。
+% 功能说明：写入对齐的小端头、Q5 描述符及逐脉冲交织的 int32 I/Q。
+% 输入参数：folder 为目录，cpi 为帧号，rangeM、velocityMps 为 1×N 距速 (m、m/s)，
+%   iq 为复数矩阵，完整载荷尺寸为 32×1024×N。
 % 输出参数：无，写入临时文件。
 [fid,msg] = fopen(fullfile(folder,"cpi_"+cpi+".bin"),'wb','ieee-le');
 assert(fid>=0,'%s',msg);
 guard = onCleanup(@() fclose(fid));
 fwrite(fid,'HRRP','char');
-fwrite(fid,[1 1],'uint8');
-fwrite(fid,32,'uint16');
-fwrite(fid,[cpi 32*1024*8],'uint32');
-fwrite(fid,[0 round(rangeM*32) round(velocityMps*32) 0],'int32');
-words = reshape(iq.',1,[]);
+n = numel(rangeM);
+header = 8*ceil((16+12*n)/8);
+fwrite(fid,[1 n],'uint8');
+fwrite(fid,header,'uint16');
+fwrite(fid,[cpi 32*1024*8*n],'uint32');
+fwrite(fid,[0:n-1;round(rangeM*32);round(velocityMps*32)],'int32');
+fwrite(fid,zeros(1,header-16-12*n),'uint8');
+words = reshape(permute(iq,[2 1 3]),1,[]);
 fwrite(fid,[real(words);imag(words)],'int32');
 end
 

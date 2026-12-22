@@ -7,7 +7,7 @@ param(
     [string]$Profile,
     [string]$SessionRoot, [string]$Session, [string]$Tag,
     [ValidateNotNullOrEmpty()][string[]]$Sessions,
-    [ValidateSet('last','all')][string]$BatchFrameSelection = 'last', [double]$TrackGateM,
+    [ValidateSet('last','all','cyclic')][string]$BatchFrameSelection = 'last', [double]$TrackGateM,
     [ValidateNotNullOrEmpty()][string]$TargetsJson, [ValidateNotNullOrEmpty()][string]$TargetIndices,
     [ValidateSet('A','B')][string]$Mode, [switch]$DryRun,
     [switch]$SkipJtag, [switch]$SkipInstruments,
@@ -32,7 +32,7 @@ param(
     [double]$LoOffsetUs, [double]$RangeOffsetM, [switch]$UseSchedule,
     [string]$RvCsv, [string]$JsonOut, [switch]$NoRvError, [double]$RvMatchGateM = 500,
     [ValidateRange(1,2147483647)][int]$RvErrorInterval,
-    [switch]$CyclicPlayback, [double]$EpochStepSec = 0.2,
+    [switch]$CyclicPlayback, [double]$EpochStepSec = 0.2, [switch]$CompensateRvDelay,
     [ValidateSet('off','auto','force')][string]$CyclicMode = 'off', [double]$CyclicEpochStepSec,
     [ValidateSet('best_cycle','merge_cycles')][string]$CyclicStrategy = 'best_cycle',
     [ValidateRange(1,2147483647)][int]$ExpectedCycleLength,
@@ -48,6 +48,8 @@ param(
     [string[]]$Channels = @('CH1','CH2'), [switch]$Assess, [switch]$AllowWithoutRelay,
     [ValidateSet('none','rv','isar','both')][string]$Process = 'none',
     [ValidateSet('zxt4','rcs10','multiframe','rv_rf')][string]$Waveform = 'zxt4', [switch]$ApplyMicroMotion,
+    [switch]$Stop, [ValidateSet('arb','sequence')][string]$PlaybackMode = 'arb',
+    [switch]$CyclicSequence, [ValidateRange(0,10)][int]$OverlapFrames = 0,
     [double]$EpochSec = 0,
     [ValidateSet('zxt4','rcs10')][string]$TargetModel = 'zxt4',
     [ValidateNotNullOrEmpty()][string]$Epochs, [switch]$ScheduleOnly, [switch]$Background,
@@ -144,6 +146,7 @@ wait 默认读取本会话 logs\capture_meta.json 的帧数，可用 -MaxCpiFram
 -CalibrationJson 自动启用校准，也可用 -AutoCalibrate 加至少一个自测目录。覆盖规则同 dryrun。
 .\exp.ps1 capture start -CyclicPlayback -EpochStepSec 0.2 -MaxCpiFrames 25 -ViewerPhaseComp dominant -ComputeBackend opencl
 循环模式使用固定步长，不能同时用 -UseSchedule 或 -DtSec。-MaxCpiFrames 计完整 CPI。
+可选 -CompensateRvDelay 只将中继 --dt-sec 增加 0.0012 秒，默认关闭。预设评估仍用 -EpochStepSec。
 viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu，首项为默认值。
 -NoIsarRender 关闭默认开启的实时成像，与 -SavePng 互斥。以上成像参数不可用于 udp。
 可选 -TargetsJson 路径、-RvMatchGateM 500、-RvErrorInterval 帧数或 -NoRvError。
@@ -165,20 +168,29 @@ viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu�
 @eval-single 选最新完整帧或从 1 开始编号的完整帧，可改用 -BinFile 路径。
 .\exp.ps1 eval-single -BinIndex last -Waveform rcs10 -PhaseComp model_ca -NoPlots
 默认从会话加载目标，-TargetsJson 路径可覆盖本次参考场景。
-@awg 单帧连续播放或分批单次播放。默认每批上限 2e9 点，完整帧需显式传 2124800000。
+@awg 单帧连续播放、分批单次播放或重叠循环播放。-PlaybackMode arb|sequence，非循环分批默认 ARB、上限 2e9 点。
+.\exp.ps1 awg -Stop
+-Stop 中止播放并关闭 CH1/3/4，与上传参数互斥。capture stop -Service awg 只管理进程。
 zxt4 / rcs10 用 -EpochSec 指定单帧 RV 起始历元（秒，非负，默认 0），循环播放同一帧。
 .\exp.ps1 awg -Waveform zxt4 [-EpochSec 0.2] [-Background] [-TargetsJson 路径]
 .\exp.ps1 awg -Waveform rv_rf [-ApplyMicroMotion]
 .\exp.ps1 awg -Waveform rcs10 [-EpochSec 0.2] -DryRun
 .\exp.ps1 awg -Waveform multiframe -TargetModel zxt4 -Epochs "0:0.2:2.0" -FirstFrameId 0 -FramesPerBatch 1 -MaxBatchSamples 2124800000 -ScheduleOnly
 计划确认后用 -BatchIndex 1 替换 -ScheduleOnly，按批次递增。
+.\exp.ps1 awg -Waveform multiframe -TargetModel zxt4 -Epochs "0:0.2:2.0" -CyclicSequence -FramesPerBatch 3 -OverlapFrames 1 -ScheduleOnly
+循环分批支持 zxt4 和 rcs10，默认 sequence、3 帧、重叠 1 帧、上限 8000000000 点。可用 -PlaybackMode arb 连续播放单段。
+4 帧需显式指定 -FramesPerBatch 4 -MaxBatchSamples 8589934592。每批使用独立会话，-BatchIndex 可与 -ScheduleOnly 一起预览该批。
 @eval-md MD_ZT 多历元评估，默认从计划匹配时间，-Epochs 可指定各 CPI 的 ISAR 时刻。
 默认 -TargetIds auto 按实测目标评估。可用 -TargetsJson 路径覆盖归档真值。
 -TipGateBounds "[]" 关闭距离门。-LoOffsetUs 显式传入本振偏移，默认使用帧清单。
 -TrackGateM 设置航迹关联距离门（非负，默认 500 m），单会话和多会话均可用。
 .\exp.ps1 eval-md -Session .\batch01 -Epochs "0:0.2:2" -TrackGateM 1000
 -Sessions 按输入顺序合并独立会话，接受绝对路径或 -SessionRoot 下的短名。-Session 可指定新的输出目录。
--BatchFrameSelection 默认 last，每批取 CPI 最大的完整帧，all 取各批全部完整帧。请指定 -Epochs 或 -EpochStepSec（秒）。
+-BatchFrameSelection 默认 last，每批取 CPI 最大的完整帧，all 取各批全部完整帧。两者需指定 -Epochs、-EpochStepSec 或 -CyclicEpochStepSec（秒）。
+.\exp.ps1 eval-md -Sessions "b1,b2,b3,b4,b5" -BatchFrameSelection cyclic
+cyclic 按各批 awg_cyclic_batch.json 解卷，剔除回卷错配与 LO 报错帧，重叠历元去重后联合识别，无需另传步长。
+没有批次计划时按批号顺序传 -ExpectedCycleLength 3 -CyclicEpochStepSec 0.2（也可用 -EpochStepSec），-OverlapFrames 默认 1。
+可加 -Epochs "0:0.2:2.0" 指定完整 RV 历元计划以还原前移尾批。-CyclicStrategy 作用于各批。
 .\exp.ps1 eval-md -Sessions "batch01,batch02" -BatchFrameSelection all -EpochStepSec 0.2 -TrackGateM 800 -DryRun
 .\exp.ps1 eval-md -Sessions batch01,batch02,batch03 -Epochs "0,0.2,0.4"
 .\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.2 -CyclicStrategy best_cycle -ExpectedCycleLength 11
@@ -200,11 +212,14 @@ selftest_hrrp、single_zxt4、single_rcs10、multiframe 用 -CalibrationJson 自
 .\exp.ps1 run-preset -Preset multiframe -Epochs "0:0.2:2.0" -TargetModel zxt4 -RcmcRadius 250 -DelayUs 1200 -WaitTimeoutSec 180 -DryRun
 .\exp.ps1 run-preset -Preset multiframe -CyclicPlayback -EpochStepSec 0.2 -MaxCpiFrames 25 -ExpectedCycleLength 11 -CyclicStrategy best_cycle -TargetIndices "1..4" -DryRun
 循环模式由外部 AWG 回放，默认采集 25 帧，-NoEval 跳过识别。可改用 -CyclicStrategy merge_cycles。
+可选 -CompensateRvDelay 补偿中继的 1.2 ms RV 延时，自动评估仍使用真实历元步长。
 预设支持 -TargetsJson 或 -TargetIndices，以及 -NoRvError、-RvMatchGateM、-RvErrorInterval。
 普通采集预设支持 -Receiver、-NoIsarRender、-SavePng、-ViewerPhaseComp、-ComputeBackend。预设需保存 BIN，不支持 -NoSaveBin。
 #>
 if ($Command -eq 'help') {
-    if ($PSBoundParameters.ContainsKey('EpochSec')) { throw 'Invalid option -EpochSec for help' }
+    foreach ($name in 'EpochSec','Stop','PlaybackMode','CyclicSequence','OverlapFrames','CompensateRvDelay') {
+        if ($PSBoundParameters.ContainsKey($name)) { throw "Invalid option -$name for help" }
+    }
     $docs = ([IO.File]::ReadAllText($PSCommandPath,[Text.Encoding]::UTF8) -split '<#',2)[1].Split('#')[0]
     $sections = @($docs.Trim() -split '(?m)^@' | Where-Object { $_ -and (!$SubCommand -or $_.StartsWith("$SubCommand ", 'OrdinalIgnoreCase')) })
     if (!$sections) { throw "Unknown command: $SubCommand" }
@@ -974,19 +989,23 @@ $allowed = @{
     'capture status'=''; 'capture logs'='Service Stream Tail Follow'; 'capture stop'='Service'
     ila='Target Image TimeoutSec Immediate'; uxr='Channels Assess Waveform AllowWithoutRelay Process TargetsJson NoPlots'
     'eval-single'='BinIndex BinFile Waveform RcmcRadius PhaseComp NoPlots TargetsJson'
-    awg='Waveform Background TargetsJson'
+    awg='Waveform Background TargetsJson PlaybackMode'
     'eval-md'='Sessions BatchFrameSelection TrackGateM EpochStepSec TargetIds TipGateBounds TipGateOffset HrrpFrameIds Epochs RcmcRadius LoOffsetUs NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
     'run-preset'="Preset Tag ColdBoot SkipAwg NoEval RcmcRadius DelayUs WaitTimeoutSec Yes TargetIndices $receiverOptions $liveOptions"
 }
 $supportsEpochSec = $Command -eq 'awg' -and $Waveform -in 'zxt4','rcs10'
 if ($supportsEpochSec) { $allowed.awg += ' EpochSec' }
 if ($Command -eq 'awg' -and $Waveform -eq 'multiframe') {
-    $allowed.awg += ' TargetModel Epochs ScheduleOnly BatchIndex FramesPerBatch FirstFrameId MaxBatchSamples'
+    $allowed.awg += ' TargetModel Epochs ScheduleOnly BatchIndex FramesPerBatch FirstFrameId MaxBatchSamples CyclicSequence'
+    if ($CyclicSequence) { $allowed.awg += ' OverlapFrames' }
 } elseif ($Waveform -eq 'multiframe') { throw 'Use -Waveform multiframe only with awg' }
 if ($Waveform -eq 'rv_rf') {
     if ($Command -notin 'awg','uxr') { throw 'Use -Waveform rv_rf only with awg or uxr' }
     $allowed.awg += ' ApplyMicroMotion'
 }
+if ($Stop) { $allowed.awg = 'Stop' }
+if ($CyclicPlayback) { $allowed['capture start'] += ' CompensateRvDelay' }
+if ($BatchFrameSelection -eq 'cyclic') { $allowed['eval-md'] += ' OverlapFrames' }
 if ($Command -eq 'ila') {
     if (!$PSBoundParameters.ContainsKey('Target')) { $Target = 'hrrp' }
     if ($Target -eq 'all' -and !$Image) { throw 'Use ila -Target count or hrrp' }
@@ -1012,7 +1031,7 @@ if ($Command -eq 'run-preset') {
     } elseif ($Preset -eq 'multiframe') {
         $allowed['run-preset'] += ' CyclicPlayback'
         if ($CyclicPlayback) {
-            $allowed['run-preset'] += ' MaxCpiFrames EpochStepSec ExpectedCycleLength CyclicStrategy'
+            $allowed['run-preset'] += ' MaxCpiFrames EpochStepSec ExpectedCycleLength CyclicStrategy CompensateRvDelay'
             if (!$PSBoundParameters.ContainsKey('MaxCpiFrames')) { $MaxCpiFrames = 25 }
         } else { $allowed['run-preset'] += ' Epochs TargetModel' }
     }
@@ -1087,8 +1106,19 @@ if (!$CyclicPlayback -and !$mergeMd -and $PSBoundParameters.ContainsKey('EpochSt
 if ([double]::IsNaN($TrackGateM) -or [double]::IsInfinity($TrackGateM) -or $TrackGateM -lt 0) {
     throw 'TrackGateM must be finite and nonnegative'
 }
-if ($CyclicPlayback) { $DtSec = $EpochStepSec }
+if ($CyclicPlayback) {
+    $DtSec = $EpochStepSec
+    if ($CompensateRvDelay) { $DtSec += 0.0012 }
+}
 $p = Import-BenchProfile $Profile
+if ($CyclicSequence) {
+    if (!$PSBoundParameters.ContainsKey('PlaybackMode')) { $PlaybackMode = 'sequence' }
+    if (!$PSBoundParameters.ContainsKey('OverlapFrames')) { $OverlapFrames = 1 }
+    if (!$PSBoundParameters.ContainsKey('FramesPerBatch')) { $FramesPerBatch = 3 }
+    if (!$PSBoundParameters.ContainsKey('MaxBatchSamples')) {
+        $MaxBatchSamples = if ($p.ContainsKey('AwgMaxBatchSamplesMark')) { $p.AwgMaxBatchSamplesMark } else { 8000000000L }
+    }
+}
 if (!$p.ContainsKey('DsoTriggerSource')) { $p.DsoTriggerSource = 'AUX' }
 if (!$p.ContainsKey('DsoTriggerSlope')) { $p.DsoTriggerSlope = 'NEG' }
 if (!$p.ContainsKey('DsoTriggerLevelV')) { $p.DsoTriggerLevelV = 0.4 }
@@ -1130,7 +1160,7 @@ if ($standaloneFft) {
     }
 } elseif ($Command -notin 'init','preflight','bias','run-preset') {
     if ($mergeMd) {
-        if (!$Epochs -and !$PSBoundParameters.ContainsKey('EpochStepSec') -and !$PSBoundParameters.ContainsKey('CyclicEpochStepSec')) {
+        if ($BatchFrameSelection -ne 'cyclic' -and !$Epochs -and !$PSBoundParameters.ContainsKey('EpochStepSec') -and !$PSBoundParameters.ContainsKey('CyclicEpochStepSec')) {
             throw 'eval-md -Sessions requires -Epochs or -EpochStepSec (or -CyclicEpochStepSec)'
         }
         $sessionDirs = @(foreach ($part in ($Sessions -join ',').Split(',')) {
@@ -1146,6 +1176,9 @@ if ($standaloneFft) {
         if ([IO.Directory]::Exists($Session) -or [IO.File]::Exists($Session)) {
             throw "Merged output already exists. Specify a new -Session path: $Session"
         }
+    } elseif ($Stop -and !$Session -and ![IO.File]::Exists("$(Get-BenchPath $SessionRoot)\.current_session")) {
+        # A hardware stop must also work before the first acquisition session.
+        $Session = Get-BenchPath $SessionRoot
     } else {
         $Session = Resolve-BenchSession $Session $SessionRoot -DryRun:$DryRun
     }
@@ -1154,7 +1187,7 @@ if ($standaloneFft) {
         if (!$Mode) { $Mode = $meta.mode }
         if ($Mode -ne $meta.mode) { throw 'Mode conflicts with session. Use init for a new mode.' }
     }
-    if ($key -in 'awg','dryrun','rv-error','capture start','eval-single','eval-md','dds-push','lo-eval' -or
+    if (($key -eq 'awg' -and !$Stop) -or $key -in 'dryrun','rv-error','capture start','eval-single','eval-md','dds-push','lo-eval' -or
         ($key -eq 'uxr' -and ($Process -ne 'none' -or $TargetsJson)) -or ($key -eq 'capture wait' -and $WithUxr)) {
         $archived = "$Session\targets_truth.json"
         if ($TargetsJson) { $TargetsJson = Get-BenchPath $TargetsJson }
@@ -1313,24 +1346,41 @@ switch ($Command) {
     rv-error { Invoke-RvError }
     capture { Invoke-Capture }
     awg {
+        if ($Stop) {
+            Invoke-MatlabEntry bench_awg_tx @{stopOutput=$true; ipAddress=$p.AwgIp}
+            break
+        }
         $options = @{waveform=$Waveform.ToLowerInvariant(); ipAddress=$p.AwgIp}
+        if ($CyclicSequence -or $PSBoundParameters.ContainsKey('PlaybackMode')) {
+            $options.playbackMode = $PlaybackMode.ToLowerInvariant()
+        }
         if ($supportsEpochSec) { $options.epochSec = $EpochSec }
         if ($Waveform -eq 'rv_rf') { $options.applyMicroMotion = [bool]$ApplyMicroMotion }
         if ($Waveform -eq 'multiframe') {
             if (!$Epochs) { $Epochs = '0:0.2:2.0' }
             $times = @(ConvertTo-BenchEpochs $Epochs -Multi)
-            if ($ScheduleOnly -and $PSBoundParameters.ContainsKey('BatchIndex')) { throw 'Use ScheduleOnly or BatchIndex' }
+            if (!$CyclicSequence -and $ScheduleOnly -and $PSBoundParameters.ContainsKey('BatchIndex')) { throw 'Use ScheduleOnly or BatchIndex' }
             if ($MaxBatchSamples -lt 1 -or $MaxBatchSamples -gt 9007199254740992 -or
                 [math]::Floor($MaxBatchSamples) -ne $MaxBatchSamples) { throw 'Invalid MaxBatchSamples' }
             $capacity = [math]::Floor($MaxBatchSamples/$fullFrameSamples)
-            if ($capacity -lt 1) {
-                $reason = "Full frame needs $fullFrameSamples samples. Check AWG capacity and set -MaxBatchSamples explicitly."
-                if (!$DryRun) { throw $reason }
-                Write-Warning $reason
-                $capacity = 1
+            if ($CyclicSequence) {
+                if ($times.Count -lt 3 -or $FramesPerBatch -lt 3) { throw 'CyclicSequence needs at least 3 Epochs and FramesPerBatch >= 3' }
+                if ($OverlapFrames -ge $FramesPerBatch) { throw 'OverlapFrames must be less than FramesPerBatch' }
+                if ($FramesPerBatch -gt $capacity) { throw "FramesPerBatch exceeds MaxBatchSamples capacity ($capacity frames)" }
+                $stride = $FramesPerBatch - $OverlapFrames
+                $batchCount = 1 + [math]::Ceiling([math]::Max(0,$times.Count-$FramesPerBatch)/$stride)
+                $options += @{cyclicSequence=$true; overlapFrames=$OverlapFrames}
+            } else {
+                if ($capacity -lt 1) {
+                    $reason = "Full frame needs $fullFrameSamples samples. Check AWG capacity and set -MaxBatchSamples explicitly."
+                    if (!$DryRun) { throw $reason }
+                    Write-Warning $reason
+                    $capacity = 1
+                }
+                $perBatch = [math]::Min([double]$FramesPerBatch,$capacity)
+                $batchCount = [math]::Ceiling($times.Count/$perBatch)
             }
-            $perBatch = [math]::Min([double]$FramesPerBatch,$capacity)
-            if ($BatchIndex -gt [math]::Ceiling($times.Count/$perBatch)) { throw 'BatchIndex exceeds batch count' }
+            if ($BatchIndex -gt $batchCount) { throw 'BatchIndex exceeds batch count' }
             $options += @{targetModel=$TargetModel.ToLowerInvariant(); frameEpochsSec=$times; scheduleOnly=[bool]$ScheduleOnly
                 batchIndex=$BatchIndex; framesPerBatch=$FramesPerBatch; firstFrameId=$FirstFrameId; maxBatchSamplesAwg=$MaxBatchSamples}
         }
@@ -1361,7 +1411,10 @@ switch ($Command) {
         if ($mergeMd) {
             $options.sessionDirs = $sessionDirs
             $options.batchFrameSelection = $BatchFrameSelection.ToLowerInvariant()
-            if (!$Epochs -and $PSBoundParameters.ContainsKey('EpochStepSec')) { $options.epochStepSec = $EpochStepSec }
+            if ((!$Epochs -or $BatchFrameSelection -eq 'cyclic') -and $PSBoundParameters.ContainsKey('EpochStepSec')) {
+                $options.epochStepSec = $EpochStepSec
+            }
+            if ($PSBoundParameters.ContainsKey('OverlapFrames')) { $options.overlapFrames = $OverlapFrames }
             # Reserve the new output only after validation. Never update .current_session.
             if (!$DryRun) { $null = New-Item -ItemType Directory -Path $Session }
         }

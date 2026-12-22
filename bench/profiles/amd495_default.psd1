@@ -15,6 +15,7 @@
 
     HostIp = '192.168.10.100'
     AwgIp = '192.168.1.3'
+    AwgMaxBatchSamplesMark = 8000000000L
     UxrIp = '192.168.1.2'
     DsoTriggerSource = 'AUX'
     DsoTriggerSlope = 'NEG'

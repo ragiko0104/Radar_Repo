@@ -13,12 +13,12 @@
 - 默认配置为 [amd495_default.psd1](profiles/amd495_default.psd1)。替换路径时传 `-Profile`。非 DDS 封装先运行 RV 的 `startup_project.m`，`eval-md` 再运行 MD_ZT 的同名脚本。各工程的 `local_config.m` 优先。
 - `init` 和 `run-preset` 每次都新建会话并打印 `SESSION=...`。默认根目录为 RV 工程的 `results`。可指定 `-SessionRoot`。后续单条命令默认读取该根目录的 `.current_session`，多窗口操作请用 `-Session` 固定绝对路径。切换模式要新建会话。
 
-## 阶段 1 台架接线
+## 台架接线
 
 | 仪器 | LAN 地址 | 配置与接线 |
 |---|---|---|
 | Keysight DSOZ592A | `192.168.1.2` | 59 GHz，最高 160 GSa/s，单通道 100 Mpts、双通道每路 50 Mpts。CH1 接 ISAR 拍频，CH2 接 RV 中频或临时接衰减后的 LO。背侧 AUX 接 AWG CH3−，NEG 0.4 V |
-| Keysight M8195A（M9502A 机箱） | `192.168.1.3` | 选件 `004,16G,SEQ`，64 GSa/s，`MARK` / `EXT` / `DIV1`。CH3+ 接 `.1` B12，CH4 功分至 `.2`、`.3`。沿用 ARB 和分批上传，硬件 Sequence 上传留到阶段 2 |
+| Keysight M8195A（M9502A 机箱） | `192.168.1.3` | 选件 `004,16G,SEQ`，64 GSa/s，`MARK` / `EXT` / `DIV1`。CH3+ 接 `.1` B12，CH4 功分至 `.2`、`.3`。单帧默认 ARB，重叠循环批默认 Sequence |
 
 `uxr`、`UxrIp` 和 `uxr/` 沿用原名。`uxr` 与 `lo-eval` 共用配置项 `DsoTriggerSource`、`DsoTriggerSlope`、`DsoTriggerLevelV`，默认分别为 `AUX`、`NEG`、`0.4`。本振自测默认 `LoChannel = 2`、`LoSampleRateGSa = 40`。
 
@@ -83,6 +83,8 @@
 
 ## 循环多帧与实时成像
 
+**阶段 2 选用哪条路线**　M8195A `004,16G,SEQ` 配合 DSOZ592A，先用 `awg -Waveform zxt4` 或 `rcs10` 验证单帧成像，再用 `awg -Waveform multiframe -CyclicSequence` 分批循环，`eval-md -Sessions … -BatchFrameSelection cyclic` 联合提取锥尖轨迹并识别微动。两套完整命令见下方 P0-3。
+
 **先看场景步长。** AWG 默认每帧 `33.2 ms = 1.2 ms RV + 32 ms ISAR`，段间无间隙。`Δt_scene = t_{k+1} - t_k` 是生成相邻帧回波时目标飞行和微动推进的物理时间，与播放周期、换批等待无关。稀疏 `0:0.2:2.0` 共 11 帧，步长 `0.2 s`。连续实时帧 `0, 0.0332, 0.0664, … s` 的步长为 `0.0332 s`。重复同一 `t=0` 帧须用单帧采集，不能用 `-CyclicPlayback`，否则会按非零步长错误外推距离。需要多个历元可用 P0-3 分批生成。
 
 **`1.2 ms` 偏置归属**　默认 RV 时刻为 `t_k`，ISAR PRI 0 在 `t_k + 0.0012 s`。除回卷边界外，`RV(k)` 到 `ISAR(k+1)` 要外推 `Δt_scene + 0.0012 s`。MD_ZT 已在重建 ISAR 时刻时计入偏置，相邻首脉冲间隔仍为 `Δt_scene`。
@@ -92,27 +94,28 @@
 | `dryrun` 验包 | 不加。保持 `-DtSec 0`（`--dt-sec 0`），核对 `.3` 在 `t=0` 的距速与真值，不发本振 |
 | 单帧 `capture start` | 手工传 `-DtSec 0.0012` 补偿。代码默认 `0`，仅零外推基线或纯链路联测保留 `-DtSec 0` |
 | `selftest_hrrp`、`single_zxt4`、`single_rcs10` | 均用 `0`，不接受独立 `-DtSec`。需补偿时改手工采集 |
-| 路径 A `capture start -CyclicPlayback` | 严格补偿时给 `-EpochStepSec` 加偏置，稀疏填 `0.2012`，连续填 `0.0344` |
-| 路径 A `run-preset -Preset multiframe -CyclicPlayback` | 默认中继和自动评估共用 `-EpochStepSec`，不接受独立 `-CyclicEpochStepSec`。加偏置时用 `-NoEval` 后手工评估 |
+| `capture start -CyclicPlayback` | 给真实步长 `-EpochStepSec 0.2` 或 `0.0332`，加 `-CompensateRvDelay` 后中继分别用 `0.2012` 或 `0.0344` |
+| 外部循环源 `run-preset -Preset multiframe -CyclicPlayback` | `-CompensateRvDelay` 仅补中继，自动评估使用真实步长 |
+| 重叠循环批 `eval-md -Sessions … -BatchFrameSelection cyclic` | 自动读取各批 RV 物理历元和 `isarDelaySec`，不加偏置 |
 | 路径 A `eval-md -CyclicMode force` | `-CyclicEpochStepSec` 填 `0.2` 或 `0.0332`，不加 |
 | 路径 B 分批生成、采集与评估 | `-Epochs` 填 RV 段起始历元，不加。`capture start -UseSchedule` 由中继自动加，`eval-md` 读计划时无需再加 |
-| `eval-md -Epochs` | 填 ISAR 首脉冲绝对时刻，从对应 RV 历元换算时加 |
+| 单会话或 `last` / `all` 的 `eval-md -Epochs` | 填 ISAR 首脉冲绝对时刻，从对应 RV 历元换算时加 |
 | `eval-md -Sessions … -EpochStepSec` | 填相邻选中帧的真实物理间隔，不加 |
 
-下例按 `0.2 s` 步长预演。前两行任选一种采集方式，停采后在同一会话执行第三行。最后一行是单帧关闭成像的独立示例。
+下例为已有外部循环源的单会话预演。前两行任选一种采集方式，停采后在同一会话执行第三行。最后一行是单帧关闭成像的独立示例。
 
 ```powershell
-.\bench\exp.ps1 run-preset -Preset multiframe -CyclicPlayback -TargetIndices "1..4" -EpochStepSec 0.2012 -NoEval -MaxCpiFrames 25 -ComputeBackend opencl -DryRun
-.\bench\exp.ps1 capture start -Receiver viewer -CyclicPlayback -EpochStepSec 0.2012 -MaxCpiFrames 32 -ViewerPhaseComp dominant -ComputeBackend auto -SavePng -DryRun
+.\bench\exp.ps1 run-preset -Preset multiframe -CyclicPlayback -TargetIndices "1..4" -EpochStepSec 0.2 -CompensateRvDelay -NoEval -MaxCpiFrames 25 -ComputeBackend opencl -DryRun
+.\bench\exp.ps1 capture start -Receiver viewer -CyclicPlayback -EpochStepSec 0.2 -CompensateRvDelay -MaxCpiFrames 32 -ViewerPhaseComp dominant -ComputeBackend auto -SavePng -DryRun
 .\bench\exp.ps1 eval-md -TargetIds auto -CyclicMode force -CyclicEpochStepSec 0.2 -CyclicStrategy best_cycle -ExpectedCycleLength 11 -NoPlots -DryRun
 .\bench\exp.ps1 capture start -DtSec 0.0012 -Receiver viewer -NoIsarRender -MaxCpiFrames 25 -DryRun
 ```
 
-循环预设使用已备好的外部 AWG 多帧波形，目标列表和评估步长须与回放内容一致。预设在预检、人工确认、可选冷启动、arm 和 DDS 后做 3 帧 RV 验包，提示确认循环播放，再启动接收器与中继。采满 `-MaxCpiFrames` 个完整 CPI 后停止采集，默认以 `force` 自动评估。上例用 `-NoEval` 跳过自动评估，避免把 `0.2012` 当作场景步长。预设默认 25 帧，可按周期及丢帧情况调整。单独 `capture start` 默认不限帧，帧数上限只控制 viewer。保存 BIN 时可用 `capture wait -AutoStop` 等待并停采，或用 `capture stop` 手动停采。
+循环预设使用已备好的外部 AWG 多帧波形，目标列表和评估步长须与回放内容一致。预设在预检、人工确认、可选冷启动、arm 和 DDS 后做 3 帧 RV 验包，提示确认循环播放，再启动接收器与中继。采满 `-MaxCpiFrames` 个完整 CPI 后停止采集，默认以 `force` 自动评估。上例用 `-NoEval` 留待手工评估。预设默认 25 帧，可按周期及丢帧情况调整。单独 `capture start` 默认不限帧，帧数上限只控制 viewer。保存 BIN 时可用 `capture wait -AutoStop` 等待并停采，或用 `capture stop` 手动停采。
 
 | 参数 | 作用 |
 |---|---|
-| `-CyclicPlayback -EpochStepSec` | 正数，默认 `0.2`，原值传给中继 `--dt-sec`，不自动加 `0.0012`。与 `-UseSchedule`、`-DtSec` 互斥。循环预设不生成计划或逐批上传 |
+| `-CyclicPlayback -EpochStepSec` | 正数，默认 `0.2`，仅指定 `-CompensateRvDelay` 时给中继额外加 `0.0012`。与 `-UseSchedule`、`-DtSec` 互斥。循环预设不生成计划或逐批上传 |
 | `-TargetIds auto` | MD_ZT 按 BIN 中出现的零基编号选取目标，也接受 `"0..9"`、`"0,2,5"`。真值随结果归档，真值标签和 BIN 槽号可不同 |
 | `-CyclicMode off/auto/force` | 默认 `off`。路径 A 务必用 `force` 加正数 `-CyclicEpochStepSec` 按真实步长重建时间。`auto` 未检出回卷且无计划、无显式历元时，从 `frame_manifest.jsonl` 按 `dt_sec - 0.0012` 反推，采集若填 `0.2` 会得到 `0.1988 s` |
 | `-CyclicStrategy best_cycle/merge_cycles` | 默认选最佳周期，或跨周期按历元择优。可传正整数 `-ExpectedCycleLength` 指定每周期帧数，省略则由 MD_ZT 推断 |
@@ -336,7 +339,50 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 背侧 AUX
 
 ## P0-3 · RCS 与多历元
 
-**MATLAB 微动入口**　`exp.ps1` 无微动模式参数，`targets_default10.json` 只管平动距离、速度和加速度。`awg -Waveform multiframe`、`zxt4`、`rcs10` 均在 `bench/matlab/bench_awg_tx.m` 第 83 行设 `sim.isar.bodyRotationMode`。改该行或在 MATLAB 中预置 `hilCfg.simCfg.isar.bodyRotationMode` 再发波。
+### 阶段 2 · 单帧成像验证
+
+完成接线、预检、DDS 与校准后，在新会话 `$s` 中执行。`-EpochSec` 为 RV 起始历元（秒，默认 0），`zxt4` 和 `rcs10` 可互换，发波和评估选同一模型。需要 DSOZ592A 同步核对拍频时，给 `capture wait` 加 `-WithUxr`。
+
+```powershell
+.\bench\exp.ps1 awg -Waveform rcs10 -EpochSec 0.2 -Session $s
+.\bench\exp.ps1 capture start -DtSec 0.0012 -MaxCpiFrames 10 -NoRvError -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s
+.\bench\exp.ps1 capture wait -AutoStop -Session $s
+.\bench\exp.ps1 awg -Stop -Session $s
+.\bench\exp.ps1 eval-single -Waveform rcs10 -BinIndex last -Session $s
+```
+
+### 阶段 2 · M8195A 16G MARK 重叠循环与自动合并
+
+每批新建同一模式、同一目标配置的会话，重启中继以重锁 `.1`。下例 `$k` 依次取 1 到 5，记下每批 `$bk` 路径为 `$b1` 至 `$b5`。需要 FEKO RCS 时各批均改用 `-TargetModel rcs10`。
+
+```powershell
+$k = 1
+$bk = (.\bench\exp.ps1 init -Mode A -Tag "cycle$k") -replace '^SESSION=', ''
+Set-Variable -Name "b$k" -Value $bk
+.\bench\exp.ps1 awg -Waveform multiframe -TargetModel zxt4 -Epochs "0:0.2:2.0" -CyclicSequence -FramesPerBatch 3 -OverlapFrames 1 -BatchIndex $k -Session $bk
+# 确认 AWG_TX_DONE 后执行
+.\bench\exp.ps1 capture start -CyclicPlayback -EpochStepSec 0.2 -CompensateRvDelay -MaxCpiFrames 10 -NoRvError -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $bk
+.\bench\exp.ps1 capture wait -AutoStop -Session $bk
+.\bench\exp.ps1 awg -Stop -Session $bk
+```
+
+- 3 帧默认预算 8,000,000,000 点，重叠 1 帧，11 个 RV 历元分 5 批。4 帧共 8,499,200,000 点，确认容量后显式传 `-FramesPerBatch 4 -MaxBatchSamples 8589934592`，采集改为 `-MaxCpiFrames 12`。共 4 批，尾批向前补成 `[1.6, 1.8, 2.0]`。
+- 默认 `-PlaybackMode sequence`，可加 `-PlaybackMode arb` 回退为单段循环。`-ScheduleOnly` 可先写计划。停采后运行 `awg -Stop` 停播关输出，`capture stop -Service awg` 只管理进程。若等待时报 LO 错误，仍需停播，检查清单和已保存帧数，必要时重采该批。
+- 保留 `awg_cyclic_batch.json`、`cpi_*.bin`、`rv_frames.csv`、`frame_manifest.jsonl` 和可选 `hrrp_frames.jsonl`。全部批次完成后执行一次下列命令，四帧方案只列前四批。
+
+```powershell
+.\bench\exp.ps1 eval-md -Sessions "$b1,$b2,$b3,$b4,$b5" -BatchFrameSelection cyclic
+```
+
+按各批计划强制解卷，默认 `-CyclicStrategy best_cycle`，可改为 `merge_cycles`。排除回卷首相位和 LO 报错的 HRRP，保留有效 RV。两路按物理历元分别在 1 µs 容差内去重，优先保留无 LO 错误且目标较全的记录。按时刻升序从 CPI 0 重编号后送 MD_ZT，逐目标至少 9 个有效锥尖峰才做模式识别。
+
+核对 `eval_md_*.json` 的 `batchCyclicInfo`、`deduplicatedEpochsSec` 和 `mergedEpochsSec`。齐帧时得到 10 个成像历元（0.2 至 2.0 s），四帧方案重复的 1.8 s 只计一次。`mergedRvEpochsSec` 含 11 个时刻（0 至 2.0 s），`tip_trajectories_*.csv` 用 ISAR PRI 0 时刻（0.2012 至 2.0012 s）。`eval_md_*.csv` 查看 `selectedMode`。
+
+无批次 JSON 时，按批号顺序传 `-ExpectedCycleLength 3 -CyclicEpochStepSec 0.2` 或等价的 `-EpochStepSec 0.2`，默认 `-OverlapFrames 1`。从零等步长推算时假设满批，短尾方案还须给出完整 RV 计划，如 `-ExpectedCycleLength 4 -EpochStepSec 0.2 -Epochs "0:0.2:2.0"`。
+
+### 模型选择与计划单播
+
+**MATLAB 微动入口**　`exp.ps1` 无微动模式参数，`targets_default10.json` 只管平动距离、速度和加速度。`awg -Waveform multiframe`、`zxt4`、`rcs10` 均在 `bench/matlab/bench_awg_tx.m` 中设 `sim.isar.bodyRotationMode`。改该行或在 MATLAB 中预置 `hilCfg.simCfg.isar.bodyRotationMode` 再发波。
 
 - H0 静止锥尖 `'spin'`（完全停止自旋再设 `spinFrequencyHz = 0`），H1 纯进动 `'coneSpin'`（默认 10 个目标均为 H1），H2 纯摆动 `'swingSpin'`，H3 进动 + 摆动 `'coneSwingSpin'`。
 - 在 `config/rv_isar_default_config.m` 第 123–128 行调整频率和角度，全部目标共用这些标量。默认 `spinFrequencyHz`、`precessionFrequencyHz`、`swingFrequencyHz` 均为 1 Hz，`precessionHalfAngleDeg` 为 10°，`swingAngleMinDeg`、`swingAngleMaxDeg` 分别为 −5°、+5°。
@@ -346,13 +392,13 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 背侧 AUX
 .\bench\exp.ps1 run-preset -Preset multiframe -TargetModel rcs10 -Epochs "0:0.2:2.0" -Tag md11 -DryRun
 ```
 
-> **模式 A 换批必须重锁 `.1`。** `setMotionCycle(1.2, 32)` 仅在 `ARM` 后首个 B12 上升沿启动，此后按 `33.2 ms` 自由循环，后续 B12 只参与切表、不重置相位。中继的 `--lo-relock-first` 仅在启动后收到首帧有效 RV 时执行一次 `STOP → CLEAR → PUSH_MOTION → ARM`。路径 B（`-UseSchedule` 单播）不停中继、停 AWG 重烧会失步。循环播时手动停机，`.2` FIFO 也未必留着末帧参数。实板推荐下方独立循环方案。
+> **模式 A 换批必须重锁 `.1`。** `setMotionCycle(1.2, 32)` 仅在 `ARM` 后首个 B12 上升沿启动，此后按 `33.2 ms` 自由循环，后续 B12 只参与切表、不重置相位。中继的 `--lo-relock-first` 仅在启动后收到首帧有效 RV 时执行一次 `STOP → CLEAR → PUSH_MOTION → ARM`。路径 B（`-UseSchedule` 单播）不停中继、停 AWG 重烧会失步。循环播时手动停机，`.2` FIFO 也未必留着末帧参数。实板推荐本节上方的重叠循环方案。
 
 **路径 B · 计划分批**　`awg -Waveform multiframe` 和 `run-preset -Preset multiframe` 的 `-Epochs` 均填 RV 段起始历元，如 `"0:0.2:2.0"`。`epoch_schedule.json` 保存 `epochs`、`isar_delay_s = 0.0012`、`rv_ref_offset_s = 0`，不存逐帧 `dt_sec`。`-UseSchedule` 与 `-DtSec` 互斥。中继按 `--epoch-schedule` 自动计算 `dt_k = epochs[k+1] - epochs[k] + isar_delay_s - rv_ref_offset_s`，本例在 `frame_manifest.jsonl` 记录 `dt_sec = 0.2012`。
 
 多帧默认 `zxt4`、11 个历元、每批 1 帧。为 `dryrun` 提供 3 次 RV 触发后暂停，避免额外脉冲。脚本按最后一个 `rv_frame_id` 加 1 并按 uint32 回卷，确认后生成 `epoch_schedule.json`。预演以 0 占位。正式采集每批核对 RV 与转发清单，末条应为 `no_next_epoch`。RV 第 k 帧用于下一帧，预设在停止前等待至少 N−1 个完整 CPI。`-SkipAwg` 仍生成计划，由外部逐批提供触发。`-WaitTimeoutSec` 默认 180 秒，分别适用于采满和每批回读，不含 MATLAB 上传耗时。超时或校验失败会清理已启动的采集服务。
 
-手工分批时，先在已初始化和配置好的会话中核对实际首帧号。下面的 42 仅作示例。完整帧需要 2,124,800,000 点（64 GSa/s × 33.2 ms）。单独的 `awg` 默认上限 2e9 点，规划器会拒绝超限。确认本机段容量后显式给出上限，预设按一帧所需点数传参。
+手工分批时，先在已初始化和配置好的会话中核对实际首帧号。下面的 42 仅作示例。完整帧需要 2,124,800,000 点（64 GSa/s × 33.2 ms）。计划单播的 `awg` 默认上限 2e9 点，规划器会拒绝超限。确认本机段容量后显式给出上限，预设按一帧所需点数传参。
 
 ```powershell
 $plan = @{ Waveform='multiframe'; TargetModel='zxt4'; Epochs='0:0.2:2.0'; FirstFrameId=42; FramesPerBatch=1; MaxBatchSamples=2124800000L }
@@ -368,10 +414,9 @@ $plan = @{ Waveform='multiframe'; TargetModel='zxt4'; Epochs='0:0.2:2.0'; FirstF
 .\bench\exp.ps1 eval-md -TargetIds "0..9" -TipGateBounds "-0.85,-0.36" -TipGateOffset 0 -NoPlots -DryRun
 ```
 
-**推荐每批独立循环**　每批新建会话，重新 `capture start` 自动重锁 `.1`。采满后先 `capture stop`，再停 AWG 烧下一批，无需跨批保留运动参数。
+### 保留 K = 1 逐历元循环与普通合并
 
-- **K = 1（阶段 1 单帧 ARB 回放）**　用 `.\bench\exp.ps1 awg -Waveform zxt4 -EpochSec <t_k> -Session $s` 烧录并连续循环播放单帧。`$s` 为本批新会话，`<t_k>` 依次替换为 `0:0.2:2.0 s` 中的单个 RV 起始历元（默认 `0`，也支持 `rcs10`），见[完整指南](../docs/THREE_CHASSIS_END_TO_END_EXPERIMENT_GUIDE.md)第 5.1 节。每批用 `capture start -DtSec 0.0012 -MaxCpiFrames 10 -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s`，不用 `-CyclicPlayback` 或 `-UseSchedule`。首帧 `RV(t_k)` 驱动后续稳态 `ISAR(t_k + 0.0012)`。`t_k > 0` 时可加 `-NoRvError`，避免按 `t = 0` 真值误报距速偏差。采齐后用下例第一行。
-- **K ≥ 2（大内存多帧源）**　相邻批首尾重叠 1 帧，每批循环采 `M ≥ 2K + 1` 个完整 CPI。批 1 播 `[e_0 .. e_{K-1}]`，以 `e_0` 提供初始 RV，解卷保留 `e_1 .. e_{K-1}`。批 2 播 `[e_{K-1} .. e_{2K-2}]`，由本批的 `e_{K-1}` 驱动 `e_K`，保留 `e_K .. e_{2K-2}`，批界不丢历元。`eval-md -Sessions` 直接合并原始会话，须先逐批解卷、去重并整理有效帧，或扩展合并脚本。
+按上述单帧路线，依次将 `-EpochSec` 设为 `0:0.2:2.0 s` 中的单个值，每次新建独立会话。保持 `-DtSec 0.0012`，不用 `-CyclicPlayback` 或 `-UseSchedule`。首帧 `RV(t_k)` 驱动后续稳态 `ISAR(t_k + 0.0012)`。11 批采齐后用下例第一行。
 
 **多批次独立会话联合评估**　按历元顺序给出绝对路径或 `-SessionRoot` 下的短名（下例 `e00` 至 `e20` 须换成实际目录名）。`-BatchFrameSelection last` 默认每批选 CPI 最大的完整帧，`all` 选全部完整帧，只用于已按历元排序且无重复、无错配的数据。`-EpochStepSec` 填**相邻选中帧的真实物理间隔**，不加 `0.0012 s`。`bench_eval_md_zt.m` 从 0 起按该步长生成 ISAR 首脉冲相对时刻，按 `rv_time = isar_time - 0.0012` 还原 RV 时刻，与单帧采集的帧内偏置一致。非等间隔或需保留绝对起点时，用 `-Epochs` 给出与选中帧等长、严格递增的 ISAR 首脉冲绝对时刻。
 
@@ -407,5 +452,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\bench\tests\test_bench_exp
 ```matlab
 startup_project
 assertSuccess(runtests({'tests/test_hil_instrument_drivers_mock.m', ...
-    'tests/test_bench_matlab_wrappers.m','tests/test_hil_rcs_streaming.m'}))
+    'tests/test_bench_matlab_wrappers.m','tests/test_hil_rcs_streaming.m', ...
+    'tests/test_hil_awg_sequence.m','tests/test_bench_eval_md_zt_multisession.m'}))
 ```

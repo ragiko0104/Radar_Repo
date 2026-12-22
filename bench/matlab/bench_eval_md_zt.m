@@ -9,8 +9,11 @@ function result = bench_eval_md_zt(cfg)
 %   cfg - JSON 文件路径或标量 struct。单会话 sessionDir 为已有目录。
 %         多会话 sessionDirs 为目录 string 数组或 cellstr，按输入次序合并。
 %         batchFrameSelection 默认 'last'（每批最大完整 CPI），'all' 取全部。
-%         首选 frameEpochsSec，否则按 epochStepSec 或 cyclicEpochStepSec
-%         正步长从零生成历元 (s)。输出根目录依次取 sessionDir、outputDir
+%         两者首选 frameEpochsSec，否则按 epochStepSec 或 cyclicEpochStepSec
+%         正步长从零生成历元 (s)。'cyclic' 逐批读取 awg_cyclic_batch.json，
+%         无计划时用 expectedCycleLength、步长及 overlapFrames（默认 1 帧）
+%         推算，frameEpochsSec 可给出完整 RV 历元向量 (s) 以恢复短尾批。
+%         输出根目录依次取 sessionDir、outputDir
 %         或首批同级的新目录。associationGateM 可选非负标量 (默认 500 m)。
 %         targetIds 默认为 'auto'（按实测槽号选择），也可指定零基向量。
 %         targetsJson 为可选真值路径，仅用于归档。cyclicMode 默认 'off'，
@@ -29,7 +32,10 @@ function result = bench_eval_md_zt(cfg)
 %            jsonPath、pngPaths，有轨迹时含 tipCsvPath，可含 cyclicInfo。
 %            多会话另含 mergedSessions、batchFrameSelection、mergedFrameCount
 %            和逐批 sourceBatches，含原始编号、历元、LO / RV 回退标记及
-%            实测 RV 行数。加速度单位 m/s²，距离拟合 RMS 单位 m。
+%            实测 RV 行数。循环另含 batchCyclicInfo、去重的重复历元
+%            deduplicatedEpochsSec、成像物理历元 mergedEpochsSec、首脉冲
+%            mergedIsarEpochsSec 和 mergedRvEpochsSec (s)。
+%            加速度单位 m/s²，距离拟合 RMS 单位 m。
 
 if ~isstruct(cfg)
     mustBeTextScalar(cfg);
@@ -46,7 +52,7 @@ if merge
     if ~isfield(cfg,'batchFrameSelection'), cfg.batchFrameSelection = 'last'; end
     mustBeTextScalar(cfg.batchFrameSelection);
     selection = lower(string(cfg.batchFrameSelection));
-    mustBeMember(selection,["last","all"]);
+    mustBeMember(selection,["last","all","cyclic"]);
 else
     mustBeTextScalar(cfg.sessionDir);
     assert(isfolder(cfg.sessionDir),'bench:Session','会话目录不存在。');
@@ -128,9 +134,16 @@ if merge
         validateattributes(cfg.epochStepSec,{'numeric'},{'scalar','real','positive','finite'});
         step = cfg.epochStepSec;
     end
-    assert(~isempty(epochs) || ~isempty(step),'bench:Epochs', ...
-        '多会话评估请显式提供 frameEpochsSec 或 epochStepSec。');
-    [source,batches] = merge_sessions(dirs,selection,epochs,step,opts);
+    if selection=="cyclic"
+        if ~isempty(cfg.cyclicEpochStepSec), step = cfg.cyclicEpochStepSec; end
+        if ~isfield(cfg,'overlapFrames'), cfg.overlapFrames = 1; end
+        opts.cyclicMode = "off";  % 已按各批的实际周期解卷，合并后使用绝对时刻。
+        [source,batches,audit] = merge_cyclic_sessions(dirs,epochs,step,cfg.overlapFrames,opts);
+    else
+        assert(~isempty(epochs) || ~isempty(step),'bench:Epochs', ...
+            '多会话评估请显式提供 frameEpochsSec 或 epochStepSec。');
+        [source,batches] = merge_sessions(dirs,selection,epochs,step,opts);
+    end
 else
     source = cfg.sessionDir;
 end
@@ -171,6 +184,14 @@ if merge
     result.batchFrameSelection = selection;
     result.mergedFrameCount = numel(source.hrrpFrames);
     result.sourceBatches = batches;
+    if selection=="cyclic"
+        result.batchCyclicInfo = audit.batchCyclicInfo;
+        result.deduplicatedEpochsSec = audit.deduplicatedEpochsSec;
+        result.deduplicatedRvEpochsSec = audit.deduplicatedRvEpochsSec;
+        result.mergedEpochsSec = audit.mergedEpochsSec;
+        result.mergedIsarEpochsSec = cellfun(@(f) f.epochSec,source.hrrpFrames);
+        result.mergedRvEpochsSec = [source.rvMeasurements.epochSec].';
+    end
 end
 if isfield(opts,'targetsJson'), result.targets = truth.targets; end
 if isfield(evaluation,'cyclicInfo') && ~isempty(evaluation.cyclicInfo)
@@ -235,13 +256,12 @@ root = fullfile(fileparts(first.Name),"eval_md_merged_"+stamp);
 assert(ok && isempty(msgId),'bench:Output','无法新建合并目录 %s，%s',root,msg);
 end
 
-function [session,batches] = merge_sessions(dirs,selection,epochs,step,opts)
-%MERGE_SESSIONS 将独立采集的板端距离像按物理时钟拼接。
-% 功能说明：先按文件头筛选完整帧并校验总数，仅解包选中的 I/Q。各批独立
-%   匹配原始帧号，重编号后将每帧的 RV 观测放在 ISAR 首脉冲前一个 RV 段。
-% 输入参数：dirs 为 B×1 string，selection 为 "last" 或 "all"，epochs 为
-%   1×K 历元 (s) 或 []，step 为步长 (s) 或 []，opts 为评估选项标量结构。
-% 输出参数：session 为 MD_ZT 内存会话，batches 为 B×1 逐批溯源结构数组。
+function [selected,batches,count] = select_bins(dirs,selection)
+%SELECT_BINS 按各批二进制文件头筛选完整帧。
+% 功能说明：按原始 CPI 排序，last 只取末帧，其他模式保留全部完整帧。
+% 输入参数：dirs 为 B×1 string，selection 为选帧模式标量 string。
+% 输出参数：selected 为 B×1 文件列表 cell，batches 为 B×1 溯源结构数组，
+%   count 为完整入选帧总数标量 double。
 selected = cell(size(dirs));
 batches = repmat(struct('sessionDir',"",'binFiles',[],'sourceCpis',[],'mergedCpis',[], ...
     'epochSec',[],'hrrpFrameIds',[],'rvFrameIds',[],'loFallback',false, ...
@@ -261,6 +281,16 @@ for b = 1:numel(dirs)
     batches(b).mergedCpis = count+(0:numel(keep)-1);
     count = count+numel(keep);
 end
+end
+
+function [session,batches] = merge_sessions(dirs,selection,epochs,step,opts)
+%MERGE_SESSIONS 将独立采集的板端距离像按物理时钟拼接。
+% 功能说明：先按文件头筛选完整帧并校验总数，仅解包选中的 I/Q。各批独立
+%   匹配原始帧号，重编号后将每帧的 RV 观测放在 ISAR 首脉冲前一个 RV 段。
+% 输入参数：dirs 为 B×1 string，selection 为 "last" 或 "all"，epochs 为
+%   1×K 历元 (s) 或 []，step 为步长 (s) 或 []，opts 为评估选项标量结构。
+% 输出参数：session 为 MD_ZT 内存会话，batches 为 B×1 逐批溯源结构数组。
+[selected,batches,count] = select_bins(dirs,selection);
 if isempty(epochs), epochs = (0:count-1)*double(step); end
 assert(numel(epochs)==count && (~isfield(opts,'hrrpFrameIds') || numel(opts.hrrpFrameIds)==count), ...
     'bench:FrameCount','历元或线缆帧号数量与选中的 %d 帧不一致。',count);
@@ -279,19 +309,8 @@ for b = 1:numel(dirs)
     batch.rvMeasurementCount = zeros(size(indices));
     for j = 1:numel(indices)
         k = indices(j);
-        [cpi,frame] = read_bin(selected{b}(j));
-        assert(cpi==batch.sourceCpis(j),'bench:Frames','选帧后 BIN 已发生变化。');
-        frame.cpi = k-1;
-        frame.epochSec = epochs(k);
-        if ~isempty(loRows{j})
-            row = loRows{j};
-            names = string(fieldnames(row));
-            fields = startsWith(names,"lo_") | ismember(names,["loStartSecPerPulse","loError","status"]);
-            for name = names(fields).'
-                frame.(name) = row.(name);
-            end
-        end
-        frames{k} = frame;
+        frames{k} = load_frame(selected{b}(j),batch.sourceCpis(j),loRows{j},epochs(k));
+        frames{k}.cpi = k-1;
         if isempty(csv), continue; end
         take = csv.frame_id==batch.rvFrameIds(j);
         if ~any(take) && selection=="last"
@@ -310,6 +329,225 @@ for b = 1:numel(dirs)
 end
 rv = rv(~cellfun(@isempty,{rv.epochSec}));
 session = struct('hrrpFrames',{frames},'rvMeasurements',rv);
+end
+
+function [session,batches,audit] = merge_cyclic_sessions(dirs,epochs,step,overlap,opts)
+%MERGE_CYCLIC_SESSIONS 逐批解卷并独立合并成像帧和实测距速。
+% 功能说明：只在批内关联线缆号，跨批按物理历元择优，再分配零基 CPI。
+% 输入参数：dirs 为 B×1 string，epochs 为完整 RV 历元向量 (s) 或 []，
+%   step 为步长 (s) 或 []，overlap 为无计划时重叠帧数，opts 为评估选项。
+% 输出参数：session 为 MD_ZT 内存会话，batches 为 B×1 溯源结构数组，
+%   audit 为含逐批解卷、去重和合并历元 (s) 的标量结构。
+[files,batches,count] = select_bins(dirs,"cyclic");
+if isfield(opts,'hrrpFrameIds')
+    assert(numel(opts.hrrpFrameIds)==count,'bench:FrameCount','线缆帧号需覆盖各批全部完整 CPI。');
+end
+images = cell(size(dirs));
+counts = cell(size(dirs));
+details = cell(size(dirs));
+model = "";
+for b = 1:numel(dirs)
+    plan = cyclic_plan(dirs(b),b,epochs,step,opts.expectedCycleLength,overlap);
+    if plan.targetModel~=""
+        assert(model=="" || model==plan.targetModel,'bench:CyclicModel','不能合并不同目标模型的会话。');
+        model = plan.targetModel;
+    end
+    if isfield(opts,'hrrpFrameIds')
+        batches(b).hrrpFrameIds = opts.hrrpFrameIds(batches(b).mergedCpis+1);
+    end
+    [images{b},counts{b},details{b},batches(b)] = unwrap_batch(files{b},batches(b),plan,opts);
+end
+frames = vertcat(images{:});
+rv = vertcat(counts{:});
+info = vertcat(details{:});
+assert(~isempty(frames),'bench:CyclicFrames','解卷后没有可用的 HRRP 帧。');
+assert(~isempty(rv),'bench:CyclicFrames','解卷后没有可用的 RV 观测。');
+physical = vertcat(info.selectedEpochsSec);
+[keep,audit.deduplicatedEpochsSec] = best_records(physical, ...
+    false(size(frames)),cellfun(@(f) numel(f.targetId),frames));
+[keepRv,audit.deduplicatedRvEpochsSec] = best_records([rv.epochSec].', ...
+    vertcat(info.rvLoError),arrayfun(@(r) numel(r.rangeM),rv));
+frames = frames(keep);
+for k = 1:numel(frames), frames{k}.cpi = k-1; end
+assert(all(diff(cellfun(@(f) f.epochSec,frames))>0),'bench:CyclicTime','合并后的 ISAR 时刻须严格递增。');
+session = struct('hrrpFrames',{frames},'rvMeasurements',rv(keepRv));
+audit.mergedEpochsSec = physical(keep);
+
+% sourceBatches 的数组沿原始 CPI 排列，未进入最终结果的 mergedCpis 写为 null。
+imageBatch = repelem((1:numel(dirs)).',cellfun(@numel,images));
+rvBatch = repelem((1:numel(dirs)).',cellfun(@numel,counts));
+cpis = vertcat(info.selectedCpis);
+rvIds = vertcat(info.rvFrameIds);
+for b = 1:numel(dirs)
+    dest = find(imageBatch(keep)==b);
+    info(b).retainedCpis = cpis(keep(dest));
+    info(b).deduplicatedCpis = setdiff(info(b).selectedCpis,info(b).retainedCpis,'stable');
+    info(b).mergedCpis = dest-1;
+    info(b).retainedRvFrameIds = rvIds(keepRv(rvBatch(keepRv)==b));
+    [~,pos] = ismember(info(b).retainedCpis,batches(b).sourceCpis);
+    batches(b).mergedCpis = nan(size(batches(b).sourceCpis));
+    batches(b).mergedCpis(pos) = dest-1;
+end
+audit.batchCyclicInfo = info;
+end
+
+function plan = cyclic_plan(folder,b,epochs,step,k,overlap)
+%CYCLIC_PLAN 获取循环批的真实时间轴。
+% 功能说明：优先读取 AWG 记录的实际批长和历元。无记录时按等步长推算，
+%   若提供了全局历元，则复用上传端规划器还原末批前移和实际长度。
+% 输入参数：folder 为会话目录 string，b 为一基批号，epochs 为全局 RV 历元
+%   向量 (s) 或 []，step 为步长 (s) 或 []，k 为预期帧数或 []，overlap 为重叠帧数。
+% 输出参数：plan 为含物理历元、步长、ISAR 延迟 (s)、周期长度及模型的标量结构。
+path = fullfile(folder,'awg_cyclic_batch.json');
+if isfile(path)
+    plan = jsondecode(fileread(path,'Encoding','UTF-8'));
+    assert(isstruct(plan) && isscalar(plan) && all(isfield(plan, ...
+        {'batchEpochsSec','cycleLength','epochStepSec','isarDelaySec','targetModel'})), ...
+        'bench:CyclicPlan','%s 缺少循环批次字段。',path);
+    mustBeTextScalar(plan.targetModel);
+    plan.targetModel = lower(string(plan.targetModel));
+    mustBeMember(plan.targetModel,["zxt4","rcs10"]);
+else
+    assert(~isempty(k) && ~isempty(step),'bench:CyclicPlan', ...
+        '%s 不存在，请提供 expectedCycleLength 和 cyclicEpochStepSec 或 epochStepSec。',path);
+    validateattributes(k,{'numeric'},{'scalar','integer','>=',3});
+    validateattributes(overlap,{'numeric'},{'scalar','integer','nonnegative','<',k});
+    if isempty(epochs)
+        times = ((b-1)*(k-overlap)+(0:k-1))*step;
+    else
+        schedule = hil_plan_overlap_batches(epochs,k,overlap,3);
+        assert(b<=height(schedule),'bench:CyclicPlan','第 %d 批超出给定的 RV 历元计划。',b);
+        times = schedule.epochsSec{b};
+    end
+    board = rv_isar_default_config();
+    plan = struct('batchEpochsSec',times,'epochStepSec',step,'cycleLength',numel(times), ...
+        'isarDelaySec',board.rv.Na*board.rv.Ta,'targetModel',"");
+end
+validateattributes(plan.cycleLength,{'numeric'},{'scalar','integer','finite','>=',3});
+validateattributes(plan.isarDelaySec,{'numeric'},{'scalar','real','finite','nonnegative'});
+validateattributes(plan.batchEpochsSec,{'numeric'}, ...
+    {'vector','numel',plan.cycleLength,'real','finite','increasing'});
+plan.batchEpochsSec = double(plan.batchEpochsSec(:));
+assert(~isempty(plan.epochStepSec),'bench:CyclicPlan','%s 循环解卷需要等步长计划。',folder);
+validateattributes(plan.epochStepSec,{'numeric'},{'scalar','real','finite','positive'});
+assert(all(abs(diff(plan.batchEpochsSec)-plan.epochStepSec)<=1e-6), ...
+    'bench:CyclicPlan','%s 历元与批内步长不一致。',folder);
+end
+
+function [frames,rv,info,batch] = unwrap_batch(files,batch,plan,opts)
+%UNWRAP_BATCH 从采集顺序恢复一批的有效 CPI 和独立 RV 测量。
+% 功能说明：按同一线缆号连接当前 RV 与 HRRP，清单只提供目的帧的 LO。
+%   缺 BIN 的 RV 仍参与解卷。用相对时刻索引原始计划，避免累加时延。
+% 输入参数：files 为完整 BIN 的 dir 结构数组，batch、plan、opts 依次为单批
+%   溯源、AWG 计划和 MD_ZT 选项标量结构。
+% 输出参数：frames 为 M×1 成像帧 cell，rv 为 N×1 实测距速结构数组，
+%   info、batch 为批内解卷摘要及更新后的溯源结构，所有时刻单位为 s。
+csv = read_rv_csv(batch.sessionDir);
+assert(~isempty(csv),'bench:RvCsv','%s 缺少有效 rv_frames.csv。',batch.sessionDir);
+ids = unique(csv.frame_id,'stable');
+[loRows,batch] = match_manifest(batch,"cyclic",ids);
+wire = batch.hrrpFrameIds(:);
+assert(all(isfinite(wire)) && numel(unique(wire))==numel(wire), ...
+    'bench:WireIds','%s 无法唯一确定 HRRP 线缆帧号。',batch.sessionDir);
+assert(any(~cellfun(@isempty,loRows)),'bench:Manifest', ...
+    '%s 没有匹配的 frame_manifest.jsonl 记录。',batch.sessionDir);
+if ~all(ismember(wire,ids))
+    % 两路独立丢帧时，以首条 RV 为参考按 uint32 帧号恢复前后顺序。
+    ids = union(ids,wire,'stable');
+    [~,order] = sort(mod(ids-ids(1)+2^31,2^32)-2^31);
+    ids = ids(order);
+end
+[~,bin] = ismember(ids,wire);
+failed = cellfun(@lo_failed,loRows);
+input = repmat(struct('frameId',0,'rangesM',[],'velsMps',[],'cpi',NaN, ...
+    'hasCompleteCpi',false,'loError',false),numel(ids),1);
+batch.rvMeasurementCount = zeros(size(batch.sourceCpis));
+for j = 1:numel(ids)
+    take = csv.frame_id==ids(j);
+    input(j).frameId = ids(j);
+    input(j).rangesM = csv.range_m(take);
+    input(j).velsMps = csv.vel_mps(take);
+    i = bin(j);
+    if i>0
+        input(j).cpi = batch.sourceCpis(i);
+        input(j).hasCompleteCpi = true;
+        input(j).loError = failed(i);
+        batch.rvMeasurementCount(i) = nnz(take);
+    end
+end
+args = struct('mode','force','strategy',opts.cyclicStrategy, ...
+    'expectedCycleLength',plan.cycleLength,'epochStepSec',plan.epochStepSec);
+if isfield(opts,'associationGateM'), args.associationGateM = opts.associationGateM; end
+[u,info] = md_zt_unwrap_cyclic_frames(input,args);
+assert(info.cycleLength==plan.cycleLength,'bench:CyclicLength', ...
+    '%s 解卷周期 %d 与计划 %d 不符。',batch.sessionDir,info.cycleLength,plan.cycleLength);
+% 采集恰从相位 1 开始时，首条记录之前的回卷在日志中不可见。
+phase = 1+round(u.isarEpochsSec/plan.epochStepSec);
+first = phase==1;
+idx = bin(u.isarIndices(~first));
+info.applied = true;
+info.sessionDir = batch.sessionDir;
+info.targetModel = plan.targetModel;
+info.batchEpochsSec = plan.batchEpochsSec;
+info.epochStepSec = plan.epochStepSec;
+info.isarDelaySec = plan.isarDelaySec;
+info.rawCpis = batch.sourceCpis(:);
+info.relayRvFrameIds = batch.rvFrameIds(:);  % 下发参数的上一条 RV，不参与当前帧计时。
+batch.rvFrameIds = batch.hrrpFrameIds;
+batch.rvFrameIds(batch.rvMeasurementCount==0) = NaN;
+info.selectedCpis = info.rawCpis(idx);
+info.excludedCpis = setdiff(info.rawCpis,info.selectedCpis,'stable');
+info.loErrorCpis = info.rawCpis(failed);
+info.excludedWrapCpis = [info.rawCpis(bin(u.isarIndices(first)));info.excludedWrapCpis];
+info.excludedWrapFrameIds = [ids(u.isarIndices(first));info.excludedWrapFrameIds];
+info.selectedEpochsSec = plan.batchEpochsSec(phase(~first));
+info.isarEpochsSec = info.selectedEpochsSec+plan.isarDelaySec;
+batch.epochSec = nan(size(batch.sourceCpis));
+batch.epochSec(idx) = info.isarEpochsSec;
+frames = cell(numel(idx),1);
+for j = 1:numel(idx)
+    i = idx(j);
+    frames{j} = load_frame(files(i),batch.sourceCpis(i),loRows{i},info.isarEpochsSec(j));
+end
+info.rvFrameIds = ids(u.rvIndices);
+info.rvEpochsSec = plan.batchEpochsSec(1+round(u.rvEpochsSec/plan.epochStepSec));
+info.rvLoError = [input(u.rvIndices).loError].';
+rv = repmat(struct('epochSec',[],'rangeM',[],'velocityMps',[]),numel(u.rvIndices),1);
+for j = 1:numel(u.rvIndices)
+    obs = input(u.rvIndices(j));
+    rv(j).epochSec = info.rvEpochsSec(j);
+    rv(j).rangeM = obs.rangesM;
+    rv(j).velocityMps = obs.velsMps;
+end
+end
+
+function [keep,duplicates] = best_records(times,failed,targets)
+%BEST_RECORDS 选择每个物理历元的最佳记录。
+% 功能说明：按绝对 1 µs 容差分组，优先无 LO 错误、目标多的记录，平局取先到者。
+% 输入参数：times 为 N×1 double 历元 (s)，failed 为 N×1 logical 错误标志，
+%   targets 为 N×1 double 目标数。
+% 输出参数：keep 为按时刻升序的一基下标列向量，duplicates 为发生重复的历元 (s)。
+[~,~,group] = uniquetol(times,1e-6,'DataScale',1);
+[~,order] = sortrows([group,failed,targets],[1 2 -3]);
+keep = order([true;diff(group(order))~=0]);
+duplicates = times(keep(accumarray(group,1)>1));
+end
+
+function frame = load_frame(file,sourceCpi,row,epochSec)
+%LOAD_FRAME 解包选中帧并附上对应本振参数。
+% 功能说明：复核原始 CPI，保留清单中本振相关字段的名称和类型。
+% 输入参数：file 为 dir 标量结构，sourceCpi 为原始帧号，row 为清单标量
+%   结构或 []，epochSec 为 ISAR 首脉冲时刻标量 double (s)。
+% 输出参数：frame 为尚未重编号的 MD_ZT 帧标量结构。
+[cpi,frame] = read_bin(file);
+assert(cpi==sourceCpi,'bench:Frames','选帧后 BIN 已发生变化。');
+frame.epochSec = epochSec;
+if isempty(row), return; end
+names = string(fieldnames(row));
+fields = startsWith(names,"lo_") | ismember(names,["loStartSecPerPulse","loError","status"]);
+for name = names(fields).'
+    frame.(name) = row.(name);
+end
 end
 
 function [cpi,frame] = read_bin(file)
@@ -349,12 +587,14 @@ frame = struct('iq',iq,'targetId',double(d(1,:)),'rangeM',double(d(2,:))/32, ...
     'velocityMps',double(typecast(d(3,:),'int32'))/32);
 end
 
-function [loRows,batch] = match_manifest(batch,selection)
+function [loRows,batch] = match_manifest(batch,selection,loggedIds)
 %MATCH_MANIFEST 由原始 CPI 关联本批 viewer、relay 和 RV 记录。
 % 功能说明：优先按线缆号精确匹配。只在 last 缺少匹配时回退到末条有效
 %   本振记录，避免把同一张步进表套用到 all 的多个 CPI。
-% 输入参数：batch 为单批溯源结构，selection 为选帧模式标量 string。
+% 输入参数：batch 为单批溯源结构，selection 为选帧模式标量 string，
+%   loggedIds 为循环采集顺序的 RV 帧号列向量（可选，默认 []）。
 % 输出参数：loRows 为 1×K 清单 cell，batch 补充原始线缆和 RV 帧号，缺失为 NaN。
+if nargin<3, loggedIds = []; end
 wire = batch.hrrpFrameIds;
 rvIds = nan(size(batch.sourceCpis));
 if isempty(wire)
@@ -378,6 +618,17 @@ if isempty(wire)
 end
 manifest = read_json_rows(fullfile(batch.sessionDir,'frame_manifest.jsonl'));
 dest = cellfun(@(r) frame_id(r,"hrrp_frame_id"),manifest);
+if selection=="cyclic" && any(isnan(wire))
+    % 旧版纯 CPI 文件名优先按同号匹配。两套独立计数仅在等长且完全分离时按序配对。
+    missing = isnan(wire);
+    if all(missing) && numel(loggedIds)==numel(wire) && ...
+            ~any(ismember(batch.sourceCpis,[dest(:);loggedIds(:)]))
+        wire = loggedIds(:).';
+    else
+        known = ismember(batch.sourceCpis,[dest(:);loggedIds(:)]);
+        wire(missing & known) = batch.sourceCpis(missing & known);
+    end
+end
 [hit,pos] = ismember(wire,dest);
 if selection=="last" && ~hit
     fallback = find(cellfun(@valid_lo,manifest),1,'last');
@@ -442,10 +693,7 @@ function ok = valid_lo(row)
 % 输入参数：row 为标量清单结构。
 % 输出参数：ok 为标量 logical。
 ok = false;
-if isfield(row,'status') && any(strcmpi(row.status,{'lo_error','send_error','no_next_epoch'})), return; end
-for key = ["lo_error","loError"]
-    if isfield(row,key) && ~isempty(row.(key)) && any(row.(key)~=0,'all'), return; end
-end
+if lo_failed(row), return; end
 if isfield(row,'lo_init_ticks_10') || isfield(row,'lo_step_ticks_10')
     for key = ["lo_init_ticks_10","lo_step_ticks_10"]
         if ~isfield(row,key), return; end
@@ -460,6 +708,19 @@ for key = ["lo_ticks_10","lo_delays_us","lo_quantized_delays_us","loStartSecPerP
     if isfield(row,key) && ~isempty(row.(key))
         ok = true;
         return
+    end
+end
+end
+
+function failed = lo_failed(row)
+%LO_FAILED 判断目的帧是否有显式本振或下发错误。
+% 功能说明：兼容状态名、错误文本、数值及逻辑标志，不要求具有步进表。
+% 输入参数：row 为清单标量结构或 []。
+% 输出参数：failed 为标量 logical。
+failed = isfield(row,'status') && any(strcmpi(row.status,{'lo_error','send_error','no_next_epoch'}));
+for key = ["lo_error","loError"]
+    if isfield(row,key) && ~isempty(row.(key)) && any(row.(key)~=0,'all')
+        failed = true;
     end
 end
 end

@@ -1,10 +1,11 @@
 function uploadInfo = hil_awg_stream_upload(awgConn, stream, hilCfg, options)
-%HIL_AWG_STREAM_UPLOAD 将实数波形流分块写入 M8195A 扩展内存段 1。
+%HIL_AWG_STREAM_UPLOAD 将实数波形流写入 M8195A 单段 ARB 或逐帧 Sequence。
 %
 % 功能说明：
 %   按 Phase 1 的采样偏移生成 Marker。每个源块仅求值一次，源块边界
 %   未对齐时至多保留 511 个尾点。扩展内存写偏移需为偶数个 256 点向量，
-%   因此非末块以 512 点为步长，256 点的传输设置合并为 512 点。
+%   因此非末块以 512 点为步长，256 点的传输设置合并为 512 点。Sequence
+%   按 frames.offsetSamples 切段，保留流的全局幅度和 Marker，段内偏移归零。
 %
 % 输入参数：
 %   awgConn - 1×1 struct，hil_awg_connect 返回的连接。
@@ -13,16 +14,28 @@ function uploadInfo = hil_awg_stream_upload(awgConn, stream, hilCfg, options)
 %   hilCfg  - 1×1 struct，使用 tx.fsAwgHz 和 awg 设置。amplitudeVpp 和
 %             offsetV 的三个元素依次对应 CH1、CH3、CH4，单位 V。
 %   options - 可选标量结构，progressFcn(k,numChunks) 在每个源块后调用。
+%             playbackMode 默认 "arb"，可选 "sequence"。sequenceLoopMode
+%             默认 "continuous"，"single" 在启动后发送一次软件触发。
 %
 % 输出参数：
 %   uploadInfo - 标量结构，含采样点数、纯载荷字节数、源块及传输块数、
 %                格式、Marker 模式、时钟 (Hz)、peakScale（缺省 NaN）、
-%                耗时 (s) 和本次传输的 SCPI 字符串列向量。
+%                耗时 (s)、SCPI 字符串列向量、playbackMode、sequenceLoopMode、
+%                segmentCount、segmentLengths (1×K 点数) 和 sequenceTable 表项。
 
 if nargin < 4 || isempty(options)
     options = struct();
 end
 validateattributes(options, {'struct'}, {'scalar'});
+if ~isfield(options,'playbackMode'), options.playbackMode = "arb"; end
+if ~isfield(options,'sequenceLoopMode'), options.sequenceLoopMode = "continuous"; end
+mustBeTextScalar(options.playbackMode);
+mustBeTextScalar(options.sequenceLoopMode);
+playbackMode = lower(string(options.playbackMode));
+loopMode = lower(string(options.sequenceLoopMode));
+mustBeMember(playbackMode,["arb","sequence"]);
+mustBeMember(loopMode,["continuous","single"]);
+sequence = playbackMode == "sequence";
 progress = [];
 if isfield(options,'progressFcn') && ~isempty(options.progressFcn)
     validateattributes(options.progressFcn, {'function_handle'}, {'scalar'});
@@ -46,6 +59,23 @@ if mod(total,256) ~= 0 || mod(limit,256) ~= 0
     error('hil:AwgAlignment', '扩展内存段和传输块上限必须为 256 点的整数倍。');
 end
 wireStep = max(512, 512*floor(limit/512));
+edges = [0 total];
+sequenceTable = struct('idx',{},'ctrl',{},'segId',{});
+if sequence
+    assert(isfield(plan,'frames') && ~isempty(plan.frames),'hil:AwgFrames','Sequence 需要逐帧计划。');
+    if isstruct(plan.frames) && ~isscalar(plan.frames)
+        plan.frames = struct2table(plan.frames(:));
+    end
+    assert((istable(plan.frames) && ismember('offsetSamples',plan.frames.Properties.VariableNames)) || ...
+        isfield(plan.frames,'offsetSamples'),'hil:AwgFrames','逐帧计划缺少 offsetSamples。');
+    starts = plan.frames.offsetSamples;
+    validateattributes(starts,{'numeric'},{'vector','nonempty','integer','increasing','<',total});
+    edges = [double(starts(:).') total];
+    assert(edges(1)==0 && all(mod(edges,256)==0),'hil:AwgAlignment', ...
+        'Sequence 首帧须从零开始，逐段长度须为 256 点的整数倍。');
+end
+segmentLengths = diff(edges);
+segmentCount = numel(segmentLengths);
 validateattributes(cfg.amplitudeVpp, {'numeric'}, {'vector','numel',3,'positive','finite','real'});
 validateattributes(cfg.offsetV, {'numeric'}, {'vector','numel',3,'finite','real'});
 peakScale = NaN;
@@ -73,18 +103,39 @@ end
 awgConn.writeLine(':TRAC1:MMOD EXT');
 awgConn.writeLine(':INST:MEM:EXT:RDIV DIV1');
 awgConn.writeLine(':FREQ:RAST 64000000000');
-awgConn.writeLine(':TRACe1:DELete 1');
-check_error(awgConn, true);
-awgConn.writeLine(sprintf(':TRACe1:DEFine 1,%d',total));
-check_error(awgConn, false);
+if sequence
+    awgConn.writeLine(':TRAC1:DEL:ALL');
+    check_error(awgConn,false);
+else
+    % 同一连接沿用已记录的模式。跨 VISA 会话需回读，以免遗留的 STS
+    % 占用后续 ARB 所需内存。只在退出序列时一次性释放各段。
+    lastFunction = find(startsWith(previous,":FUNC1:MODE "),1,'last');
+    priorMode = "ARB";
+    if ~isempty(lastFunction)
+        priorMode = extractAfter(previous(lastFunction),":FUNC1:MODE ");
+    elseif isfield(cfg,'useMock') && ~cfg.useMock && ~isfield(awgConn,'snapshot')
+        priorMode = upper(strip(string(awgConn.query(':FUNC1:MODE?'))));
+    end
+    if ismember(priorMode,["STS","STSC"])
+        awgConn.writeLine(':FUNC1:MODE ARB');
+        awgConn.writeLine(':TRAC1:DEL:ALL');
+        check_error(awgConn,false);
+    else
+        awgConn.writeLine(':TRACe1:DELete 1');
+        check_error(awgConn, true);
+    end
+    awgConn.writeLine(sprintf(':TRACe1:DEFine 1,%d',total));
+    check_error(awgConn, false);
+end
 
 nextSample = 0;
 pending = zeros(0,1,dataFormat);
 numBlocks = 0;
 bytesSent = 0;
+wire = struct('edges',edges,'sequence',sequence,'limit',wireStep,'width',bytesPerSample);
 for k = 1:stream.numChunks
-    [nextSample,pending,nBlocks,nBytes] = write_chunk(awgConn,stream,k,hilCfg, ...
-        nextSample,pending,wireStep,bytesPerSample);
+    [nextSample,pending,nBlocks,nBytes] = write_chunk(awgConn,stream,plan,k,hilCfg, ...
+        nextSample,pending,wire);
     numBlocks = numBlocks + nBlocks;
     bytesSent = bytesSent + nBytes;
     if ~isempty(progress)
@@ -95,7 +146,12 @@ if nextSample ~= total || ~isempty(pending) || bytesSent ~= total*bytesPerSample
     error('hil:AwgStreamLength', '波形流和已声明的段长度不一致。');
 end
 handshake(awgConn);
-awgConn.writeLine(':TRACe1:SELect 1');
+if sequence
+    sequenceTable = configure_sequence(awgConn,segmentCount,loopMode);
+    handshake(awgConn);
+else
+    awgConn.writeLine(':TRACe1:SELect 1');
+end
 channels = [1 3 4];
 active = channels(1:1+double(marker)+double(mode=="ch3_ch4"));
 try
@@ -109,6 +165,9 @@ try
         awgConn.writeLine(':OUTPut4 OFF');
     end
     awgConn.writeLine(':INIT:IMM');
+    if sequence && loopMode == "single"
+        awgConn.writeLine(':TRIG:BEG');
+    end
     handshake(awgConn);
 catch cause
     % 部分开启后出错也尝试停机，保留最初的异常及各清理异常。
@@ -125,19 +184,49 @@ end
 log = awgConn.getLog();
 uploadInfo = struct('totalSamples',total,'totalBytesSent',bytesSent,'numChunks',stream.numChunks, ...
     'numBinblocks',numBlocks,'dataFormat',dataFormat,'markerMode',mode,'fsAwgHz',plan.fsAwgHz, ...
-    'peakScale',peakScale,'elapsedSec',toc(timer),'scpiLog',log(firstLog:end));
+    'peakScale',peakScale,'elapsedSec',toc(timer),'scpiLog',log(firstLog:end), ...
+    'playbackMode',playbackMode,'sequenceLoopMode',loopMode,'segmentCount',segmentCount, ...
+    'segmentLengths',segmentLengths,'sequenceTable',sequenceTable);
 end
 
-function [nextSample,tail,nBlocks,nBytes] = write_chunk(conn,stream,k,cfg,nextSample,tail,limit,width)
+function entries = configure_sequence(conn,count,loopMode)
+%CONFIGURE_SEQUENCE 写入带双标记使能位的简单序列。
+% 功能说明：首项置 InitSeq，末项同时置 EndSeq 和 EndScen，单项合并全部标志。
+% 输入参数：conn 为连接，count 为段数，loopMode 为循环方式标量字符串。
+% 输出参数：entries 为 1×count struct，记录零基序号、控制字和一基段号。
+conn.writeLine(':STAB:RES');
+entries = repmat(struct('idx',0,'ctrl',0,'segId',0),1,count);
+for id = 1:count
+    ctrl = hex2dec('01000000');  % Marker Enable
+    if id == 1, ctrl = bitor(ctrl,hex2dec('10000000')); end
+    if id == count, ctrl = bitor(ctrl,hex2dec('60000000')); end
+    entries(id) = struct('idx',id-1,'ctrl',ctrl,'segId',id);
+    conn.writeLine(sprintf(':STAB:DATA %d,%d,1,1,%d,0,#hFFFFFFFF',id-1,ctrl,id));
+end
+conn.writeLine(':STAB:SEQ:SEL 0');
+conn.writeLine(':FUNC1:MODE STS');
+if loopMode == "continuous"
+    conn.writeLine(':INIT:CONT ON');
+else
+    conn.writeLine(':INIT:CONT OFF');
+end
+end
+
+function [nextSample,tail,nBlocks,nBytes] = write_chunk(conn,stream,plan,k,cfg,nextSample,tail,wire)
+%WRITE_CHUNK 按全局位置打包一次，按段内偏移分块写入。
+% 功能说明：段尾可写 256 点，未到段尾时保留不满 512 点的尾部。
+% 输入参数：conn、stream、plan、cfg 为连接、流、计划、配置，k 为块号，nextSample
+%   为零基点偏移，tail 为上块余数，wire 含段边界、序列开关、块点数上限和每点字节数。
+% 输出参数：下一块偏移、待写向量、本次写入块数和字节数。
 [analog,offset,count] = stream.getChunk(k);
 validateattributes(offset, {'numeric'}, {'scalar','integer','nonnegative','finite'});
 validateattributes(count, {'numeric'}, {'scalar','integer','positive','finite'});
 offset = double(offset);
 count = double(count);
-if offset ~= nextSample || count ~= numel(analog) || count > stream.plan.totalSamplesAwg-offset
+if offset ~= nextSample || count ~= numel(analog) || count > plan.totalSamplesAwg-offset
     error('hil:AwgStreamRange', '第 %d 块的偏移或长度与段内连续点数不符。',k);
 end
-[data,~,~,format] = hil_build_marker_chunk(analog,offset,stream.plan,cfg);
+[data,~,~,format] = hil_build_marker_chunk(analog,offset,plan,cfg);
 if ~isa(tail,format)
     error('hil:AwgStreamFormat','第 %d 块的打包格式不符。',k);
 end
@@ -145,19 +234,29 @@ first = offset-numel(tail);
 if ~isempty(tail)
     data = [tail; data(:)];
 end
-aligned = numel(data);
-if offset+count < stream.plan.totalSamplesAwg
-    aligned = aligned-mod(aligned,512);
-end
-tail = reshape(data(aligned+1:end),[],1);
 nBlocks = 0;
 nBytes = 0;
-for pos = 1:limit:aligned
-    n = min(limit,aligned-pos+1);
-    conn.writeBinblock(sprintf(':TRACe1:DATA 1,%d,',first+pos-1),data(pos:pos+n-1));
+pos = 1;
+edges = wire.edges;
+id = find(edges<=first,1,'last');
+while pos <= numel(data)
+    remaining = edges(id+1)-first;
+    n = min(remaining,min(wire.limit,numel(data)-pos+1));
+    if n < remaining, n = n-mod(n,512); end
+    if n == 0, break; end
+    if wire.sequence && first == edges(id)
+        % 只有真正发出首块才定义该段，跨块留下的零偏移尾点不会重复建段。
+        conn.writeLine(sprintf(':TRAC1:DEF %d,%d',id,remaining));
+        check_error(conn,false);
+    end
+    conn.writeBinblock(sprintf(':TRACe1:DATA %d,%d,',id,first-edges(id)),data(pos:pos+n-1));
+    first = first+n;
+    pos = pos+n;
+    if n == remaining, id = id+1; end
     nBlocks = nBlocks+1;
-    nBytes = nBytes+n*width;
+    nBytes = nBytes+n*wire.width;
 end
+tail = reshape(data(pos:end),[],1);
 nextSample = offset+count;
 end
 

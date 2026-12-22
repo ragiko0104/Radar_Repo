@@ -342,7 +342,7 @@ function Test-PresetTimeoutOffline {
     $epochs = '0,0.2'; $targetModel = 'zxt4'; $sessionRoot = $root; $fullFrameSamples = 2124800000L
     $delayUs = 1200; $rcmcRadius = 250; $loOffsetUs = -0.095; $rangeOffsetM = -90
     $waitTimeoutSec = 1; $noEval = $false
-    $cyclicPlayback = $false; $targetIndices = ''; $targetsJson = ''
+    $cyclicPlayback = $false; $compensateRvDelay = $false; $targetIndices = ''; $targetsJson = ''
     $rvMatchGateM = 500; $noRvError = $false; $rvErrorInterval = 0
     $receiver = 'viewer'; $noIsarRender = $false; $savePng = $false; $showGui = $false
     $viewerPhaseComp = 'dominant'; $computeBackend = 'auto'
@@ -589,6 +589,13 @@ function Test-PushAndIlaOffline {
         $job.sessionDirs[0] -eq $dir -and $job.sessionDirs[1] -eq $one -and $job.batchFrameSelection -eq 'all' -and
         $job.epochStepSec -eq 0.2 -and $job.associationGateM -eq 800) 'merged MATLAB config on disk'
     Assert-Rejected { & $cli eval-md -Profile $stubProfile -Session $job.sessionDir -Sessions $dir -EpochStepSec 0.2 } 'already exists'
+    $cyclicOutput = Join-Path $root 'cyclic_merge'
+    $null = & $cli eval-md -Profile $stubProfile -SessionRoot $root -Session $cyclicOutput -Sessions $batchName,$one -BatchFrameSelection cyclic -CyclicStrategy merge_cycles -ExpectedCycleLength 4 -CyclicEpochStepSec 0.125
+    $json = Get-ChildItem -LiteralPath "$cyclicOutput\logs" -Filter 'matlab_cfg_eval-md_*.json'
+    $job = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($json.FullName))
+    Assert-Result ($job.batchFrameSelection -eq 'cyclic' -and $job.cyclicStrategy -eq 'merge_cycles' -and
+        $job.expectedCycleLength -eq 4 -and $job.cyclicEpochStepSec -eq 0.125 -and
+        $job.PSObject.Properties.Name -notcontains 'epochStepSec' -and (Resolve-BenchSession '' $root) -eq $dir) 'cyclic MATLAB config on disk'
 }
 
 function Test-ImageAndFftPreviews {
@@ -959,8 +966,11 @@ try {
     }
     Assert-Preview help '' @{} @('preflight','capture start','eval-single')
     Assert-Preview help arm @{} @('StatusOnly')
-    Assert-Preview help awg @{} @('-ScheduleOnly','-BatchIndex','-Background','[-EpochSec 0.2]')
-    Assert-Preview help eval-md @{} @('-TipGateBounds','-HrrpFrameIds','-Sessions','-BatchFrameSelection','-TrackGateM')
+    Assert-Preview help awg @{} @('-ScheduleOnly','-BatchIndex','-Background','[-EpochSec 0.2]',
+        '-Stop','-CyclicSequence','-OverlapFrames','-PlaybackMode','8589934592')
+    Assert-Preview help capture @{} @('-CompensateRvDelay','0.0012')
+    Assert-Preview help eval-md @{} @('-TipGateBounds','-HrrpFrameIds','-Sessions','-BatchFrameSelection cyclic',
+        'awg_cyclic_batch.json','-TrackGateM')
     Assert-Preview help init @{} @('-TargetIndices','-TargetsJson','targets_truth.json')
     Assert-Preview help rv-error @{} @('-RvCsv','-RangeOffsetM','-LoOffsetUs','-JsonOut','-RvMatchGateM')
     $calibrationExample = '-CalibrationJson .\bench\profiles\selftest_calibration.json'
@@ -1009,6 +1019,30 @@ try {
     Assert-Preview awg '' @{Waveform='multiframe'; TargetModel='rcs10'; Epochs='0,0.2,0.4'; FirstFrameId=4294967295L
         FramesPerBatch=2; MaxBatchSamples=5e9; BatchIndex=2} @('"firstFrameId":4294967295','"scheduleOnly":false',
         '"targetModel":"rcs10"','"frameEpochsSec":[0,0.2,0.4]','"batchIndex":2','"framesPerBatch":2','"maxBatchSamplesAwg":5000000000')
+    Assert-Result ($p.AwgMaxBatchSamplesMark -eq 8000000000L) 'MARK sample budget'
+    $cyclicAwg = @{Waveform='multiframe'; Epochs='0:0.2:2.0'; CyclicSequence=$true}
+    Assert-Preview awg '' ($cyclicAwg + @{TargetModel='zxt4'; FramesPerBatch=3; ScheduleOnly=$true}) @(
+        $times,'"targetModel":"zxt4"','"cyclicSequence":true','"overlapFrames":1','"playbackMode":"sequence"',
+        '"maxBatchSamplesAwg":8000000000','"scheduleOnly":true','"framesPerBatch":3') @('"epochSec"')
+    Assert-Preview awg '' ($cyclicAwg + @{TargetModel='rcs10'; FramesPerBatch=4; MaxBatchSamples=8589934592L
+        OverlapFrames=1; PlaybackMode='sequence'; BatchIndex=4; ScheduleOnly=$true}) @(
+        '"targetModel":"rcs10"','"playbackMode":"sequence"','"overlapFrames":1','"framesPerBatch":4',
+        '"batchIndex":4','"maxBatchSamplesAwg":8589934592','"scheduleOnly":true')
+    Assert-Preview awg '' ($cyclicAwg + @{PlaybackMode='arb'; BatchIndex=5}) @(
+        '"playbackMode":"arb"','"framesPerBatch":3','"batchIndex":5','"scheduleOnly":false')
+    Assert-Preview awg '' ($cyclicAwg + @{OverlapFrames=0}) @('"overlapFrames":0')
+    Assert-Preview awg '' @{Stop=$true} @('bench_awg_tx','"stopOutput":true','192.168.1.3','result_awg_') @(
+        '"waveform"','"epochSec"','"targetsJson"','"scheduleOnly"','Start-Process awg')
+    Assert-Rejected { & $cli awg -Stop -Waveform zxt4 -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli awg -Stop -ScheduleOnly -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli awg -Stop -PlaybackMode arb -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli awg -Stop -Background -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli awg -Waveform zxt4 -CyclicSequence -DryRun } 'CyclicSequence'
+    Assert-Rejected { & $cli awg -Waveform multiframe -OverlapFrames 1 -DryRun } 'OverlapFrames'
+    Assert-Rejected { & $cli awg @cyclicAwg -FramesPerBatch 2 -DryRun } 'FramesPerBatch'
+    Assert-Rejected { & $cli awg @cyclicAwg -FramesPerBatch 4 -DryRun } 'MaxBatchSamples'
+    Assert-Rejected { & $cli awg @cyclicAwg -OverlapFrames 3 -DryRun } 'OverlapFrames'
+    Assert-Rejected { & $cli awg @cyclicAwg -BatchIndex 6 -DryRun } 'BatchIndex'
     Assert-Preview capture logs @{Service='awg'} @('awg_','stdout.log')
     Assert-Preview capture stop @{Service='awg'} @('Stop-BenchManagedProcess','-Service awg')
     Assert-Preview eval-md '' @{TargetIds='0..9'} @('bench_eval_md_zt','RV_ISAR_Path\startup_project.m','MD_ZT\startup_project.m',
@@ -1025,6 +1059,14 @@ try {
     Assert-Preview eval-md '' @{TargetIds='auto'; CyclicMode='auto'; CyclicEpochStepSec=0.15
         CyclicStrategy='merge_cycles'; ExpectedCycleLength=12} @('"cyclicMode":"auto"','"cyclicEpochStepSec":0.15',
         '"cyclicStrategy":"merge_cycles"','"expectedCycleLength":12')
+    Assert-Preview eval-md '' @{Sessions='b1,b2,b3'; BatchFrameSelection='cyclic'} @(
+        'bench_eval_md_zt','"sessionDirs":[','b1','b2','b3','"batchFrameSelection":"cyclic"','"cyclicStrategy":"best_cycle"') @(
+        '"epochStepSec"','"cyclicEpochStepSec"','"frameEpochsSec"','"expectedCycleLength"','"overlapFrames"')
+    Assert-Preview eval-md '' @{Sessions='b1,b2,b3'; BatchFrameSelection='cyclic'; CyclicStrategy='merge_cycles'
+        ExpectedCycleLength=4; CyclicEpochStepSec=0.125; OverlapFrames=2} @('"batchFrameSelection":"cyclic"',
+        '"cyclicStrategy":"merge_cycles"','"expectedCycleLength":4','"cyclicEpochStepSec":0.125','"overlapFrames":2')
+    Assert-Preview eval-md '' @{Sessions='b1,b2,b3,b4'; BatchFrameSelection='cyclic'; Epochs='0:0.2:2.0'
+        EpochStepSec=0.2; ExpectedCycleLength=4} @($times,'"epochStepSec":0.2','"expectedCycleLength":4')
     Assert-Preview dryrun '' @{RvErrorInterval=2; RvMatchGateM=0} @(
         '--rv-truth default10 --print-rv-error','--rv-error-interval 2','--rv-match-gate-m 0')
     Assert-Preview dryrun '' @{NoRvError=$true} @('--dry-run') @('--rv-truth','--print-rv-error','--rv-match-gate-m')
@@ -1043,6 +1085,10 @@ try {
     Assert-Rejected { & $cli capture start -Receiver udp -ComputeBackend auto -DryRun } 'viewer'
     Assert-Rejected { & $cli run-preset -Preset single_zxt4 -Receiver udp -ComputeBackend cpu -DryRun } 'viewer'
     Assert-Rejected { & $cli run-preset -Preset multiframe -SavePng -NoIsarRender -DryRun } 'SavePng'
+    Assert-Preview capture start @{CyclicPlayback=$true; EpochStepSec=0.2; CompensateRvDelay=$true} @(
+        '--dt-sec 0.2012 ') @('--epoch-schedule')
+    Assert-Rejected { & $cli capture start -CompensateRvDelay -DryRun } 'CompensateRvDelay'
+    Assert-Rejected { & $cli run-preset -Preset multiframe -CompensateRvDelay -DryRun } 'CompensateRvDelay'
     Assert-Rejected { & $cli capture start -CyclicPlayback -UseSchedule -DryRun } 'conflicts'
     Assert-Rejected { & $cli capture start -CyclicPlayback -DtSec 0 -DryRun } 'conflicts'
     Assert-Rejected { & $cli capture start -CyclicPlayback -EpochStepSec 0 -DryRun } 'EpochStepSec'
@@ -1059,6 +1105,9 @@ try {
     Assert-Rejected { & $cli eval-md -EpochStepSec 0.2 -DryRun } 'EpochStepSec'
     Assert-Rejected { & $cli eval-md -Sessions 'a,b' -BatchFrameSelection first -DryRun } 'BatchFrameSelection'
     Assert-Rejected { & $cli eval-md -Sessions 'a,b' -DryRun } 'Epochs'
+    foreach ($selection in 'last','all') {
+        Assert-Rejected { & $cli eval-md -Sessions 'b1,b2,b3' -BatchFrameSelection $selection -DryRun } 'Epochs'
+    }
     Assert-Rejected { & $cli eval-md -Sessions 'a,,b' -EpochStepSec 0.2 -DryRun } 'Sessions'
     Assert-Rejected { & $cli eval-md -Sessions 'a,b' -EpochStepSec 0 -DryRun } 'EpochStepSec'
     Assert-Rejected { & $cli eval-md -Sessions 'a,b' -EpochStepSec ([double]::NaN) -DryRun } 'Non-finite'
@@ -1068,6 +1117,9 @@ try {
     Assert-Rejected { & $cli rv-error -RvMatchGateM -1 -DryRun } 'RvMatchGateM'
     Assert-Rejected { & $cli dryrun -RvErrorInterval 0 -DryRun } 'RvErrorInterval'
     $cyclicOrder = @('init','preflight','arm','dds','dryrun','capture start','capture stop','eval-md')
+    $null = Assert-PresetOrder @{Preset='multiframe'; CyclicPlayback=$true; EpochStepSec=0.2
+        CompensateRvDelay=$true} $cyclicOrder @('-CompensateRvDelay','--dt-sec 0.2012 ',
+        '-CyclicEpochStepSec 0.2','"cyclicEpochStepSec":0.2') @('"cyclicEpochStepSec":0.2012','--epoch-schedule')
     $trace = Assert-PresetOrder @{Preset='multiframe'; CyclicPlayback=$true; TargetIndices='1..4'} $cyclicOrder @(
         '-TargetIndices 1..4','target_count=4','targets_truth.json','--print-rv-error','--dt-sec 0.2','--max-frames 25',
         'WAIT complete_cpi >= 25','"cyclicMode":"force"','"cyclicEpochStepSec":0.2','"cyclicStrategy":"best_cycle"',

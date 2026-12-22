@@ -14,7 +14,9 @@ function awgConn = hil_awg_connect(hilCfg)
 %             writeBinblock(prefix,data)、getLog() 和 close()。data 为有符号
 %             int8/int16 向量。Mock 另提供 enqueueError(reply) 和 snapshot()。
 %             快照含段长、逐块采样偏移/字节数/字节和，以及按设备偏移重组的
-%             segmentBytes。超过 16 MiB 的模拟段仅保留逐块摘要。
+%             segmentBytes。超过 16 MiB 的模拟段仅保留逐块摘要。segments
+%             按段保存上述字段，顶层仅映射段 1。sequenceTable 为按零基
+%             idx 写入的表项，outputsEnabled 的下标为物理通道号。
 
 cfg = hilCfg.awg;
 addr = strip(string(cfg.visaAddress));
@@ -37,10 +39,15 @@ if ~mock
 end
 closed = false;
 scpiLog = strings(0,1);
-segmentSamples = 0;
 sampleBytes = 1;
-segmentBytes = uint8.empty(0,1);
-blocks = struct('offsetSamples', {}, 'numBytes', {}, 'byteSum', {});
+emptySegment = struct('id',0,'segmentSamples',0,'segmentBytes',uint8.empty(0,1), ...
+    'blocks',struct('offsetSamples',{},'numBytes',{},'byteSum',{}));
+segments = emptySegment([]);
+sequenceTable = struct('idx',{},'ctrl',{},'segId',{});
+sequenceSelected = [];
+functionMode = "ARB";
+continuous = false;
+outputsEnabled = false(1,4);
 errors = strings(0,1);
 awgConn = struct('visaAddress', addr, 'writeLine', @write_line, 'query', @query, ...
     'writeBinblock', @write_block, 'getLog', @get_log, 'close', @close_connection);
@@ -62,21 +69,58 @@ end
             writeline(device, cmd);
             return
         end
-        cmd = upper(string(cmd));
+        cmd = upper(strip(string(cmd)));
+        cmd = replace(cmd,[":TRACE1","DEFINE ","DELETE ",":OUTPUT"], ...
+            [":TRAC1","DEF ","DEL ",":OUTP"]);
         if startsWith(cmd, ":INST:DACM ")
             sampleBytes = 1 + double(endsWith(cmd, " MARK"));
-        elseif cmd == ":TRACE1:DELETE 1"
-            segmentSamples = 0;
-            segmentBytes = uint8.empty(0,1);
-            blocks = blocks([]);
-        elseif startsWith(cmd, ":TRACE1:DEFINE 1,")
-            segmentSamples = str2double(extractAfter(cmd, ","));
-            validateattributes(segmentSamples, {'double'}, {'scalar','integer','positive','finite'});
-            if segmentSamples * sampleBytes <= 16 * 1024^2
-                segmentBytes = zeros(segmentSamples * sampleBytes, 1, 'uint8');
-            else
-                segmentBytes = uint8.empty(0,1);
+        elseif cmd == ":TRAC1:DEL:ALL"
+            segments = emptySegment([]);
+        elseif startsWith(cmd,":TRAC1:DEL ")
+            segments = segments([segments.id] ~= str2double(extractAfter(cmd," ")));
+        elseif startsWith(cmd,":TRAC1:DEF ")
+            args = str2double(split(extractAfter(cmd," "),","));
+            validateattributes(args,{'double'},{'numel',2,'integer','positive','finite'});
+            segment = emptySegment;
+            segment.id = args(1);
+            segment.segmentSamples = args(2);
+            if args(2)*sampleBytes <= 16 * 1024^2
+                segment.segmentBytes = zeros(args(2)*sampleBytes,1,'uint8');
             end
+            slot = find([segments.id] == segment.id,1);
+            if isempty(slot), slot = numel(segments)+1; end
+            segments(slot) = segment;
+        elseif startsWith(cmd,":FUNC1:MODE ")
+            value = extractAfter(cmd," ");
+            mustBeMember(value,["ARB","STS","STSC"]);
+            functionMode = value;
+        elseif cmd == ":STAB:RES"
+            sequenceTable = sequenceTable([]);
+            sequenceSelected = [];
+        elseif startsWith(cmd,":STAB:DATA ")
+            args = split(extractAfter(cmd," "),",");
+            assert(numel(args)==7 && args(3)=="1" && args(4)=="1" && ...
+                args(6)=="0" && args(7)=="#HFFFFFFFF",'hil:AwgMockSequence','序列表项格式错误。');
+            values = str2double(args([1 2 5]));
+            validateattributes(values,{'double'},{'integer','nonnegative','<',2^32});
+            assert(ismember(values(3),[segments.id]),'hil:AwgMockSequence','序列表引用未定义段。');
+            slot = find([sequenceTable.idx]==values(1),1);
+            if isempty(slot), slot = numel(sequenceTable)+1; end
+            sequenceTable(slot) = struct('idx',values(1),'ctrl',values(2),'segId',values(3));
+        elseif startsWith(cmd,":STAB:SEQ:SEL ")
+            idx = str2double(extractAfter(cmd," "));
+            assert(ismember(idx,[sequenceTable.idx]),'hil:AwgMockSequence','所选序列表项不存在。');
+            sequenceSelected = idx;
+        elseif startsWith(cmd,":INIT:CONT ")
+            value = extractAfter(cmd," ");
+            mustBeMember(value,["ON","OFF"]);
+            continuous = value == "ON";
+        elseif startsWith(cmd,":OUTP")
+            ch = str2double(extractBetween(cmd,":OUTP"," "));
+            validateattributes(ch,{'double'},{'scalar','integer','>=',1,'<=',4});
+            value = extractAfter(cmd," ");
+            mustBeMember(value,["ON","OFF"]);
+            outputsEnabled(ch) = value == "ON";
         end
     end
 
@@ -86,6 +130,16 @@ end
             reply = strip(writeread(device, cmd));
         elseif strcmpi(cmd, '*OPC?')
             reply = "1";
+        elseif strcmpi(cmd, ':FUNC1:MODE?')
+            reply = functionMode;
+        elseif strcmpi(cmd, ':INIT:CONT?')
+            reply = string(double(continuous));
+        elseif strcmpi(cmd, ':TRAC1:CAT?')
+            reply = "0,0";
+            if ~isempty(segments)
+                catalog = [[segments.id];[segments.segmentSamples]];
+                reply = strjoin(compose("%d",catalog(:)),",");
+            end
         elseif strcmpi(cmd, ':SYST:ERR?')
             reply = '0,"No error"';
             if ~isempty(errors)
@@ -116,20 +170,22 @@ end
             write(device, [uint8(header(:)); payload(:); uint8(10)], 'uint8');
             return
         end
-        token = regexp(char(prefix), '^:TRACe1:DATA 1,(\d+),$', 'tokens','once','ignorecase');
+        token = regexp(char(prefix), '^:TRACe?1:DATA (\d+),(\d+),$', 'tokens','once','ignorecase');
         if isempty(token)
             error('hil:AwgMockBlock', '无效的段写入前缀 %s。', prefix);
         end
-        offset = str2double(token{1});
-        if nBytes ~= numel(data)*sampleBytes || offset+numel(data) > segmentSamples || ...
+        slot = find([segments.id]==str2double(token{1}),1);
+        offset = str2double(token{2});
+        if isempty(slot) || nBytes ~= numel(data)*sampleBytes || ...
+                offset+numel(data) > segments(slot).segmentSamples || ...
                 mod(offset,512) ~= 0 || mod(numel(data),256) ~= 0
             error('hil:AwgMockBlock', '段写入的点数、对齐、范围或 DAC 格式错误。');
         end
-        if ~isempty(segmentBytes)
+        if ~isempty(segments(slot).segmentBytes)
             firstByte = offset * sampleBytes + 1;
-            segmentBytes(firstByte:firstByte+nBytes-1) = payload;
+            segments(slot).segmentBytes(firstByte:firstByte+nBytes-1) = payload;
         end
-        blocks(end+1) = struct('offsetSamples',offset,'numBytes',nBytes,'byteSum',sum(payload));
+        segments(slot).blocks(end+1) = struct('offsetSamples',offset,'numBytes',nBytes,'byteSum',sum(payload));
     end
 
     function enqueue_error(reply)
@@ -137,8 +193,12 @@ end
     end
 
     function state = snapshot()
-        state = struct('segmentSamples',segmentSamples,'segmentBytes',segmentBytes, ...
-            'blocks',blocks,'scpiLog',scpiLog);
+        one = segments([segments.id]==1);
+        if isempty(one), one = emptySegment; end
+        state = struct('segmentSamples',one.segmentSamples,'segmentBytes',one.segmentBytes, ...
+            'blocks',one.blocks,'scpiLog',scpiLog,'segments',segments,'sequenceTable',sequenceTable, ...
+            'sequenceSelected',sequenceSelected,'functionMode',functionMode, ...
+            'continuous',continuous,'outputsEnabled',outputsEnabled);
     end
 
     function log = get_log()
