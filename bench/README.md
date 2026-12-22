@@ -374,7 +374,37 @@ $batch = @{FromCacheDir=$zxt; CyclicSequence=$true; FramesPerBatch=3; OverlapFra
 .\bench\exp.ps1 awg -Stop -Session $b1
 ```
 
-单帧默认 0 s，按 1 ns 容差匹配并连续 ARB 播放。循环默认全库、Sequence；`-Epochs "0:0.2:0.8"` 可选子集。四帧须确认容量并传 `-FramesPerBatch 4 -MaxBatchSamples 8589934592`；`-PlaybackMode arb` 可拼接回退。每批独立会话，预览与上传参数保持一致，按下文循环流程采集、解卷。
+上述普通库单帧默认 0 s，按 1 ns 容差匹配并连续 ARB 播放。循环默认全库、Sequence，可用 `-Epochs "0:0.2:0.8"` 选子集。四帧须确认容量并传 `-FramesPerBatch 4 -MaxBatchSamples 8589934592`。`-PlaybackMode arb` 可拼接回退。每批独立会话，预览与上传参数保持一致，按下文循环流程采集、解卷。
+
+### 单目标 H3 试验组与 21 帧紧凑回放
+
+在仓库根目录运行下列命令，按顺序为默认列表的第 5 个目标生成三套独立波形。各项微动参数可单独省略，省略时沿用工程默认值。频率单位为 Hz，角度单位为度。自旋频率和进动半角允许为零，进动、摆动频率须为正，摆动上限不得低于下限。
+
+```powershell
+$compact = @{TargetModel='zxt4'; TargetIndices='5'; MicroMotionMode='coneSwingSpin';
+             Epochs='0:0.1:2.0'; CompactZeroRuns=$true; Foreground=$true}
+.\bench\exp.ps1 awg-cache start @compact -LibraryDir .\cache\h3_a -SpinHz 1 -PrecessionHz 1 -PrecessionAngleDeg 10 -SwingHz 1 -SwingMinDeg -5 -SwingMaxDeg 5
+.\bench\exp.ps1 awg-cache start @compact -LibraryDir .\cache\h3_b -SpinHz 1.25 -PrecessionHz 1.5 -PrecessionAngleDeg 8 -SwingHz 2.5 -SwingMinDeg -6 -SwingMaxDeg 6
+.\bench\exp.ps1 awg-cache start @compact -LibraryDir .\cache\h3_c -SpinHz 2 -PrecessionHz 2 -PrecessionAngleDeg 12 -SwingHz 3 -SwingMinDeg -4 -SwingMaxDeg 7
+```
+
+`-CompactZeroRuns` 在双标记量化后按 5,120 点分组。仅连续至少 12 组全零字才用共享零段重复播放，任何非零标记都保留。每帧的 `.cbin` 顺序存放小端 `int16` 有效段，`.runs.json` 记录文件偏移和循环次数。断电后原样重跑，按 `.state.json` 截短 `.cbin.part` 的未提交尾部。清单的 `microMotionParams` 是六个生效值，改参数、格式或历元请换目录。
+
+以 B 组为例，先生成计划。预览通过并完成台架配置后再发波，每组用独立会话。
+
+```powershell
+$s21 = (.\bench\exp.ps1 init -Mode A -Tag h3_b -TargetIndices 5) -replace '^SESSION=', ''
+$cycle = @{FromCacheDir='.\cache\h3_b'; Session=$s21; CyclicSequence=$true; PlaybackMode='sequence';
+           FramesPerBatch=21; OverlapFrames=0; MaxBatchSamples=8000000000L}
+.\bench\exp.ps1 awg @cycle -ScheduleOnly
+Get-Content -LiteralPath "$s21\awg_cyclic_batch.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+# 核对计划并完成台架配置后执行
+.\bench\exp.ps1 awg @cycle
+# 采集结束后执行
+.\bench\exp.ps1 awg -Stop -Session $s21
+```
+
+核对 `cycleLength=21`、`numBatches=1` 和 `validEpochsSec=0.1:0.1:2.0`。首帧用于回卷，剩余 20 个有效历元。逻辑长度 `logicalSamplesAwg` 为 44,620,800,000 点，实际占用 `samplesAwg` 为 5,120 加各帧 `activeSamples` 之和。单目标预计约 4.5–6.1 GSa，以计划为准。紧凑库单帧自动用 Sequence，循环只支持 Sequence。若需 22 帧，在新目录改用 `Epochs='0:0.1:2.1'` 并设 `FramesPerBatch=22`。
 
 ### 阶段 2 · 单帧成像验证
 
@@ -422,7 +452,7 @@ Set-Variable -Name "b$k" -Value $bk
 **MATLAB 微动入口**　在线 `awg -Waveform` 在 `bench/matlab/bench_awg_tx.m` 中使用 H1；离线 `awg-cache start` 用 `-MicroMotionMode` 选择，默认 H3。两种目标 JSON 都只管平动，缓存回放以库清单为准。
 
 - H0 静止锥尖 `'spin'`（完全停止自旋再设 `spinFrequencyHz = 0`），H1 纯进动 `'coneSpin'`（在线默认），H2 纯摆动 `'swingSpin'`，H3 进动 + 摆动 `'coneSwingSpin'`（建库默认）。
-- 在 `config/rv_isar_default_config.m` 第 123–128 行调整频率和角度，全部目标共用这些标量。默认 `spinFrequencyHz`、`precessionFrequencyHz`、`swingFrequencyHz` 均为 1 Hz，`precessionHalfAngleDeg` 为 10°，`swingAngleMinDeg`、`swingAngleMaxDeg` 分别为 −5°、+5°。
+- 离线建库时可用上述六个命令行参数覆盖 `config/rv_isar_default_config.m` 中的默认值，库内全部目标共用这些标量。默认 `spinFrequencyHz`、`precessionFrequencyHz`、`swingFrequencyHz` 均为 1 Hz，`precessionHalfAngleDeg` 为 10°，`swingAngleMinDeg`、`swingAngleMaxDeg` 分别为 −5°、+5°。
 
 ```powershell
 .\bench\exp.ps1 run-preset -Preset single_rcs10 -Mode A -Tag rcs -DryRun

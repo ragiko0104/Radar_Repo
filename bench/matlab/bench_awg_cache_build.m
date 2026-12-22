@@ -13,10 +13,16 @@ function library = bench_awg_cache_build(cfg)
 %         一种，默认全部目标。headroomScale 默认 1.20，fixedPeakScale 默认
 %         []，非空时直接指定正有限除数。maxThreads 默认 []（不限制），
 %         正整数时仅在本次生成期间生效。useMock 默认 false，true 时 Na=1。
+%         spinFrequencyHz、precessionFrequencyHz、swingFrequencyHz（Hz）及
+%         precessionHalfAngleDeg、swingAngleMinDeg、swingAngleMaxDeg（度）
+%         为可选实数标量，默认 [] 沿用工程值。compactZeroRuns 默认 false，
+%         true 时只写有效段。zeroTileSamples 默认 5120 点，须按 256 对齐且
+%         整除块和帧。minZeroRunTiles 默认 12，指定压缩所需的连续全零块数。
 %
 % 输出参数：
 %   library - 标量 struct，含配置、peakScale、frameBytes（字节）、各帧
-%             文件名、历元（s）、状态、峰值和削波点数。
+%             文件名、历元（s）、状态、峰值和削波点数。紧凑帧另含索引名、
+%             有效点数、字节数、段数及有效点数占比。
 %
 % 无 JVM 回归（仓库根目录，Mock 建库、断点截断与缓存回放）：
 %   assert(ispc && NET.isNETSupported && ~usejava('jvm'));
@@ -29,6 +35,9 @@ end
 validateattributes(cfg,{'struct'},{'scalar'});
 defaults = struct('libraryDir',"",'targetModel',"zxt4",'bodyRotationMode',"coneSwingSpin", ...
     'frameEpochsSec',0:0.2:2,'targetsJson',"",'targetIndices',[],'customTargets',[], ...
+    'spinFrequencyHz',[],'precessionFrequencyHz',[],'precessionHalfAngleDeg',[], ...
+    'swingFrequencyHz',[],'swingAngleMinDeg',[],'swingAngleMaxDeg',[], ...
+    'compactZeroRuns',false,'zeroTileSamples',5120,'minZeroRunTiles',12, ...
     'headroomScale',1.20,'fixedPeakScale',[],'maxThreads',[],'useMock',false);
 extra = setdiff(fieldnames(cfg),fieldnames(defaults));
 assert(isempty(extra),'bench:CacheConfig','未知配置字段：%s',strjoin(extra,', '));
@@ -47,6 +56,10 @@ mustBeMember(motion,["spin","coneSpin","swingSpin","coneSwingSpin"]);
 validateattributes(cfg.frameEpochsSec,{'numeric'},{'real','finite','vector','nonempty','nonnegative','increasing'});
 epochs = double(cfg.frameEpochsSec(:));
 validateattributes(cfg.useMock,{'logical'},{'scalar'});
+validateattributes(cfg.compactZeroRuns,{'logical'},{'scalar'});
+validateattributes(cfg.zeroTileSamples,{'numeric'},{'real','scalar','integer','finite','>=',1280});
+validateattributes(cfg.minZeroRunTiles,{'numeric'},{'real','scalar','integer','finite','positive'});
+tileLen = double(cfg.zeroTileSamples);
 validateattributes(cfg.headroomScale,{'numeric'},{'real','finite','scalar','positive'});
 if ~isempty(cfg.fixedPeakScale)
     validateattributes(cfg.fixedPeakScale,{'numeric'},{'real','finite','scalar','positive'});
@@ -57,6 +70,20 @@ if ~isempty(cfg.maxThreads)
     threadGuard = onCleanup(@() maxNumCompThreads(previousThreads));
 end
 [sim,summary] = bench_apply_targets_config(rv_isar_default_config(),cfg);
+fields = ["spinFrequencyHz","precessionFrequencyHz","precessionHalfAngleDeg", ...
+    "swingFrequencyHz","swingAngleMinDeg","swingAngleMaxDeg"];
+for name = fields
+    defaultMotion.(name) = sim.isar.(name);
+    if ~isempty(cfg.(name))
+        validateattributes(cfg.(name),{'numeric'},{'real','finite','scalar'},mfilename,char(name));
+        sim.isar.(name) = double(cfg.(name));
+    end
+    params.(name) = sim.isar.(name);
+end
+assert(params.spinFrequencyHz>=0 && params.precessionHalfAngleDeg>=0 && ...
+    params.precessionFrequencyHz>0 && params.swingFrequencyHz>0 && ...
+    params.swingAngleMaxDeg>=params.swingAngleMinDeg,'bench:CacheConfig', ...
+    '自旋频率与进动半角须非负，进动和摆动频率须为正，摆动上限须不低于下限。');
 sim.switches.runMode = "both";
 sim.isar.bodyRotationMode = motion;
 if model=="rcs10"
@@ -69,6 +96,8 @@ hilCfg = hil_default_config(struct('simCfg',sim,'tx',struct('waveformType',"comp
     'awg',struct('markerMode',"ch3_ch4",'ch3MarkerType',"frame_sync",'ch4MarkerType',"frame_sync")));
 scene = rv_isar_build_scene(hilCfg.simCfg);
 plan = hil_plan_waveforms(scene,hilCfg);
+assert(mod(tileLen,256)==0 && mod(plan.chunkSamples,tileLen)==0 && mod(plan.totalSamplesAwg,tileLen)==0, ...
+    'bench:CacheConfig','zeroTileSamples 须按 256 点对齐并整除块长和帧长。');
 frameBytes = 2*plan.totalSamplesAwg;
 assert(cfg.useMock || frameBytes==4249600000,'bench:CacheSize','完整帧应为 4249600000 字节。');
 if ~isfolder(folder), mkdir(folder); end
@@ -86,8 +115,13 @@ header = struct('formatVersion',1,'targetModel',model,'bodyRotationMode',motion,
     'fsAwgHz',plan.fsAwgHz,'frameSamplesAwg',plan.totalSamplesAwg,'frameBytes',frameBytes, ...
     'isarDelaySec',plan.frames.isarOffsetSamples(1)/plan.fsAwgHz,'chunkSamples',plan.chunkSamples, ...
     'totalChunks',plan.numChunks,'useMock',cfg.useMock,'headroomScale',double(cfg.headroomScale), ...
-    'fixedPeakScale',double(cfg.fixedPeakScale));
-library = open_library(folder,manifestPath,header);
+    'fixedPeakScale',double(cfg.fixedPeakScale),'microMotionParams',params,'storageFormat',"raw");
+if cfg.compactZeroRuns
+    header.storageFormat = "compact_zero_runs";
+    header.zeroTileSamples = tileLen;
+    header.minZeroRunTiles = double(cfg.minZeroRunTiles);
+end
+library = open_library(folder,manifestPath,header,defaultMotion);
 timer = tic;
 written = 0;
 progress = struct('state',"running",'targetModel',model,'bodyRotationMode',motion, ...
@@ -99,13 +133,18 @@ try
         frame = library.frames(index);
         binPath = fullfile(folder,string(frame.fileName));
         partPath = binPath+".part";
-        statePath = fullfile(folder,replace(string(frame.fileName),".bin",".state.json"));
+        statePath = regexprep(binPath,'\.c?bin$','.state.json');
         progress.currentFrameIndex = index;
         progress.currentEpochSec = epochs(index);
         progress.currentChunk = 0;
         if isfile(binPath)
-            assert(~isfile(partPath) && file_bytes(binPath)==frameBytes && ...
-                frame.completedChunks==plan.numChunks && frame.bytesWritten==frameBytes && ...
+            if cfg.compactZeroRuns
+                bench_awg_read_compact_frame(folder,frame,library);
+            else
+                assert(file_bytes(binPath)==frameBytes && frame.bytesWritten==frameBytes, ...
+                    'bench:CacheSize','帧长度校验失败：%s',binPath);
+            end
+            assert(~isfile(partPath) && frame.completedChunks==plan.numChunks && ...
                 isequal(frame.peakScale,library.peakScale) && ~isempty(library.peakScale), ...
                 'bench:CacheSize','完整帧与清单不符：%s',binPath);
         else
@@ -120,7 +159,7 @@ try
                 publish_json(manifestPath,library);
                 progress.scanSec = toc(timer);
             end
-            frame = resume_frame(frame,partPath,statePath,library);
+            [frame,runs] = resume_frame(frame,partPath,statePath,library);
             library.frames(index) = frame;
             progress.currentChunk = frame.completedChunks;
             publish_json(manifestPath,library);
@@ -131,8 +170,10 @@ try
             end
             for chunk = frame.completedChunks+1:plan.numChunks
                 check_stop(stopPath);
-                frame = append_chunk(partPath,frame,stream,chunk,hilCfg);
-                publish_json(statePath,frame);
+                [frame,runs] = append_chunk(partPath,frame,runs,stream,chunk,hilCfg,header);
+                state = frame;
+                if cfg.compactZeroRuns, state.runs = num2cell(runs); end
+                publish_json(statePath,state);
                 library.frames(index) = frame;
                 publish_json(manifestPath,library);
                 written = written+1;
@@ -141,8 +182,19 @@ try
                 fprintf('AWG cache frame %d/%d chunk %d/%d bytes=%d clipped=%d\n', ...
                     index,numel(epochs),chunk,plan.numChunks,frame.bytesWritten,frame.clippedSamples);
             end
-            assert(frame.bytesWritten==frameBytes && file_bytes(partPath)==frameBytes, ...
-                'bench:CacheSize','帧长度校验失败：%s',partPath);
+            if cfg.compactZeroRuns
+                assert(isfile(partPath) && file_bytes(partPath)==frame.activeBytes, ...
+                    'bench:CacheSize','有效段文件长度不符：%s',partPath);
+                hil_awg_validate_runs(runs,tileLen,plan.totalSamplesAwg,frame.activeBytes);
+                runIndex = struct('frameSamplesAwg',plan.totalSamplesAwg,'zeroTileSamples',tileLen, ...
+                    'activeSamples',frame.activeSamples,'activeBytes',frame.activeBytes);
+                runIndex.runs = num2cell(runs);
+                % 先发布索引，最后更名载荷。任一步中断均可由断点或已发布的文件对恢复。
+                publish_json(fullfile(folder,frame.runsFileName),runIndex);
+            else
+                assert(frame.bytesWritten==frameBytes && file_bytes(partPath)==frameBytes, ...
+                    'bench:CacheSize','帧长度校验失败：%s',partPath);
+            end
             atomic_move(partPath,binPath);
         end
         frame.status = 'completed';
@@ -165,7 +217,7 @@ end
 
 function guard = acquire_lock(lockPath,folder)
 %ACQUIRE_LOCK 获取波形库排他写锁。
-% 功能说明：Windows 优先独占打开文件，其他环境依次回退到 JVM 文件锁和原子建目录。
+% 功能说明：Windows 优先独占打开文件，其他环境回退到原子建目录。
 % 输入参数：lockPath、folder 为 string 标量，分别为锁文件和波形库目录的绝对路径。
 % 输出参数：guard 为标量 onCleanup 对象，销毁时释放写锁。
 if ispc && NET.isNETSupported
@@ -176,11 +228,6 @@ if ispc && NET.isNETSupported
         error('bench:CacheBusy','无法获取波形库写锁：%s（%s）',folder,cause.message);
     end
     guard = onCleanup(@() lockStream.Close());
-elseif usejava('jvm')
-    lockFile = java.io.RandomAccessFile(char(lockPath),'rw');
-    guard = onCleanup(@() lockFile.close());
-    lock = lockFile.getChannel().tryLock();
-    assert(~isempty(lock),'bench:CacheBusy','波形库正在写入：%s',folder);
 else
     lockDir = lockPath+'.dir';
     [created,~,messageId] = mkdir(lockDir);
@@ -198,61 +245,102 @@ scan = hil_stream_composite_rf(scene,hilCfg,struct('scanProgressFcn',@() check_s
 peak = scan.peakScale/hilCfg.tx.peakHeadroom;
 end
 
-function library = open_library(folder,manifestPath,header)
+function library = open_library(folder,manifestPath,header,defaultMotion)
 %OPEN_LIBRARY 初始化清单或严格核对原库身份。
 % 功能说明：以 JSON 往返后的字段比较，未通过校验前不改写原库。
-% 输入参数：folder、manifestPath 为目录和文件路径，header 为标量库配置。
+% 输入参数：folder、manifestPath 为目录和文件路径，header 为标量库配置，
+%   defaultMotion 为原始库默认的六个微动标量（Hz、度）。
 % 输出参数：library 为标量清单结构，frames 为逐历元结构数组。
-names = compose("frame_%04d_%.4fs.bin",(1:numel(header.frameEpochsSec)).',header.frameEpochsSec);
-names = regexprep(names,'\.(\d{4})s\.bin$','p$1s.bin');
+stems = compose("frame_%04d_%.4fs",(1:numel(header.frameEpochsSec)).',header.frameEpochsSec);
+stems = replace(stems,".","p");
+compact = header.storageFormat=="compact_zero_runs";
+names = stems+".bin";
+if compact, names = stems+".cbin"; end
 if isfile(manifestPath)
     library = jsondecode(fileread(manifestPath,'Encoding','UTF-8'));
     expected = jsondecode(jsonencode(header));
+    if ~isfield(library,'storageFormat'), library.storageFormat = 'raw'; end
+    if strcmp(library.storageFormat,'raw') && ~isfield(library,'microMotionParams')
+        % 旧版原始库只能以工程默认微动接续，禁止用覆盖值补写历史参数。
+        library.microMotionParams = defaultMotion;
+    end
     for name = string(fieldnames(expected)).'
         assert(isfield(library,name) && isequaln(library.(name),expected.(name)), ...
             'bench:CacheMismatch','已有波形库的 %s 不一致，请改用新目录。',name);
     end
     assert(numel(library.frames)==numel(names) && isequal(string({library.frames.fileName}).',names) && ...
         isequal([library.frames.epochSec].',expected.frameEpochsSec),'bench:CacheMismatch','帧索引与历元不符。');
+    assert(~compact || isequal(string({library.frames.runsFileName}).',stems+".runs.json"), ...
+        'bench:CacheMismatch','紧凑帧索引文件名不符。');
     if ~isempty(library.peakScale)
         validateattributes(library.peakScale,{'double'},{'scalar','positive','finite'});
     end
-    assert(isempty(header.fixedPeakScale) || isequal(library.peakScale,header.fixedPeakScale), ...
+    assert(isempty(expected.fixedPeakScale) || isequal(library.peakScale,expected.fixedPeakScale), ...
         'bench:CacheMismatch','固定缩放与原库不一致。');
     return
 end
-assert(isempty(dir(fullfile(folder,'frame_*.bin*'))) && isempty(dir(fullfile(folder,'frame_*.state.json'))), ...
+assert(isempty(dir(fullfile(folder,'frame_*.bin*'))) && isempty(dir(fullfile(folder,'frame_*.cbin*'))) && ...
+    isempty(dir(fullfile(folder,'frame_*.runs.json'))) && isempty(dir(fullfile(folder,'frame_*.state.json'))), ...
     'bench:CacheMismatch','存在无清单的波形或断点，请改用新目录。');
 library = header;
 library.peakScale = header.fixedPeakScale;
 library.frames = struct('epochSec',num2cell(header.frameEpochsSec),'fileName',cellstr(names), ...
     'status','pending','completedChunks',0,'bytesWritten',0,'maxAbsRaw',0,'clippedSamples',0,'peakScale',[]);
+if compact
+    for k = 1:numel(names)
+        library.frames(k).runsFileName = char(stems(k)+".runs.json");
+        library.frames(k).activeSamples = 0;
+        library.frames(k).activeBytes = 0;
+        library.frames(k).activeSegments = 0;
+        library.frames(k).compressionRatio = 0;
+    end
+end
 publish_json(manifestPath,library);
 end
 
-function frame = resume_frame(frame,partPath,statePath,library)
+function [frame,runs] = resume_frame(frame,partPath,statePath,library)
 %RESUME_FRAME 校验断点并截断未提交尾部。
 % 功能说明：块状态先于清单提交，因此仅以状态文件决定接续位置。
 % 输入参数：frame、library 为帧与清单标量结构，partPath、statePath 为文件路径。
-% 输出参数：frame 为更新后的帧结构，bytesWritten 为已提交字节数。
+% 输出参数：frame 为更新后的帧结构，bytesWritten 为已提交字节数，runs 为已提交段行向量。
 frame.status = 'running';
 frame.peakScale = library.peakScale;
+compact = strcmp(library.storageFormat,'compact_zero_runs');
+runs = struct('kind',{},'samples',{},'loopCount',{},'fileOffsetBytes',{});
 if ~isfile(statePath)
     assert(~isfile(partPath) && frame.completedChunks==0 && frame.bytesWritten==0, ...
         'bench:CacheState','缺少断点或数据：%s',partPath);
-    publish_json(statePath,frame);
+    state = frame;
+    if compact, state.runs = {}; end
+    publish_json(statePath,state);
     return
 end
 state = jsondecode(fileread(statePath,'Encoding','UTF-8'));
 validateattributes(state.completedChunks,{'double'},{'scalar','integer','>=',0,'<=',library.totalChunks});
 validateattributes(state.maxAbsRaw,{'double'},{'scalar','finite','nonnegative'});
-expected = min(library.frameBytes,2*state.completedChunks*library.chunkSamples);
-validateattributes(state.clippedSamples,{'double'},{'scalar','integer','>=',0,'<=',expected/2});
+logicalSamples = min(library.frameSamplesAwg,state.completedChunks*library.chunkSamples);
+validateattributes(state.clippedSamples,{'double'},{'scalar','integer','>=',0,'<=',logicalSamples});
+expected = 2*logicalSamples;
+if compact
+    assert(isfield(state,'runs') && isfield(state,'activeSamples') && ...
+        isequal(state.bytesWritten,2*state.activeSamples),'bench:CacheState','紧凑断点不完整。');
+    expected = state.bytesWritten;
+    active = hil_awg_validate_runs(state.runs,library.zeroTileSamples,logicalSamples,expected);
+    if ~isempty(state.runs)
+        runs = reshape(state.runs,1,[]);
+        assert(all([runs(~active).loopCount]>=library.minZeroRunTiles), ...
+            'bench:CacheState','紧凑断点中的零段低于压缩阈值。');
+    end
+    frame.activeSamples = state.activeSamples;
+    frame.activeBytes = expected;
+    frame.activeSegments = nnz(active);
+    frame.compressionRatio = frame.activeSamples/library.frameSamplesAwg;
+end
 actualBytes = file_bytes(partPath);
 assert(isequal(state.peakScale,library.peakScale) && isequal(state.bytesWritten,expected) && ...
     (~isfield(state,'fileName') || strcmp(state.fileName,frame.fileName)) && ...
     (~isfield(state,'epochSec') || state.epochSec==frame.epochSec) && ...
-    (expected==0 || isfile(partPath)) && actualBytes>=expected, ...
+    (logicalSamples==0 || isfile(partPath)) && actualBytes>=expected, ...
     'bench:CacheState','断点与波形不符：%s',partPath);
 if actualBytes>expected
     truncate_file(partPath,expected);
@@ -264,17 +352,13 @@ end
 
 function truncate_file(partPath,expected)
 %TRUNCATE_FILE 丢弃断点之后未提交的字节。
-% 功能说明：优先通过 .NET 或 JVM 原地截断，否则复制已提交前缀并在同目录替换。
+% 功能说明：优先通过 .NET 原地截断，否则复制已提交前缀并在同目录替换。
 % 输入参数：partPath 为 string 标量临时帧路径，expected 为非负整数 double 标量（字节）。
 % 输出参数：无。
 if ispc && NET.isNETSupported
     fs = System.IO.FileStream(char(partPath),System.IO.FileMode.Open,System.IO.FileAccess.ReadWrite);
     guard = onCleanup(@() fs.Close());
     fs.SetLength(int64(expected));
-elseif usejava('jvm')
-    file = java.io.RandomAccessFile(char(partPath),'rw');
-    guard = onCleanup(@() file.close());
-    file.setLength(expected);
 else
     temporary = tempname(fileparts(partPath));
     try
@@ -309,28 +393,78 @@ while remaining>0
 end
 end
 
-function frame = append_chunk(partPath,frame,stream,chunk,hilCfg)
+function [frame,runs] = append_chunk(partPath,frame,runs,stream,chunk,hilCfg,header)
 %APPEND_CHUNK 打包一块并关闭文件后确认写入长度。
 % 功能说明：按全帧绝对偏移生成标记，统计量化前峰值和超满幅点数。
-% 输入参数：partPath 为临时文件路径，frame、stream、hilCfg 为标量结构，chunk 为一基块号。
-% 输出参数：frame 为本块写入后的标量断点结构。
+% 输入参数：partPath 为临时文件路径，frame、stream、hilCfg、header 为标量结构，
+%   runs 为已有段行向量，chunk 为一基块号。
+% 输出参数：frame 为本块写入后的帧结构，runs 为合并后的段行向量。
 [analog,offset,count] = stream.getChunk(chunk);
-assert(offset*2==frame.bytesWritten && numel(analog)==count,'bench:CacheOffset','波形块不连续。');
+assert(offset==frame.completedChunks*header.chunkSamples && numel(analog)==count && ...
+    count==min(header.chunkSamples,header.frameSamplesAwg-offset),'bench:CacheOffset','波形块不连续。');
 packed = hil_build_marker_chunk(analog,offset,stream.plan,hilCfg);
 frame.maxAbsRaw = max(frame.maxAbsRaw,max(abs(analog))*frame.peakScale);
 frame.clippedSamples = frame.clippedSamples+nnz(abs(analog)>1);
 frame.completedChunks = chunk;
-frame.bytesWritten = 2*(offset+count);
+if header.storageFormat=="compact_zero_runs"
+    [packed,runs] = compact_chunk(packed,runs,header,frame.bytesWritten);
+    frame.activeSamples = frame.activeSamples+numel(packed);
+    frame.activeBytes = 2*frame.activeSamples;
+    frame.activeSegments = nnz(strcmp({runs.kind},'active'));
+    frame.compressionRatio = frame.activeSamples/header.frameSamplesAwg;
+end
+frame.bytesWritten = frame.bytesWritten+2*numel(packed);
 [fid,msg] = fopen(partPath,'ab','ieee-le');
 assert(fid>=0,'bench:CacheWrite','%s',msg);
 try
-    written = fwrite(fid,packed,'int16');
+    written = 0;
+    if ~isempty(packed), written = fwrite(fid,packed,'int16'); end
 catch cause
     fclose(fid);
     rethrow(cause);
 end
-assert(fclose(fid)==0 && written==count && file_bytes(partPath)==frame.bytesWritten, ...
+assert(fclose(fid)==0 && written==numel(packed) && file_bytes(partPath)==frame.bytesWritten, ...
     'bench:CacheWrite','块写入失败，请检查可用空间：%s',partPath);
+end
+
+function [payload,runs] = compact_chunk(packed,runs,header,offsetBytes)
+%COMPACT_CHUNK 从完整双标记字中提取连续全零区间并合并跨块段。
+% 功能说明：只移除达到阈值的全零区间，按列顺序一次写出其余采样点。
+% 输入参数：packed 为 N 元 int16 向量，runs 为已提交段行向量，header 为库配置，
+%   offsetBytes 为本块写入前的文件字节偏移。
+% 输出参数：payload 为 zeroTileSamples×K int16 有效采样矩阵，runs 为更新后的索引。
+tileLen = header.zeroTileSamples;
+tiles = reshape(packed,tileLen,[]);
+isZero = all(tiles==0,1);
+pairs = reshape(find(diff([false isZero false])),2,[]);
+pairs = pairs(:,diff(pairs,1,1)>=header.minZeroRunTiles);
+% 区间右端为开边界，保留不足阈值的零点并与相邻有效数据一并写盘。
+changes = zeros(1,size(tiles,2)+1);
+changes(pairs(1,:)) = 1;
+changes(pairs(2,:)) = -1;
+zero = cumsum(changes(1:end-1))~=0;
+payload = tiles(:,~zero);
+edges = [1 find(diff(zero))+1 numel(zero)+1];
+for k = 1:numel(edges)-1
+    nTiles = edges(k+1)-edges(k);
+    samples = tileLen*nTiles;
+    if zero(edges(k))
+        kind = 'zero';
+        loops = nTiles;
+        position = 0;
+    else
+        kind = 'active';
+        loops = 1;
+        position = offsetBytes;
+        offsetBytes = offsetBytes+2*samples;
+    end
+    if ~isempty(runs) && strcmp(runs(end).kind,kind)
+        runs(end).samples = runs(end).samples+samples;
+        if strcmp(kind,'zero'), runs(end).loopCount = runs(end).loopCount+loops; end
+    else
+        runs(end+1) = struct('kind',kind,'samples',samples,'loopCount',loops,'fileOffsetBytes',position);
+    end
+end
 end
 
 function count = file_bytes(path)
@@ -388,7 +522,7 @@ end
 
 function atomic_move(source,destination)
 %ATOMIC_MOVE 发布同目录下的库文件。
-% 功能说明：优先使用 .NET 或 JVM 原子替换，均不可用时才回退到 movefile。
+% 功能说明：优先使用 .NET 原子替换，其他环境回退到 movefile。
 % 输入参数：source、destination 为同目录下的源和目标文件路径（标量文本）。
 % 输出参数：无。
 if ispc && NET.isNETSupported
@@ -401,11 +535,6 @@ if ispc && NET.isNETSupported
     catch cause
         error('bench:CachePublish','发布波形库文件失败：%s -> %s（%s）',source,destination,cause.message);
     end
-elseif usejava('jvm')
-    options = javaArray('java.nio.file.CopyOption',2);
-    options(1) = java.nio.file.StandardCopyOption.ATOMIC_MOVE;
-    options(2) = java.nio.file.StandardCopyOption.REPLACE_EXISTING;
-    java.nio.file.Files.move(java.io.File(char(source)).toPath(),java.io.File(char(destination)).toPath(),options);
 else
     movefile(source,destination,'f');
 end

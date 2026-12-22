@@ -20,6 +20,7 @@ function Show-CacheStatus {
     Write-Host "awg-cache $Folder process=$state PID=$jobPid"
     if ($manifest) {
         Write-Host "model=$($manifest.targetModel) motion=$($manifest.bodyRotationMode) targets=$(@($manifest.targets).Count) epochs=$(@($manifest.frameEpochsSec).Count)"
+        if ($manifest.PSObject.Properties['storageFormat']) { Write-Host "storageFormat=$($manifest.storageFormat)" }
     } elseif ($Job -and $Job.PSObject.Properties['config']) {
         Write-Host "model=$($Job.config.targetModel) motion=$($Job.config.bodyRotationMode) targets=$($Job.targetCount) epochs=$(@($Job.config.frameEpochsSec).Count)"
     }
@@ -32,7 +33,9 @@ function Show-CacheStatus {
     } else { Write-Host 'Waiting for progress.json' }
     $bytes = 0L
     if ([IO.Directory]::Exists($Folder)) {
-        foreach ($file in Get-ChildItem -LiteralPath $Folder -File -Filter 'frame_*.bin*') { $bytes += $file.Length }
+        foreach ($pattern in 'frame_*.bin*','frame_*.cbin*') {
+            foreach ($file in Get-ChildItem -LiteralPath $Folder -File -Filter $pattern) { $bytes += $file.Length }
+        }
     }
     Write-Host "waveform bytes=$bytes"
 }
@@ -44,12 +47,27 @@ function Test-CacheIdentity {
 }
 
 function Start-CacheBuild {
-    param([string]$Folder,[string]$JobPath)
+    param([string]$Folder,[string]$JobPath,$BuildOptions = @{})
     $profileData = Import-BenchProfile $Profile
     $motion = @('spin','coneSpin','swingSpin','coneSwingSpin') -eq $MicroMotionMode
     $times = if ($Epochs) { ConvertTo-BenchEpochs $Epochs } else { ConvertTo-BenchEpochs '0:0.2:2' }
     if (@($times)[0] -lt 0) { throw 'Epochs must be nonnegative' }
     $config = @{libraryDir=$Folder; targetModel=$TargetModel.ToLowerInvariant(); bodyRotationMode=$motion[0]; frameEpochsSec=@($times)}
+    $fields = @{SpinHz='spinFrequencyHz'; PrecessionHz='precessionFrequencyHz'; PrecessionAngleDeg='precessionHalfAngleDeg'
+                SwingHz='swingFrequencyHz'; SwingMinDeg='swingAngleMinDeg'; SwingMaxDeg='swingAngleMaxDeg'}
+    foreach ($name in $fields.Keys) {
+        if (!$BuildOptions.ContainsKey($name)) { continue }
+        $value = $BuildOptions[$name]
+        if ([double]::IsNaN($value) -or [double]::IsInfinity($value)) { throw "$name must be finite" }
+        if ($name -in 'SpinHz','PrecessionAngleDeg' -and $value -lt 0) { throw "$name must be nonnegative" }
+        if ($name -in 'PrecessionHz','SwingHz' -and $value -le 0) { throw "$name must be positive" }
+        $config[$fields[$name]] = $value
+    }
+    # Match rv_isar_default_config for one-sided overrides without serializing omitted values.
+    $minimum = if ($BuildOptions.ContainsKey('SwingMinDeg')) { $BuildOptions['SwingMinDeg'] } else { -5 }
+    $maximum = if ($BuildOptions.ContainsKey('SwingMaxDeg')) { $BuildOptions['SwingMaxDeg'] } else { 5 }
+    if ($maximum -lt $minimum) { throw 'SwingMaxDeg must be >= SwingMinDeg' }
+    if ($BuildOptions['CompactZeroRuns']) { $config.compactZeroRuns = $true }
     $truth = Resolve-BenchTargetsConfig -TargetsJson $TargetsJson -TargetIndices $TargetIndices
     if ($TargetsJson) { $config.targetsJson = Get-BenchPath $TargetsJson }
     if ($TargetIndices) { $config.targetIndices = @(ConvertTo-BenchIds $TargetIndices TargetIndices) }
@@ -96,6 +114,7 @@ function Start-CacheBuild {
 }
 
 function Invoke-AwgCache {
+    param($BuildOptions = @{})
     $folder = Get-BenchPath $LibraryDir
     Assert-BenchArchiveSafe $folder
     $jobPath = "$folder\cache_job.json"
@@ -105,7 +124,7 @@ function Invoke-AwgCache {
     switch ($SubCommand) {
         start {
             if ($proc) { throw "Already running: PID $($proc.Id)" }
-            Start-CacheBuild $folder $jobPath
+            Start-CacheBuild $folder $jobPath $BuildOptions
         }
         status { Show-CacheStatus $folder $job $proc }
         logs {
@@ -122,7 +141,7 @@ function Invoke-AwgCache {
                 if (!$proc.WaitForExit(30000)) { Write-Host 'Stop pending at chunk boundary; check status before restarting.' }
                 else { Write-Host "Stopped MATLAB PID $($proc.Id)" }
             } elseif (!$proc) { Write-Host 'No running cache job.' }
-            Write-Host 'Preserved .bin, .bin.part and .state.json. Repeat the same awg-cache start command to resume.'
+            Write-Host 'Preserved .bin, .bin.part, .cbin, .cbin.part, .runs.json and .state.json. Repeat the same awg-cache start command to resume.'
         }
     }
 }

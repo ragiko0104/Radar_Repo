@@ -129,6 +129,195 @@ tc.verifyTrue(contains(log,sprintf('frame 2/3 chunk %d/',state.completedChunks+1
 tc.verifyFalse(isfile(part) || isfile(statePath));
 compare_bytes(tc,paths(2),reference);
 verify_playback(tc,folder,paths,manifest,temporary.Folder);
+% 历史库无格式和微动字段，仍可读取并按原默认参数续传。
+legacy = rmfield(manifest,{'storageFormat','microMotionParams'});
+writelines(string(jsonencode(legacy)),manifestPath,'Encoding','UTF-8');
+legacyPlan = bench_awg_tx(struct('fromCacheDir',folder,'sessionDir',folder,'cyclicSequence',true, ...
+    'scheduleOnly',true,'useMock',true));
+tc.verifyEqual(legacyPlan.numBatches,1);
+changed = cfg;
+changed.spinFrequencyHz = 2;
+tc.verifyError(@() bench_awg_cache_build(changed),'bench:CacheMismatch');
+restored = bench_awg_cache_build(cfg);
+tc.verifyEqual(restored.microMotionParams,manifest.microMotionParams);
+end
+
+function test_compact_zero_runs_bit_exact_and_resume(tc)
+%TEST_COMPACT_ZERO_RUNS_BIT_EXACT_AND_RESUME 检查 H3 紧凑建库、断点及逐字节回放。
+% 功能说明：模拟第二帧只提交前半块并带脏尾，恢复后按实际 Mock 序列表展开三帧。
+% 输入参数：tc 为标量测试用例。
+% 输出参数：无。
+temporary = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+root = string(temporary.Folder);
+params = struct('spinFrequencyHz',1.25,'precessionFrequencyHz',1.5,'precessionHalfAngleDeg',8, ...
+    'swingFrequencyHz',2.5,'swingAngleMinDeg',-6,'swingAngleMaxDeg',6);
+cfg = params;
+cfg.useMock = true;
+cfg.targetIndices = 5;
+cfg.bodyRotationMode = "coneSwingSpin";
+cfg.frameEpochsSec = [0 0.1 0.2];
+cfg.libraryDir = fullfile(root,'raw');
+raw = bench_awg_cache_build(cfg);
+paths = fullfile(cfg.libraryDir,string({raw.frames.fileName}));
+folder = fullfile(root,'compact');
+cfg.libraryDir = folder;
+cfg.compactZeroRuns = true;
+cfg.fixedPeakScale = raw.peakScale;
+bench_awg_cache_build(cfg);
+manifestPath = fullfile(folder,'waveform_library.json');
+cache = jsondecode(fileread(manifestPath));
+tc.verifyEqual(cache.storageFormat,'compact_zero_runs');
+tc.verifyEqual(cache.microMotionParams,params);
+tc.verifyEqual([cache.zeroTileSamples cache.minZeroRunTiles],[5120 12]);
+tc.verifyTrue(all([cache.frames.activeBytes]<0.35*raw.frameBytes));
+tc.verifyEqual([cache.frames.compressionRatio],[cache.frames.activeSamples]/raw.frameSamplesAwg,'AbsTol',1e-12);
+changed = cfg;
+changed.precessionHalfAngleDeg = 7;
+tc.verifyError(@() bench_awg_cache_build(changed),'bench:CacheMismatch');
+changed = cfg;
+changed.minZeroRunTiles = 13;
+tc.verifyError(@() bench_awg_cache_build(changed),'bench:CacheMismatch');
+
+state = cache.frames(2);
+bin = fullfile(folder,state.fileName);
+part = bin+".part";
+indexPath = fullfile(folder,state.runsFileName);
+statePath = fullfile(folder,'frame_0002_0p1000s.state.json');
+original = jsondecode(fileread(indexPath));
+state.status = 'running';
+state.completedChunks = floor(cache.totalChunks/2);
+limit = state.completedChunks*cache.chunkSamples;
+last = find(cumsum([original.runs.samples])>=limit,1);
+prefix = original.runs(1:last);
+prefix(end).samples = limit-sum([prefix(1:end-1).samples]);
+if strcmp(prefix(end).kind,'zero')
+    prefix(end).loopCount = prefix(end).samples/cache.zeroTileSamples;
+end
+active = strcmp({prefix.kind},'active');
+state.activeSamples = sum([prefix(active).samples]);
+state.bytesWritten = 2*state.activeSamples;
+state.activeBytes = state.bytesWritten;
+state.activeSegments = nnz(active);
+state.compressionRatio = state.activeSamples/cache.frameSamplesAwg;
+state.runs = num2cell(prefix);
+write_dirty_prefix(bin,part,state.bytesWritten);
+delete(bin);
+delete(indexPath);
+writelines(string(jsonencode(state)),statePath,'Encoding','UTF-8');
+log = evalc('bench_awg_cache_build(cfg);');
+tc.verifyEqual(count(log,'AWG cache frame '),cache.totalChunks-state.completedChunks);
+tc.verifyFalse(isfile(part) || isfile(statePath));
+tc.verifyEqual(jsondecode(fileread(indexPath)),original);
+tc.verifyEqual(dir(bin).bytes,original.activeBytes);
+tx = struct('fromCacheDir',folder,'sessionDir',root,'useMock',true,'cyclicSequence',true, ...
+    'framesPerBatch',3,'overlapFrames',0,'playbackMode',"arb");
+tc.verifyError(@() bench_awg_tx(tx),'bench:AwgConfig');
+tx.playbackMode = "sequence";
+memorySamples = cache.zeroTileSamples+sum([cache.frames.activeSamples]);
+tx.maxBatchSamplesAwg = memorySamples-1;
+tc.verifyError(@() bench_awg_tx(tx),'hil:BatchCapacity');
+tx.maxBatchSamplesAwg = memorySamples;
+[result,snap] = bench_awg_tx(tx);
+record = jsondecode(fileread(result.schedulePath));
+tc.verifyEqual(record.microMotionParams,params);
+tc.verifyEqual(record.samplesAwg,memorySamples);
+tc.verifyEqual(record.logicalSamplesAwg,3*raw.frameSamplesAwg);
+tc.verifyTrue(result.upload.compactZeroRuns && snap.continuous && snap.functionMode=="STS");
+tc.verifyEqual(result.upload.awgMemorySamples,memorySamples);
+tc.verifyEqual(result.upload.logicalTotalSamples,3*raw.frameSamplesAwg);
+tc.verifyEqual(result.upload.totalBytesSent,2*memorySamples);
+tc.verifyEqual(result.upload.segmentCount,1+sum([cache.frames.activeSegments]));
+tc.verifyEqual(snap.sequenceTable,result.upload.sequenceTable);
+tc.verifyEqual(snap.segments(1).segmentBytes,zeros(2*cache.zeroTileSamples,1,'uint8'));
+tc.verifyTrue(any([snap.sequenceTable.segLoop]>=12));
+compare_expanded_sequence(tc,snap,paths,raw.frameBytes);
+single = struct('fromCacheDir',folder,'useMock',true,'epochSec',0.1);
+[one,snap] = bench_awg_tx(single);
+tc.verifyEqual(one.upload.playbackMode,"sequence");
+tc.verifyTrue(snap.continuous);
+compare_expanded_sequence(tc,snap,paths(2),raw.frameBytes);
+bad = original;
+bad.runs(1).fileOffsetBytes = 2;
+writelines(string(jsonencode(bad)),indexPath,'Encoding','UTF-8');
+tc.verifyError(@() bench_awg_tx(single),'hil:CacheRuns');
+end
+
+function compare_expanded_sequence(tc,snap,paths,frameBytes)
+%COMPARE_EXPANDED_SEQUENCE 按实际段号和重复次数逐字节比对所有原始帧。
+% 功能说明：只依赖 Mock 段内存和序列表，分组展开循环以限制临时内存。
+% 输入参数：tc 为测试用例，snap 为 Mock 快照，paths 为原始文件路径行向量，
+%   frameBytes 为单帧字节数。
+% 输出参数：无。
+row = 1;
+for path = paths
+    fid = fopen(path,'rb');
+    guard = onCleanup(@() fclose(fid));
+    while ftell(fid)<frameBytes
+        tc.assertLessThanOrEqual(row,numel(snap.sequenceTable));
+        entry = snap.sequenceTable(row);
+        tc.assertEqual(entry.idx,row-1);
+        segment = snap.segments(entry.segId);
+        tc.assertEqual(segment.id,entry.segId);
+        tc.assertEqual(numel(segment.segmentBytes),2*segment.segmentSamples);
+        left = entry.segLoop;
+        while left>0
+            copies = min(left,256);
+            bytes = repmat(segment.segmentBytes,copies,1);
+            actual = fread(fid,numel(bytes),'*uint8');
+            tc.assertTrue(isequal(actual,bytes),sprintf('第 %d 个表项与原始波形不同。',row));
+            left = left-copies;
+        end
+        row = row+1;
+    end
+    tc.verifyEqual(ftell(fid),frameBytes);
+    tc.verifyEmpty(fread(fid,1));
+    clear guard
+end
+tc.verifyEqual(row,numel(snap.sequenceTable)+1);
+end
+
+function test_compact_21frame_single_batch_plan(tc)
+%TEST_COMPACT_21FRAME_SINGLE_BATCH_PLAN 校验完整逻辑帧长的 21 帧单批规划。
+% 功能说明：使用小型有效段和长零段合成索引，验证物理容量及去除回卷帧的历元。
+% 输入参数：tc 为标量测试用例。
+% 输出参数：无。
+temporary = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+folder = string(temporary.Folder);
+tile = 5120;
+samples = 2124800000;
+epochs = 0:0.1:2;
+cache = struct('formatVersion',1,'storageFormat',"compact_zero_runs",'targetModel',"zxt4", ...
+    'bodyRotationMode',"coneSwingSpin",'targetCount',1,'targets',struct('id',4), ...
+    'frameEpochsSec',epochs,'frameSamplesAwg',samples,'frameBytes',2*samples,'fsAwgHz',64e9, ...
+    'zeroTileSamples',tile,'minZeroRunTiles',12,'chunkSamples',16384000,'peakScale',1, ...
+    'markerMode',"ch3_ch4",'ch3MarkerType',"frame_sync",'ch4MarkerType',"frame_sync", ...
+    'markerPulseWidthSec',1e-6,'isarDelaySec',1.2e-3,'useMock',true);
+for k = 1:numel(epochs)
+    stem = replace(string(sprintf('frame_%04d_%.4fs',k,epochs(k))),".","p");
+    n = (13+k)*tile;
+    cache.frames(k) = struct('epochSec',epochs(k),'fileName',stem+".cbin",'runsFileName',stem+".runs.json", ...
+        'activeSamples',n,'activeBytes',2*n,'activeSegments',1,'bytesWritten',2*n,'peakScale',1,'status',"completed");
+    index = struct('frameSamplesAwg',samples,'zeroTileSamples',tile,'activeSamples',n,'activeBytes',2*n);
+    index.runs = [struct('kind',"active",'samples',n,'loopCount',1,'fileOffsetBytes',0), ...
+        struct('kind',"zero",'samples',samples-n,'loopCount',(samples-n)/tile,'fileOffsetBytes',0)];
+    writelines(string(jsonencode(index)),fullfile(folder,stem+".runs.json"),'Encoding','UTF-8');
+    fid = fopen(fullfile(folder,stem+".cbin"),'wb','ieee-le');
+    fwrite(fid,ones(n,1,'int16'),'int16');
+    fclose(fid);
+end
+writelines(string(jsonencode(cache)),fullfile(folder,'waveform_library.json'),'Encoding','UTF-8');
+cfg = struct('fromCacheDir',folder,'sessionDir',folder,'scheduleOnly',true,'useMock',true, ...
+    'cyclicSequence',true,'framesPerBatch',21,'overlapFrames',0,'maxBatchSamplesAwg',8e9);
+result = bench_awg_tx(cfg);
+tc.verifyEmpty(result.upload);
+record = jsondecode(fileread(fullfile(folder,'awg_cyclic_batch.json')));
+tc.verifyEqual(record.storageFormat,'compact_zero_runs');
+tc.verifyEqual([record.cycleLength record.numBatches record.overlapFrames],[21 1 0]);
+tc.verifyEqual(record.validEpochsSec,epochs(2:end).','AbsTol',1e-12);
+tc.verifyEqual(record.logicalSamplesAwg,21*samples);
+tc.verifyEqual(record.samplesAwg,tile+sum([cache.frames.activeSamples]));
+cfg.maxBatchSamplesAwg = record.samplesAwg-1;
+tc.verifyError(@() bench_awg_tx(cfg),'hil:BatchCapacity');
 end
 
 function write_dirty_prefix(reference,part,numBytes)
@@ -204,6 +393,9 @@ record = jsondecode(fileread(fullfile(session,'awg_cyclic_batch.json')));
 tc.verifyEqual(string(record.fromCacheDir),folder);
 tc.verifyEqual(record.targetModel,manifest.targetModel);
 tc.verifyEqual(record.bodyRotationMode,'coneSwingSpin');
+tc.verifyEqual(record.storageFormat,'raw');
+tc.verifyEqual(record.microMotionParams,manifest.microMotionParams);
+tc.verifyEqual(record.logicalSamplesAwg,3*manifest.frameSamplesAwg);
 tc.verifyEqual(record.validEpochsSec,[0.2;0.4]);
 cfg.scheduleOnly = false;
 cfg.frameEpochsSec = [0 0.2 0.4];
@@ -254,4 +446,54 @@ tc.verifyEqual(info.segmentLengths,[768 768]);
 tc.verifyTrue(any(info.scpiLog==":TRIG:BEG"));
 snapshot = conn.snapshot();
 tc.verifyEqual(vertcat(snapshot.segments.segmentBytes),payload);
+end
+
+function test_compact_zero_only_and_alignment(tc)
+%TEST_COMPACT_ZERO_ONLY_AND_ALIGNMENT 核对最小零段、单项控制字及上传前校验。
+% 功能说明：以空载荷模拟全零帧，再用同一连接直传带 256 点尾块的两个有效段。
+% 输入参数：tc 为标量测试用例。
+% 输出参数：无。
+temporary = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+path = fullfile(temporary.Folder,'frame.cbin');
+tile = 1280;
+zero = struct('kind','zero','samples',12*tile,'loopCount',12,'fileOffsetBytes',0);
+frame = struct('filePath',path,'frameSamplesAwg',12*tile,'activeBytes',0,'activeSamples',0,'runs',zero);
+source = struct('mode',"compact_zero_runs",'zeroTileSamples',tile,'frames',frame);
+hilCfg = hil_default_config(struct('awg',struct('useMock',true,'binblockChunkSamples',512)));
+conn = hil_awg_connect(hilCfg);
+tc.addTeardown(conn.close);
+opts = struct('playbackMode',"sequence");
+tc.verifyError(@() hil_awg_upload_cache(conn,source,[],hilCfg),'hil:CacheMode');
+tc.verifyError(@() hil_awg_upload_cache(conn,source,[],hilCfg,opts),'hil:CacheFile');
+fid = fopen(path,'wb');
+fclose(fid);
+bad = source;
+bad.frames.runs.loopCount = 11;
+tc.verifyError(@() hil_awg_upload_cache(conn,bad,[],hilCfg,opts),'hil:CacheRuns');
+tc.verifyEmpty(conn.getLog());
+info = hil_awg_upload_cache(conn,source,[],hilCfg,opts);
+tc.verifyEqual(info.segmentLengths,tile);
+tc.verifyTrue(any(info.scpiLog==":STAB:DATA 0,1895825408,1,12,1,0,#hFFFFFFFF"));
+tc.verifyEqual(conn.snapshot().sequenceTable,info.sequenceTable);
+payload = uint8(mod((1:4*tile).',251));
+fid = fopen(path,'wb');
+fwrite(fid,payload,'uint8');
+fclose(fid);
+before = conn.getLog();
+tc.verifyError(@() hil_awg_upload_cache(conn,source,[],hilCfg,opts),'hil:CacheSize');
+tc.verifyEqual(conn.getLog(),before);
+first = struct('kind','active','samples',tile,'loopCount',1,'fileOffsetBytes',0);
+last = first;
+last.fileOffsetBytes = 2*tile;
+source.frames.runs = [first zero last];
+source.frames.frameSamplesAwg = 14*tile;
+source.frames.activeSamples = 2*tile;
+source.frames.activeBytes = 4*tile;
+info = hil_awg_upload_cache(conn,source,[],hilCfg,opts);
+snap = conn.snapshot();
+tc.verifyEqual([snap.sequenceTable.segId],[2 1 3]);
+tc.verifyEqual([snap.sequenceTable.segLoop],[1 12 1]);
+tc.verifyEqual([snap.segments(3).blocks.offsetSamples],[0 512 1024]);
+tc.verifyEqual(vertcat(snap.segments(2:3).segmentBytes),payload);
+tc.verifyEqual([info.awgMemorySamples info.logicalTotalSamples],[3 14]*tile);
 end

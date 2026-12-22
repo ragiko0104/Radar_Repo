@@ -491,12 +491,25 @@ function Test-AwgCacheOffline {
     $targets = "$bench\profiles\targets_h3_varvel10.json"
     $truth = Resolve-BenchTargetsConfig -TargetsJson $targets
     Assert-Result (($truth.targets.v_radial_mps -join ',') -eq '3468,3506,3544,3581,3619,3657,3695,3732,3770,3808') 'H3 target speeds'
-    Assert-Preview help awg-cache @{} @('awg-cache start','awg-cache status','awg-cache logs','awg-cache stop','-Foreground','-MaxThreads')
-    Assert-Preview help awg @{} @('-FromCacheDir','-CyclicSequence')
+    Assert-Preview help awg-cache @{} @('awg-cache start','awg-cache status','awg-cache logs','awg-cache stop','-Foreground','-MaxThreads',
+        '-CompactZeroRuns','-SpinHz','-PrecessionHz','-PrecessionAngleDeg','-SwingHz','-SwingMinDeg','-SwingMaxDeg')
+    Assert-Preview help awg @{} @('-FromCacheDir','-CyclicSequence','-FramesPerBatch 21 -OverlapFrames 0')
     Assert-Preview awg-cache start @{LibraryDir=$folder; MicroMotionMode='coneSwingSpin'; MaxThreads=8; TargetsJson=$targets} @(
         'bench_awg_cache_build','"bodyRotationMode":"coneSwingSpin"','"targetModel":"zxt4"','"libraryDir"','"maxThreads":8',
         'targets_h3_varvel10.json','Background BelowNormal','cache_job.json','cache_build_','.stdout.log','.stderr.log','-wait -batch'
-    ) @('session_preview','"sessionDir"','"mode"','"resultJsonPath"','192.168.1.3','UDP port')
+    ) @('session_preview','"sessionDir"','"mode"','"resultJsonPath"','192.168.1.3','UDP port','"spinFrequencyHz"','"swingAngleMinDeg"')
+    Assert-Preview awg-cache start @{LibraryDir=$folder; TargetIndices='5'; Epochs='0:0.1:2.0'; CompactZeroRuns=$true
+        SpinHz=1; PrecessionHz=1.5; PrecessionAngleDeg=8; SwingHz=2.5; SwingMinDeg=-6; SwingMaxDeg=6} @(
+        '"compactZeroRuns":true','"targetIndices":[5]','"spinFrequencyHz":1','"precessionFrequencyHz":1.5',
+        '"precessionHalfAngleDeg":8','"swingFrequencyHz":2.5','"swingAngleMinDeg":-6','"swingAngleMaxDeg":6')
+    Assert-Preview awg-cache start @{LibraryDir=$folder; SpinHz=0; PrecessionAngleDeg=0; SwingMinDeg=0; SwingMaxDeg=0} @(
+        '"spinFrequencyHz":0','"precessionHalfAngleDeg":0','"swingAngleMinDeg":0','"swingAngleMaxDeg":0') @('"swingFrequencyHz"')
+    foreach ($bad in @(@{SpinHz=-1},@{PrecessionHz=0},@{PrecessionAngleDeg=-1},@{SwingHz=0},
+            @{SpinHz=[double]::NaN},@{SwingMaxDeg=[double]::PositiveInfinity},@{SwingMinDeg=6},@{SwingMinDeg=3; SwingMaxDeg=2})) {
+        Assert-Rejected { & $cli awg-cache start -LibraryDir $folder @bad -DryRun } 'must be'
+    }
+    Assert-Rejected { & $cli awg-cache status -LibraryDir $folder -CompactZeroRuns -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli awg -FromCacheDir $folder -SpinHz 1 -DryRun } 'Invalid option'
     Assert-Preview awg-cache start @{LibraryDir=$folder; TargetModel='rcs10'; Epochs='0:0.2:0.4'} @(
         '"targetModel":"rcs10"','"maxThreads":','"frameEpochsSec":[0,0.2,0.4]')
     Assert-Preview awg-cache start @{LibraryDir=$folder; Foreground=$true; TargetIndices='1,3'; MicroMotionMode='swingSpin'} @(
@@ -521,7 +534,14 @@ function Test-AwgCacheOffline {
         '"playbackMode":"sequence"','"scheduleOnly":true','"cyclicSequence":true') @('"targetModel"','"epochSec"','"frameEpochsSec"')
     Assert-Preview awg '' ($cycle + @{PlaybackMode='arb'; FramesPerBatch=4; MaxBatchSamples=8589934592L; Epochs='0:0.2:0.6'}) @(
         '"playbackMode":"arb"','"frameEpochsSec":[0,0.2,0.4,0.6]','"framesPerBatch":4')
-    Assert-Rejected { & $cli awg @cycle -FramesPerBatch 4 -DryRun } 'capacity'
+    Assert-Preview awg '' ($cycle + @{FramesPerBatch=21; OverlapFrames=0; ScheduleOnly=$true; Epochs='0:0.1:2.0'}) @(
+        '"framesPerBatch":21','"overlapFrames":0','"maxBatchSamplesAwg":8000000000','"playbackMode":"sequence"')
+    Assert-Preview awg '' ($cycle + @{FramesPerBatch=22; OverlapFrames=0; Epochs='0:0.1:2.1'}) @(
+        '"framesPerBatch":22','"overlapFrames":0','1.9,2,2.1]','"playbackMode":"sequence"')
+    Assert-Preview awg '' ($cycle + @{FramesPerBatch=22; OverlapFrames=11}) @('"framesPerBatch":22','"overlapFrames":11')
+    Assert-Rejected { & $cli awg @cycle -FramesPerBatch 2 -DryRun } 'FramesPerBatch'
+    Assert-Rejected { & $cli awg @cycle -FramesPerBatch 21 -OverlapFrames 21 -DryRun } 'OverlapFrames'
+    Assert-Rejected { & $cli awg @cycle -OverlapFrames -1 -DryRun } 'OverlapFrames'
     Assert-Rejected { & $cli awg @cycle -EpochSec 0.2 -DryRun } 'Invalid option'
     Assert-Rejected { & $cli awg @cycle -TargetModel rcs10 -DryRun } 'Invalid option'
     Assert-Rejected { & $cli awg -FromCacheDir $folder -TargetsJson $targets -DryRun } 'Invalid option'
@@ -537,6 +557,13 @@ function Test-AwgCacheOffline {
     Write-BenchText "$folder\waveform_library.json" '{"targetModel":"rcs10","bodyRotationMode":"coneSwingSpin","targets":[{},{}],"frameEpochsSec":[0,0.2,0.4]}'
     Write-BenchText "$folder\frame_0002_0p2000s.bin.part" '12345'
     Assert-Preview awg-cache status @{LibraryDir=$folder} @('process=running',"PID=$PID",'model=rcs10','targets=2','epochs=3','completed=1/3','chunk 13/130','ETA=','bytes=5')
+    Assert-Rejected { & $cli awg @cycle -FramesPerBatch 4 -DryRun } 'capacity'
+    Write-BenchText "$folder\waveform_library.json" '{"storageFormat":"compact_zero_runs","targetModel":"zxt4","bodyRotationMode":"coneSwingSpin","targets":[{}],"frameEpochsSec":[0,0.1,0.2]}'
+    Write-BenchText "$folder\frame_0001_0p0000s.cbin" '1234'
+    Write-BenchText "$folder\frame_0002_0p1000s.cbin.part" '12'
+    Assert-Preview awg-cache status @{LibraryDir=$folder} @('storageFormat=compact_zero_runs','bytes=11')
+    Assert-Preview awg '' ($cycle + @{FramesPerBatch=21; OverlapFrames=0}) @('"framesPerBatch":21','"overlapFrames":0')
+    Assert-Rejected { & $cli awg @cycle -PlaybackMode arb -DryRun } 'sequence'
     Assert-Rejected { & $cli awg-cache start -LibraryDir $folder -DryRun } 'Already running'
     $log = & $cli awg-cache logs -LibraryDir $folder -Tail 1 6>&1 | Out-String
     Assert-Result ($log.Contains('last-line') -and !$log.Contains('first-line')) 'cache log tail'

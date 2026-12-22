@@ -19,9 +19,10 @@ function [result,mockSnapshot] = bench_awg_tx(cfg)
 %         10 个目标），非空为一基索引。也可用 targetsJson 路径或
 %         customTargets 结构数组指定 1..10 个目标。ipAddress 默认 192.168.1.3。
 %         useMock 默认 false，true 时使用模拟连接并将复合帧缩短为一个 ISAR 脉冲。
-%         fromCacheDir 默认 ""。非空时按 epochSec 直传缓存 ARB，或用
+%         fromCacheDir 默认 ""。非空时按 epochSec 直传缓存单帧，或用
 %         cyclicSequence 循环播放全库/指定历元子集（默认 sequence），
-%         无需构建场景。resultJsonPath 为可选摘要路径。
+%         无需构建场景。紧凑库单帧自动使用 sequence，循环每批至少 3 帧，
+%         容量只计共享零段和有效段。resultJsonPath 为可选摘要路径。
 %
 % 输出参数：
 %   result - 标量 struct，含波形、目标数、电平 (V)、计划路径、批数和上传摘要。
@@ -33,6 +34,7 @@ function [result,mockSnapshot] = bench_awg_tx(cfg)
 %   assertSuccess(runtests('tests/test_hil_awg_sequence.m'));
 
 mockSnapshot = [];
+files = [];
 if ~isstruct(cfg)
     mustBeTextScalar(cfg);
     cfg = jsondecode(fileread(cfg,'Encoding','UTF-8'));
@@ -153,7 +155,7 @@ if waveform == "multiframe"
             samples = one.totalSamplesAwg;
             isarDelaySec = one.frames.isarOffsetSamples(1)/one.fsAwgHz;
         end
-        planned = plan_cyclic(samples,isarDelaySec,cfg,model,summary);
+        planned = plan_cyclic(samples,isarDelaySec,cfg,model,summary,files);
         result.cyclicSequence = true;
         result.playbackMode = cfg.playbackMode;
         result.batchEpochsSec = planned.batchTable.epochsSec{cfg.batchIndex};
@@ -176,6 +178,7 @@ if waveform == "multiframe"
     result.firstFrameId = cfg.firstFrameId;
 elseif cached
     result.epochSec = cfg.epochSec;
+    result.playbackMode = cfg.playbackMode;
 else
     scene = rv_isar_build_scene(hilCfg.simCfg);
     if waveform == "rv_rf"
@@ -190,7 +193,12 @@ end
 marker = 'AWG_SCHEDULE_DONE';
 if ~cfg.scheduleOnly
     if cached
-        source = struct('binFiles',files,'lengths',repmat(cache.frameSamplesAwg,size(files)));
+        if isstruct(files)
+            descriptor = struct('mode',"compact_zero_runs",'zeroTileSamples',cache.zeroTileSamples,'frames',files);
+            source = struct('binFiles',descriptor,'lengths',[]);
+        else
+            source = struct('binFiles',files,'lengths',repmat(cache.frameSamplesAwg,size(files)));
+        end
         [info,mockSnapshot] = upload_stream(source,hilCfg,cfg.playbackMode,"continuous");
         info.peakScale = cache.peakScale;
     end
@@ -235,7 +243,8 @@ function [cache,files,cfg] = read_cache(cfg,provided,hilCfg)
 %READ_CACHE 在连接前核对双标记格式、历元、缩放和文件长度。
 % 功能说明：仅从清单选择已完成帧，不创建场景、不读取波形载荷。
 % 输入参数：cfg、hilCfg 为标量配置，provided 为用户输入字段名元胞列向量。
-% 输出参数：cache 为标量清单，files 为 1×K 路径字符串，cfg 含命中的实际历元（s）。
+% 输出参数：cache 为标量清单，files 为 1×K 路径字符串或紧凑帧索引结构向量，
+%   cfg 含命中的实际历元（s）和播放方式。
 folder = string(cfg.fromCacheDir);
 [found,attributes] = fileattrib(folder);
 assert(found && isscalar(attributes) && attributes.directory,'bench:CacheMissing','找不到波形库：%s',folder);
@@ -244,6 +253,9 @@ cfg.fromCacheDir = folder;
 path = fullfile(folder,'waveform_library.json');
 assert(isfile(path),'bench:CacheMissing','找不到波形库清单：%s',path);
 cache = jsondecode(fileread(path,'Encoding','UTF-8'));
+if ~isfield(cache,'storageFormat'), cache.storageFormat = 'raw'; end
+mustBeMember(string(cache.storageFormat),["raw","compact_zero_runs"]);
+compact = strcmp(cache.storageFormat,'compact_zero_runs');
 mustBeMember(string(cache.targetModel),["zxt4","rcs10"]);
 mustBeMember(string(cache.bodyRotationMode),["spin","coneSpin","swingSpin","coneSwingSpin"]);
 validateattributes(cache.frameSamplesAwg,{'double'},{'integer','positive','scalar','finite'});
@@ -256,35 +268,51 @@ assert(cache.formatVersion==1 && cache.fsAwgHz==hilCfg.tx.fsAwgHz && ...
     (cache.useMock || cache.frameBytes==4249600000) && cache.targetCount==numel(cache.targets), ...
     'bench:CacheFormat','波形库格式、时钟、标记或帧长不符。');
 assert(~cache.useMock || cfg.useMock || cfg.scheduleOnly,'bench:CacheMock','禁止将缩短的 Mock 帧发送到仪器。');
+if compact
+    validateattributes(cache.minZeroRunTiles,{'double'},{'scalar','integer','positive','finite'});
+    validateattributes(cache.zeroTileSamples,{'double'},{'scalar','integer','>=',1280,'finite'});
+    assert(mod(cache.chunkSamples,cache.zeroTileSamples)==0,'bench:CacheFormat','零段长度须整除块长。');
+    assert(~cfg.cyclicSequence || cfg.playbackMode=="sequence",'bench:AwgConfig', ...
+        '紧凑零段缓存无法使用 ARB，循环回放请指定 playbackMode="sequence"。');
+    cfg.playbackMode = "sequence";
+end
 epochs = cache.frameEpochsSec(:).';
 validateattributes(epochs,{'double'},{'vector','nonempty','finite','nonnegative','increasing'});
 assert(isequal(epochs,[cache.frames.epochSec]),'bench:CacheFormat','帧清单历元不一致。');
 if cfg.cyclicSequence
-    assert(~ismember('epochSec',provided) && ismember(cfg.framesPerBatch,[3 4]), ...
-        'bench:AwgConfig','缓存循环需要每批 3 或 4 帧，用 frameEpochsSec 选择子集。');
+    assert(~ismember('epochSec',provided),'bench:AwgConfig','缓存循环请用 frameEpochsSec 选择子集。');
+    assert(compact || ismember(cfg.framesPerBatch,[3 4]), ...
+        'bench:AwgConfig','原始缓存循环需要每批 3 或 4 帧。');
     requested = epochs;
     if ismember('frameEpochsSec',provided), requested = cfg.frameEpochsSec; end
 else
-    assert(cfg.playbackMode=="arb" && ~ismember('frameEpochsSec',provided), ...
-        'bench:AwgConfig','单帧缓存仅支持 ARB，用 epochSec 选择历元。');
+    assert((compact || cfg.playbackMode=="arb") && ~ismember('frameEpochsSec',provided), ...
+        'bench:AwgConfig','单帧请用 epochSec 选择历元，原始缓存单帧仅支持 ARB。');
     requested = cfg.epochSec;
 end
 validateattributes(requested,{'numeric'},{'vector','nonempty','real','finite','nonnegative','increasing'});
-files = strings(1,numel(requested));
-selected = zeros(size(files));
+items = cell(1,numel(requested));
+selected = zeros(size(items));
 for index = 1:numel(requested)
     match = find(abs(epochs-double(requested(index)))<=1e-9);
     assert(isscalar(match),'bench:CacheEpoch','历元 %.12g s 无唯一匹配。可用历元 (s)：%s', ...
         requested(index),mat2str(epochs,15));
     selected(index) = epochs(match);
     frame = cache.frames(match);
-    expected = sprintf('frame_%04d_%ss.bin',match,strrep(sprintf('%.4f',frame.epochSec),'.','p'));
-    files(index) = fullfile(folder,expected);
-    assert(strcmp(frame.fileName,expected) && strcmp(frame.status,'completed') && ...
-        isequal(frame.peakScale,cache.peakScale) && frame.bytesWritten==cache.frameBytes && ...
-        isfile(files(index)) && file_bytes(files(index))==cache.frameBytes, ...
-        'bench:CacheIncomplete','缓存帧未完成、缺失或长度/缩放不符：%s',files(index));
+    stem = string(sprintf('frame_%04d_%ss',match,strrep(sprintf('%.4f',frame.epochSec),'.','p')));
+    assert(strcmp(frame.status,'completed') && isequal(frame.peakScale,cache.peakScale), ...
+        'bench:CacheIncomplete','缓存帧未完成或缩放不符：%s',stem);
+    if compact
+        assert(strcmp(frame.fileName,stem+".cbin"),'bench:CacheIncomplete','紧凑帧文件名不符：%s',stem);
+        items{index} = bench_awg_read_compact_frame(folder,frame,cache);
+    else
+        items{index} = fullfile(folder,stem+".bin");
+        assert(strcmp(frame.fileName,stem+".bin") && frame.bytesWritten==cache.frameBytes && ...
+            isfile(items{index}) && file_bytes(items{index})==cache.frameBytes, ...
+            'bench:CacheIncomplete','缓存帧缺失或长度不符：%s',items{index});
+    end
 end
+files = [items{:}];
 if cfg.cyclicSequence
     cfg.frameEpochsSec = selected;
 else
@@ -306,19 +334,32 @@ end
 fprintf('%s\n',marker);
 end
 
-function planned = plan_cyclic(samples,isarDelaySec,cfg,model,summary)
+function planned = plan_cyclic(samples,isarDelaySec,cfg,model,summary,files)
 %PLAN_CYCLIC 校验循环批容量并为选定批次保存独立的会话计划。
-% 功能说明：以实际单帧的对齐点数为准，短尾批向前补足三帧，禁止覆盖不同计划。
+% 功能说明：紧凑库按各批物理段占用核算，短尾批向前补足三帧，禁止覆盖不同计划。
 % 输入参数：samples、isarDelaySec 为单帧点数和 ISAR 起点（s），cfg、summary
-%   为配置和目标摘要标量结构，model 为目标模型名。
+%   为配置和目标摘要标量结构，model 为目标模型名，files 为按所选历元排列的
+%   帧路径或紧凑帧结构行向量，在线合成时为 []。
 % 输出参数：planned 为含 batchTable 和 schedulePath 的标量结构。
 epochs = double(cfg.frameEpochsSec(:).');
 assert(numel(epochs)>=3 && cfg.framesPerBatch>=3,'bench:CyclicFrames','循环解卷每批至少需要三个历元。');
-assert(cfg.framesPerBatch<=floor(double(cfg.maxBatchSamplesAwg)/samples), ...
+compact = isstruct(files);
+assert(compact || cfg.framesPerBatch<=floor(double(cfg.maxBatchSamplesAwg)/samples), ...
     'hil:BatchCapacity','每帧 %d 点，%d 帧超过每批 %d 点上限。', ...
     samples,cfg.framesPerBatch,cfg.maxBatchSamplesAwg);
 batches = hil_plan_overlap_batches(epochs,cfg.framesPerBatch,cfg.overlapFrames,3);
 batches.samplesAwg = batches.numFrames*samples;
+if compact
+    for k = 1:height(batches)
+        batch = files(batches.firstFrame(k):batches.lastFrame(k));
+        batches.samplesAwg(k) = summary.zeroTileSamples+sum([batch.activeSamples]);
+        assert(batches.samplesAwg(k)<=cfg.maxBatchSamplesAwg,'hil:BatchCapacity', ...
+            '第 %d 批紧凑波形占用 %d 点，超过每批 %d 点上限。',k,batches.samplesAwg(k),cfg.maxBatchSamplesAwg);
+        entries = sum(arrayfun(@(frame) numel(frame.runs),batch));
+        assert(entries<=524288 && 1+sum([batch.activeSegments])<=524288, ...
+            'hil:AwgSequence','第 %d 批的段数或序列表项数超过 524288。',k);
+    end
+end
 b = cfg.batchIndex;
 assert(b<=height(batches),'hil:BatchIndex','批号超过计划批数。');
 step = epochs(2)-epochs(1);
@@ -335,6 +376,12 @@ if strlength(string(cfg.fromCacheDir))>0
     record.fromCacheDir = string(cfg.fromCacheDir);
     record.bodyRotationMode = string(summary.bodyRotationMode);
     record.peakScale = summary.peakScale;
+    % 保留无微动字段的历史原始库计划，便于原会话继续复用。
+    if compact || isfield(summary,'microMotionParams')
+        record.storageFormat = summary.storageFormat;
+        record.logicalSamplesAwg = samples*batches.numFrames(b);
+        if isfield(summary,'microMotionParams'), record.microMotionParams = summary.microMotionParams; end
+    end
 end
 record.validEpochsSec = num2cell(batches.validEpochsSec{b});
 file = fullfile(cfg.sessionDir,'awg_cyclic_batch.json');
@@ -349,9 +396,6 @@ else
     writelines(string(data),tmp,'Encoding','UTF-8');
     if ispc && NET.isNETSupported
         System.IO.File.Move(char(tmp),char(file));
-    elseif usejava('jvm')
-        java.nio.file.Files.move(java.io.File(tmp).toPath(),java.io.File(char(file)).toPath(), ...
-            javaArray('java.nio.file.CopyOption',0));
     else
         assert(~isfile(file),'hil:ExistingSchedule','会话已有循环批次计划：%s',file);
         movefile(tmp,file);

@@ -17,6 +17,8 @@ function uploadInfo = hil_awg_stream_upload(awgConn, stream, hilCfg, options)
 %   options - 可选标量结构，progressFcn(k,numChunks) 在每个源块后调用。
 %             playbackMode 默认 "arb"，可选 "sequence"。sequenceLoopMode
 %             默认 "continuous"，"single" 在启动后发送一次软件触发。
+%             sequenceEntries 可选，K 元 struct 向量，segId 为一基段号，
+%             segLoop 为 1 至 2^32-1 的段循环次数，默认每段依次播放一次。
 %
 % 输出参数：
 %   uploadInfo - 标量结构，含采样点数、纯载荷字节数、源块及传输块数、
@@ -61,7 +63,7 @@ if mod(total,256) ~= 0 || mod(limit,256) ~= 0
 end
 wireStep = max(512, 512*floor(limit/512));
 edges = [0 total];
-sequenceTable = struct('idx',{},'ctrl',{},'segId',{});
+sequenceTable = struct('idx',{},'ctrl',{},'segId',{},'segLoop',{});
 if sequence
     assert(isfield(plan,'frames') && ~isempty(plan.frames),'hil:AwgFrames','Sequence 需要逐帧计划。');
     if isstruct(plan.frames) && ~isscalar(plan.frames)
@@ -77,6 +79,11 @@ if sequence
 end
 segmentLengths = diff(edges);
 segmentCount = numel(segmentLengths);
+if sequence
+    sequenceTable = plan_sequence(segmentCount,options);
+elseif isfield(options,'sequenceEntries') && ~isempty(options.sequenceEntries)
+    error('hil:AwgSequence','sequenceEntries 仅适用于 Sequence。');
+end
 validateattributes(cfg.amplitudeVpp, {'numeric'}, {'vector','numel',3,'positive','finite','real'});
 validateattributes(cfg.offsetV, {'numeric'}, {'vector','numel',3,'finite','real'});
 peakScale = NaN;
@@ -149,7 +156,7 @@ if nextSample ~= total || ~isempty(pending) || bytesSent ~= total*bytesPerSample
 end
 handshake(awgConn);
 if sequence
-    sequenceTable = configure_sequence(awgConn,segmentCount,loopMode);
+    configure_sequence(awgConn,sequenceTable,loopMode);
     handshake(awgConn);
 else
     awgConn.writeLine(':TRACe1:SELect 1');
@@ -199,19 +206,40 @@ uploadInfo = struct('totalSamples',total,'totalBytesSent',bytesSent,'numChunks',
     'segmentLengths',segmentLengths,'sequenceTable',sequenceTable);
 end
 
-function entries = configure_sequence(conn,count,loopMode)
+function entries = plan_sequence(segmentCount,options)
+%PLAN_SEQUENCE 在修改仪器状态前校验段引用并生成控制字。
+% 功能说明：默认每个物理段播放一次，允许重用和重复播放。单项合并全部标志。
+% 输入参数：segmentCount 为正整数段数，options 为可含 sequenceEntries 的标量结构。
+% 输出参数：entries 为 1×K struct，记录零基序号、控制字、一基段号和段循环次数。
+assert(segmentCount<=524288,'hil:AwgSequence','物理段数超过 524288。');
+if isfield(options,'sequenceEntries') && ~isempty(options.sequenceEntries)
+    refs = options.sequenceEntries;
+    assert(isstruct(refs) && isvector(refs) && numel(refs)<=524288 && ...
+        all(isfield(refs,{'segId','segLoop'})),'hil:AwgSequence','序列表项格式错误或超过 524288 项。');
+    ids = [refs.segId];
+    loops = [refs.segLoop];
+    validateattributes(ids,{'numeric'},{'row','real','integer','positive','<=',segmentCount,'numel',numel(refs)});
+    validateattributes(loops,{'numeric'},{'row','real','integer','positive','<',2^32,'numel',numel(refs)});
+else
+    ids = 1:segmentCount;
+    loops = ones(1,segmentCount);
+end
+entries = struct('idx',num2cell(0:numel(ids)-1),'ctrl',hex2dec('01000000'), ...
+    'segId',num2cell(double(ids)),'segLoop',num2cell(double(loops)));
+entries(1).ctrl = bitor(entries(1).ctrl,hex2dec('10000000'));
+entries(end).ctrl = bitor(entries(end).ctrl,hex2dec('60000000'));
+end
+
+function configure_sequence(conn,entries,loopMode)
 %CONFIGURE_SEQUENCE 写入带双标记使能位的简单序列。
-% 功能说明：首项置 InitSeq，末项同时置 EndSeq 和 EndScen，单项合并全部标志。
-% 输入参数：conn 为连接，count 为段数，loopMode 为循环方式标量字符串。
-% 输出参数：entries 为 1×count struct，记录零基序号、控制字和一基段号。
+% 功能说明：序列循环字段固定为 1，每项独立指定段循环次数。
+% 输入参数：conn 为连接，entries 为 1×K struct 表项，loopMode 为循环方式标量字符串。
+% 输出参数：无。
 conn.writeLine(':STAB:RES');
-entries = repmat(struct('idx',0,'ctrl',0,'segId',0),1,count);
-for id = 1:count
-    ctrl = hex2dec('01000000');  % Marker Enable
-    if id == 1, ctrl = bitor(ctrl,hex2dec('10000000')); end
-    if id == count, ctrl = bitor(ctrl,hex2dec('60000000')); end
-    entries(id) = struct('idx',id-1,'ctrl',ctrl,'segId',id);
-    conn.writeLine(sprintf(':STAB:DATA %d,%d,1,1,%d,0,#hFFFFFFFF',id-1,ctrl,id));
+for k = 1:numel(entries)
+    item = entries(k);
+    conn.writeLine(sprintf(':STAB:DATA %d,%d,1,%d,%d,0,#hFFFFFFFF', ...
+        item.idx,item.ctrl,item.segLoop,item.segId));
 end
 conn.writeLine(':STAB:SEQ:SEL 0');
 conn.writeLine(':FUNC1:MODE STS');

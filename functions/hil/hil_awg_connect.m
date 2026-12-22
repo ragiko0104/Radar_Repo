@@ -17,7 +17,8 @@ function awgConn = hil_awg_connect(hilCfg)
 %             快照含段长、逐块采样偏移/字节数/字节和，以及按设备偏移重组的
 %             segmentBytes。超过上限的模拟段仅保留逐块摘要。segments
 %             按段保存上述字段，顶层仅映射段 1。sequenceTable 为按零基
-%             idx 写入的表项，outputsEnabled 的下标为物理通道号。
+%             idx 写入的表项，包含 ctrl、segId 和段循环次数 segLoop。
+%             outputsEnabled 的下标为物理通道号。
 
 cfg = hilCfg.awg;
 addr = strip(string(cfg.visaAddress));
@@ -49,7 +50,7 @@ sampleBytes = 1;
 emptySegment = struct('id',0,'segmentSamples',0,'segmentBytes',uint8.empty(0,1), ...
     'blocks',struct('offsetSamples',{},'numBytes',{},'byteSum',{}));
 segments = emptySegment([]);
-sequenceTable = struct('idx',{},'ctrl',{},'segId',{});
+sequenceTable = struct('idx',{},'ctrl',{},'segId',{},'segLoop',{});
 sequenceSelected = [];
 functionMode = "ARB";
 continuous = false;
@@ -105,14 +106,16 @@ end
             sequenceSelected = [];
         elseif startsWith(cmd,":STAB:DATA ")
             args = split(extractAfter(cmd," "),",");
-            assert(numel(args)==7 && args(3)=="1" && args(4)=="1" && ...
+            assert(numel(args)==7 && args(3)=="1" && ...
                 args(6)=="0" && args(7)=="#HFFFFFFFF",'hil:AwgMockSequence','序列表项格式错误。');
+            segLoop = str2double(args(4));
+            validateattributes(segLoop,{'double'},{'real','scalar','integer','positive','<',2^32});
             values = str2double(args([1 2 5]));
             validateattributes(values,{'double'},{'integer','nonnegative','<',2^32});
             assert(ismember(values(3),[segments.id]),'hil:AwgMockSequence','序列表引用未定义段。');
             slot = find([sequenceTable.idx]==values(1),1);
             if isempty(slot), slot = numel(sequenceTable)+1; end
-            sequenceTable(slot) = struct('idx',values(1),'ctrl',values(2),'segId',values(3));
+            sequenceTable(slot) = struct('idx',values(1),'ctrl',values(2),'segId',values(3),'segLoop',segLoop);
         elseif startsWith(cmd,":STAB:SEQ:SEL ")
             idx = str2double(extractAfter(cmd," "));
             assert(ismember(idx,[sequenceTable.idx]),'hil:AwgMockSequence','所选序列表项不存在。');
