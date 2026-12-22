@@ -1,4 +1,4 @@
-function result = bench_awg_tx(cfg)
+function [result,mockSnapshot] = bench_awg_tx(cfg)
 %BENCH_AWG_TX 停播台架 AWG、连续播放单帧或按历元计划播放指定批次。
 %
 % 功能说明：
@@ -19,18 +19,25 @@ function result = bench_awg_tx(cfg)
 %         10 个目标），非空为一基索引。也可用 targetsJson 路径或
 %         customTargets 结构数组指定 1..10 个目标。ipAddress 默认 192.168.1.3。
 %         useMock 默认 false，true 时使用模拟连接并将复合帧缩短为一个 ISAR 脉冲。
-%         resultJsonPath 为可选摘要路径。
+%         fromCacheDir 默认 ""。非空时按 epochSec 直传缓存 ARB，或用
+%         cyclicSequence 循环播放全库/指定历元子集（默认 sequence），
+%         无需构建场景。resultJsonPath 为可选摘要路径。
 %
 % 输出参数：
 %   result - 标量 struct，含波形、目标数、电平 (V)、计划路径、批数和上传摘要。
 %            单帧另含 epochSec (1×1 double，s)，rv_rf 固定为 0。停播时含 stop 状态。
+%   mockSnapshot - 可选，缓存 Mock 上传后的内存快照结构，其他情况为 []。
 
+mockSnapshot = [];
 if ~isstruct(cfg)
     mustBeTextScalar(cfg);
     cfg = jsondecode(fileread(cfg,'Encoding','UTF-8'));
 end
 validateattributes(cfg,{'struct'},{'scalar'});
+provided = fieldnames(cfg);
+cached = isfield(cfg,'fromCacheDir') && strlength(string(cfg.fromCacheDir))>0;
 defaults = struct('waveform',"zxt4",'targetModel',"zxt4",'sessionDir',"", ...
+    'fromCacheDir',"", ...
     'playbackMode',"arb",'cyclicSequence',false,'overlapFrames',0,'stopOutput',false, ...
     'epochSec',0,'frameEpochsSec',0:0.2:2,'firstFrameId',0,'framesPerBatch',1,'batchIndex',1, ...
     'maxBatchSamplesAwg',2e9,'scheduleOnly',false,'useMock',false,'applyMicroMotion',false, ...
@@ -42,6 +49,7 @@ assert(isempty(extra),'bench:AwgConfig','不允许覆盖台架设置或传入未
 if isfield(cfg,'cyclicSequence')
     validateattributes(cfg.cyclicSequence,{'logical','numeric'},{'scalar','binary'});
     if cfg.cyclicSequence
+        if cached, defaults.playbackMode = "sequence"; end
         defaults.overlapFrames = 1;
         defaults.framesPerBatch = 3;
         defaults.maxBatchSamplesAwg = 8e9;
@@ -51,6 +59,7 @@ for name = string(fieldnames(defaults)).'
     if ~isfield(cfg,name), cfg.(name) = defaults.(name); end
 end
 mustBeTextScalar(cfg.waveform);
+mustBeTextScalar(cfg.fromCacheDir);
 mustBeTextScalar(cfg.targetModel);
 mustBeTextScalar(cfg.playbackMode);
 cfg.playbackMode = lower(string(cfg.playbackMode));
@@ -70,12 +79,31 @@ mustBeNonzeroLengthText(cfg.ipAddress);
 mustBeTextScalar(cfg.resultJsonPath);
 if strlength(string(cfg.resultJsonPath)) > 0
     [~,stem,ext] = fileparts(cfg.resultJsonPath);
-    assert(~any(strcmpi(string(stem)+ext,["epoch_schedule.json","awg_cyclic_batch.json"])), ...
-        'bench:Output','摘要路径不能指向计划。');
+    assert(~any(strcmpi(string(stem)+ext,["epoch_schedule.json","awg_cyclic_batch.json", ...
+        "waveform_library.json","progress.json","cache_job.json"])) && ...
+        ~(cached && startsWith(string(stem),"frame_",'IgnoreCase',true)), ...
+        'bench:Output','摘要路径不能指向计划或波形库文件。');
 end
 awg = struct('ipAddress',string(cfg.ipAddress),'useMock',logical(cfg.useMock), ...
     'timeoutSec',240,'markerMode',"ch3_ch4",'ch3MarkerType',"frame_sync", ...
     'ch4MarkerType',"frame_sync",'amplitudeVpp',[0.5 0.8 1.0],'offsetV',[0 0.4 0.5]);
+if cached
+    assert(~cfg.stopOutput && ~cfg.applyMicroMotion && isempty(cfg.targetIndices) && ...
+        isempty(cfg.customTargets) && strlength(string(cfg.targetsJson))==0, ...
+        'bench:AwgConfig','缓存回放不能停播、修改目标或指定微动。');
+    hilCfg = hil_default_config(struct('awg',awg));
+    [cache,files,cfg] = read_cache(cfg,provided,hilCfg);
+    model = string(cache.targetModel);
+    waveform = model;
+    if cfg.cyclicSequence, waveform = "multiframe"; end
+    assert((~ismember('waveform',provided) || strcmpi(cfg.waveform,waveform)) && ...
+        (~ismember('targetModel',provided) || strcmpi(cfg.targetModel,model)), ...
+        'bench:AwgConfig','波形或目标模型与缓存不一致。');
+    summary = cache;
+    if nargout>1 && cfg.useMock && cache.useMock
+        hilCfg.awg.mockSegmentByteLimit = 320*1024^2;
+    end
+end
 if cfg.stopOutput
     assert(~cfg.scheduleOnly && ~cfg.cyclicSequence,'bench:AwgConfig','停播与计划、循环上传互斥。');
     hilCfg = hil_default_config(struct('awg',awg));
@@ -99,6 +127,82 @@ else
     model = waveform;
 end
 
+if ~cached
+    [hilCfg,summary,model] = build_config(cfg,awg,waveform,model);
+end
+result = struct('waveform',waveform,'targetModel',model,'targetCount',summary.targetCount, ...
+    'targets',summary.targets, ...
+    'awg',awg,'scheduleOnly',logical(cfg.scheduleOnly),'schedulePath',"", ...
+    'batchIndex',cfg.batchIndex,'numBatches',1,'upload',[]);
+if cached
+    result.fromCacheDir = string(cfg.fromCacheDir);
+    result.bodyRotationMode = string(cache.bodyRotationMode);
+end
+if waveform == "multiframe"
+    if cfg.cyclicSequence
+        if cached
+            samples = cache.frameSamplesAwg;
+            isarDelaySec = cache.isarDelaySec;
+        else
+            scene = rv_isar_build_scene(hilCfg.simCfg);
+            one = hil_plan_waveforms(scene,hilCfg);
+            samples = one.totalSamplesAwg;
+            isarDelaySec = one.frames.isarOffsetSamples(1)/one.fsAwgHz;
+        end
+        planned = plan_cyclic(samples,isarDelaySec,cfg,model,summary);
+        result.cyclicSequence = true;
+        result.playbackMode = cfg.playbackMode;
+        result.batchEpochsSec = planned.batchTable.epochsSec{cfg.batchIndex};
+        result.validEpochsSec = planned.batchTable.validEpochsSec{cfg.batchIndex};
+        if cached
+            row = planned.batchTable(cfg.batchIndex,:);
+            files = files(row.firstFrame:row.lastFrame);
+        elseif ~cfg.scheduleOnly
+            hilCfg.tx.frameEpochsSec = result.batchEpochsSec;
+            stream = hil_stream_composite_rf(scene,hilCfg);
+            info = upload_stream(stream,hilCfg,cfg.playbackMode,"continuous");
+        end
+    else
+        planned = run_batch(hilCfg,cfg);
+        if ~cfg.scheduleOnly, info = planned.uploads{cfg.batchIndex}; end
+    end
+    result.schedulePath = planned.schedulePath;
+    result.numBatches = height(planned.batchTable);
+    result.batches = table2struct(planned.batchTable);
+    result.firstFrameId = cfg.firstFrameId;
+elseif cached
+    result.epochSec = cfg.epochSec;
+else
+    scene = rv_isar_build_scene(hilCfg.simCfg);
+    if waveform == "rv_rf"
+        result.applyMicroMotion = logical(cfg.applyMicroMotion);
+        stream = hil_stream_rv_rf(scene,hilCfg,struct('applyMicroMotion',result.applyMicroMotion));
+    else
+        stream = hil_stream_composite_rf(scene,hilCfg,struct('priorMotion',[]));
+    end
+    result.epochSec = stream.plan.frames.epochSec;
+    info = upload_stream(stream,hilCfg,cfg.playbackMode,"continuous");
+end
+marker = 'AWG_SCHEDULE_DONE';
+if ~cfg.scheduleOnly
+    if cached
+        source = struct('binFiles',files,'lengths',repmat(cache.frameSamplesAwg,size(files)));
+        [info,mockSnapshot] = upload_stream(source,hilCfg,cfg.playbackMode,"continuous");
+        info.peakScale = cache.peakScale;
+    end
+    result.upload = rmfield(info,intersect(fieldnames(info),{'mockSnapshot','scpiLog'}));
+    fprintf('AWG batch %d/%d samples=%d elapsed=%.2f s\n', ...
+        cfg.batchIndex,result.numBatches,info.totalSamples,info.elapsedSec);
+    marker = 'AWG_TX_DONE';
+end
+save_result(cfg.resultJsonPath,result,marker);
+end
+
+function [hilCfg,summary,model] = build_config(cfg,awg,waveform,model)
+%BUILD_CONFIG 仅为在线合成路径构建场景配置。
+% 功能说明：沿用原有单帧、RV 与多帧的建模设置。
+% 输入参数：cfg、awg 为标量配置，waveform、model 为波形与模型标量字符串。
+% 输出参数：hilCfg、summary 为标量 HIL 配置及目标摘要，model 为实际模型名。
 [sim,summary] = bench_apply_targets_config(rv_isar_default_config(),cfg);
 sim.switches.runMode = "both";
 waveformType = "composite_rf";
@@ -121,50 +225,67 @@ if cfg.useMock
 end
 hilCfg = hil_default_config(struct('simCfg',sim,'awg',awg, ...
     'tx',struct('waveformType',waveformType,'frameEpochsSec',epochSec)));
-result = struct('waveform',waveform,'targetModel',model,'targetCount',summary.targetCount, ...
-    'targets',summary.targets, ...
-    'awg',awg,'scheduleOnly',logical(cfg.scheduleOnly),'schedulePath',"", ...
-    'batchIndex',cfg.batchIndex,'numBatches',1,'upload',[]);
-if waveform == "multiframe"
-    if cfg.cyclicSequence
-        scene = rv_isar_build_scene(hilCfg.simCfg);
-        planned = plan_cyclic(scene,hilCfg,cfg,model,summary.targets);
-        result.cyclicSequence = true;
-        result.playbackMode = cfg.playbackMode;
-        result.batchEpochsSec = planned.batchTable.epochsSec{cfg.batchIndex};
-        result.validEpochsSec = planned.batchTable.validEpochsSec{cfg.batchIndex};
-        if ~cfg.scheduleOnly
-            hilCfg.tx.frameEpochsSec = result.batchEpochsSec;
-            stream = hil_stream_composite_rf(scene,hilCfg);
-            info = upload_stream(stream,hilCfg,cfg.playbackMode,"continuous");
-        end
-    else
-        planned = run_batch(hilCfg,cfg);
-        if ~cfg.scheduleOnly, info = planned.uploads{cfg.batchIndex}; end
-    end
-    result.schedulePath = planned.schedulePath;
-    result.numBatches = height(planned.batchTable);
-    result.batches = table2struct(planned.batchTable);
-    result.firstFrameId = cfg.firstFrameId;
+end
+
+function [cache,files,cfg] = read_cache(cfg,provided,hilCfg)
+%READ_CACHE 在连接前核对双标记格式、历元、缩放和文件长度。
+% 功能说明：仅从清单选择已完成帧，不创建场景、不读取波形载荷。
+% 输入参数：cfg、hilCfg 为标量配置，provided 为用户输入字段名元胞列向量。
+% 输出参数：cache 为标量清单，files 为 1×K 路径字符串，cfg 含命中的实际历元（s）。
+folder = string(cfg.fromCacheDir);
+[found,attributes] = fileattrib(folder);
+assert(found && isscalar(attributes) && attributes.directory,'bench:CacheMissing','找不到波形库：%s',folder);
+folder = string(attributes.Name);
+cfg.fromCacheDir = folder;
+path = fullfile(folder,'waveform_library.json');
+assert(isfile(path),'bench:CacheMissing','找不到波形库清单：%s',path);
+cache = jsondecode(fileread(path,'Encoding','UTF-8'));
+mustBeMember(string(cache.targetModel),["zxt4","rcs10"]);
+mustBeMember(string(cache.bodyRotationMode),["spin","coneSpin","swingSpin","coneSwingSpin"]);
+validateattributes(cache.frameSamplesAwg,{'double'},{'integer','positive','scalar','finite'});
+validateattributes(cache.peakScale,{'double'},{'real','positive','scalar','finite'});
+validateattributes(cache.isarDelaySec,{'double'},{'real','nonnegative','scalar','finite'});
+assert(cache.formatVersion==1 && cache.fsAwgHz==hilCfg.tx.fsAwgHz && ...
+    strcmp(cache.markerMode,hilCfg.awg.markerMode) && strcmp(cache.ch3MarkerType,'frame_sync') && ...
+    strcmp(cache.ch4MarkerType,'frame_sync') && cache.markerPulseWidthSec==hilCfg.awg.markerPulseWidthSec && ...
+    cache.frameBytes==2*cache.frameSamplesAwg && mod(cache.frameSamplesAwg,256)==0 && ...
+    (cache.useMock || cache.frameBytes==4249600000) && cache.targetCount==numel(cache.targets), ...
+    'bench:CacheFormat','波形库格式、时钟、标记或帧长不符。');
+assert(~cache.useMock || cfg.useMock || cfg.scheduleOnly,'bench:CacheMock','禁止将缩短的 Mock 帧发送到仪器。');
+epochs = cache.frameEpochsSec(:).';
+validateattributes(epochs,{'double'},{'vector','nonempty','finite','nonnegative','increasing'});
+assert(isequal(epochs,[cache.frames.epochSec]),'bench:CacheFormat','帧清单历元不一致。');
+if cfg.cyclicSequence
+    assert(~ismember('epochSec',provided) && ismember(cfg.framesPerBatch,[3 4]), ...
+        'bench:AwgConfig','缓存循环需要每批 3 或 4 帧，用 frameEpochsSec 选择子集。');
+    requested = epochs;
+    if ismember('frameEpochsSec',provided), requested = cfg.frameEpochsSec; end
 else
-    scene = rv_isar_build_scene(hilCfg.simCfg);
-    if waveform == "rv_rf"
-        result.applyMicroMotion = logical(cfg.applyMicroMotion);
-        stream = hil_stream_rv_rf(scene,hilCfg,struct('applyMicroMotion',result.applyMicroMotion));
-    else
-        stream = hil_stream_composite_rf(scene,hilCfg,struct('priorMotion',[]));
-    end
-    result.epochSec = stream.plan.frames.epochSec;
-    info = upload_stream(stream,hilCfg,cfg.playbackMode,"continuous");
+    assert(cfg.playbackMode=="arb" && ~ismember('frameEpochsSec',provided), ...
+        'bench:AwgConfig','单帧缓存仅支持 ARB，用 epochSec 选择历元。');
+    requested = cfg.epochSec;
 end
-marker = 'AWG_SCHEDULE_DONE';
-if ~cfg.scheduleOnly
-    result.upload = rmfield(info,intersect(fieldnames(info),{'mockSnapshot','scpiLog'}));
-    fprintf('AWG batch %d/%d samples=%d elapsed=%.2f s\n', ...
-        cfg.batchIndex,result.numBatches,info.totalSamples,info.elapsedSec);
-    marker = 'AWG_TX_DONE';
+validateattributes(requested,{'numeric'},{'vector','nonempty','real','finite','nonnegative','increasing'});
+files = strings(1,numel(requested));
+selected = zeros(size(files));
+for index = 1:numel(requested)
+    match = find(abs(epochs-double(requested(index)))<=1e-9);
+    assert(isscalar(match),'bench:CacheEpoch','历元 %.12g s 无唯一匹配。可用历元 (s)：%s', ...
+        requested(index),mat2str(epochs,15));
+    selected(index) = epochs(match);
+    frame = cache.frames(match);
+    expected = sprintf('frame_%04d_%ss.bin',match,strrep(sprintf('%.4f',frame.epochSec),'.','p'));
+    files(index) = fullfile(folder,expected);
+    assert(strcmp(frame.fileName,expected) && strcmp(frame.status,'completed') && ...
+        isequal(frame.peakScale,cache.peakScale) && frame.bytesWritten==cache.frameBytes && ...
+        isfile(files(index)) && java.io.File(char(files(index))).length()==cache.frameBytes, ...
+        'bench:CacheIncomplete','缓存帧未完成、缺失或长度/缩放不符：%s',files(index));
 end
-save_result(cfg.resultJsonPath,result,marker);
+if cfg.cyclicSequence
+    cfg.frameEpochsSec = selected;
+else
+    cfg.epochSec = selected;
+end
 end
 
 function save_result(path,result,marker)
@@ -181,20 +302,19 @@ end
 fprintf('%s\n',marker);
 end
 
-function planned = plan_cyclic(scene,hilCfg,cfg,model,targets)
+function planned = plan_cyclic(samples,isarDelaySec,cfg,model,summary)
 %PLAN_CYCLIC 校验循环批容量并为选定批次保存独立的会话计划。
 % 功能说明：以实际单帧的对齐点数为准，短尾批向前补足三帧，禁止覆盖不同计划。
-% 输入参数：scene、hilCfg、cfg 为场景和配置标量结构，model 为目标模型名，
-%   targets 为 N×1 目标真值结构数组。
+% 输入参数：samples、isarDelaySec 为单帧点数和 ISAR 起点（s），cfg、summary
+%   为配置和目标摘要标量结构，model 为目标模型名。
 % 输出参数：planned 为含 batchTable 和 schedulePath 的标量结构。
 epochs = double(cfg.frameEpochsSec(:).');
 assert(numel(epochs)>=3 && cfg.framesPerBatch>=3,'bench:CyclicFrames','循环解卷每批至少需要三个历元。');
-one = hil_plan_waveforms(scene,hilCfg);
-assert(cfg.framesPerBatch<=floor(double(cfg.maxBatchSamplesAwg)/one.totalSamplesAwg), ...
+assert(cfg.framesPerBatch<=floor(double(cfg.maxBatchSamplesAwg)/samples), ...
     'hil:BatchCapacity','每帧 %d 点，%d 帧超过每批 %d 点上限。', ...
-    one.totalSamplesAwg,cfg.framesPerBatch,cfg.maxBatchSamplesAwg);
+    samples,cfg.framesPerBatch,cfg.maxBatchSamplesAwg);
 batches = hil_plan_overlap_batches(epochs,cfg.framesPerBatch,cfg.overlapFrames,3);
-batches.samplesAwg = batches.numFrames*one.totalSamplesAwg;
+batches.samplesAwg = batches.numFrames*samples;
 b = cfg.batchIndex;
 assert(b<=height(batches),'hil:BatchIndex','批号超过计划批数。');
 step = epochs(2)-epochs(1);
@@ -205,8 +325,13 @@ record = struct('targetModel',model,'playbackMode',cfg.playbackMode,'batchIndex'
     'numBatches',height(batches),'allEpochsSec',epochs,'batchEpochsSec',batches.epochsSec{b}, ...
     'overlapFrames',cfg.overlapFrames,'overlapCount',batches.overlapCount(b), ...
     'cycleLength',batches.numFrames(b),'epochStepSec',step, ...
-    'isarDelaySec',one.frames.isarOffsetSamples(1)/one.fsAwgHz, ...
-    'framesPerBatch',cfg.framesPerBatch,'samplesAwg',batches.samplesAwg(b),'targets',targets);
+    'isarDelaySec',isarDelaySec, ...
+    'framesPerBatch',cfg.framesPerBatch,'samplesAwg',batches.samplesAwg(b),'targets',summary.targets);
+if strlength(string(cfg.fromCacheDir))>0
+    record.fromCacheDir = string(cfg.fromCacheDir);
+    record.bodyRotationMode = string(summary.bodyRotationMode);
+    record.peakScale = summary.peakScale;
+end
 record.validEpochsSec = num2cell(batches.validEpochsSec{b});
 file = fullfile(cfg.sessionDir,'awg_cyclic_batch.json');
 data = jsonencode(record,'PrettyPrint',true);
@@ -257,21 +382,28 @@ if ~cfg.scheduleOnly && cfg.playbackMode=="sequence"
 end
 end
 
-function info = upload_stream(stream,hilCfg,playbackMode,loopMode)
+function [info,snapshot] = upload_stream(stream,hilCfg,playbackMode,loopMode)
 %UPLOAD_STREAM 上传波形流并检查连续播放状态。
 % 功能说明：连续 ARB 保留原启动流程，Sequence 由驱动设置循环与触发。
 % 输入参数：stream、hilCfg 为波形流和 HIL 配置，playbackMode、loopMode 为标量字符串。
-% 输出参数：info 为驱动返回的标量上传记录，含点数、字节数和耗时 (s)。
+% 输出参数：info 为驱动返回的标量上传记录，含点数、字节数和耗时 (s)，snapshot 为 Mock 快照或 []。
+snapshot = [];
+cached = isfield(stream,'binFiles');
 conn = hil_awg_connect(hilCfg);
 guard = onCleanup(conn.close);
 conn.writeLine('*CLS');
 conn.writeLine(':ABOR');
-if playbackMode == "arb"
+if playbackMode == "arb" && ~cached
     conn.writeLine(':INIT:CONT ON');
 end
 opts = struct('playbackMode',playbackMode,'sequenceLoopMode',loopMode);
 opts.progressFcn = @(k,n) fprintf('AWG upload chunk %d/%d\n',k,n);
-info = hil_awg_stream_upload(conn,stream,hilCfg,opts);
+if cached
+    info = hil_awg_upload_cache(conn,stream.binFiles,stream.lengths,hilCfg,opts);
+    if hilCfg.awg.useMock, snapshot = conn.snapshot(); end
+else
+    info = hil_awg_stream_upload(conn,stream,hilCfg,opts);
+end
 if loopMode == "continuous" && ~hilCfg.awg.useMock
     continuous = str2double(conn.query(':INIT:CONT?'));
     if continuous == 0

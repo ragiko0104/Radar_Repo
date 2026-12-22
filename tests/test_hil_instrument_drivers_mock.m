@@ -230,17 +230,33 @@ function test_scope_200m(tc)
 verify_scope(tc,200e6,"CHAN2","hislip0");
 end
 
+function test_scope_single_channel_config(tc)
+%TEST_SCOPE_SINGLE_CHANNEL_CONFIG 验证单通道开关的默认值和输入约束。
+% 功能说明：检查数值开关转换为逻辑标量，并拒绝非二值或非标量输入。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查配置字段与校验错误。
+tc.verifyFalse(tc.TestData.cfg.dso.singleChannelOnly);
+makeConfig = @(value) hil_default_config(struct('dso',struct('singleChannelOnly',value)));
+for value = [0 1]
+    cfg = makeConfig(value);
+    tc.verifyEqual(cfg.dso.singleChannelOnly,logical(value));
+end
+tc.verifyError(@() makeConfig(2),'MATLAB:expectedBinary');
+tc.verifyError(@() makeConfig([true false]),'MATLAB:expectedScalar');
+end
+
 function test_scope_160g_channel4(tc)
 %TEST_SCOPE_160G_CHANNEL4 验证通用 HIL 仍支持四通道仪器。
 % 功能说明：使用模拟波形验证 160 GSa/s 请求和 AUX 触发。
 % 输入参数：tc - 1×1 matlab.unittest.TestCase。
 % 输出参数：无，检查模拟 SCPI 命令和波形头。
 cfg = hil_default_config(struct('dso',struct('useMock',true,'channel',4,'sampleRateHz',160e9, ...
-    'captureDurationSec',1e-6,'triggerSource',"AUX")));
+    'captureDurationSec',1e-6,'triggerSource',"AUX",'singleChannelOnly',true)));
 conn = hil_dso_connect(cfg,scope_wave(160e9));
 c = hil_dso_capture(conn,cfg);
 tc.verifyEqual(c.channel,4);
 tc.verifyEqual(c.sampleRateHz,160e9,'AbsTol',eps(160e9));
+tc.verifyEqual(c.scpiLog(startsWith(c.scpiLog,":CHANnel")),":CHANnel4:DISPlay ON");
 tc.verifyTrue(all(ismember([":WAVeform:SOURce CHANnel4",":ACQuire:SRATe:ANALog 160000000000", ...
     ":TRIGger:EDGE:SOURce AUX"],c.scpiLog)));
 end
@@ -309,6 +325,10 @@ tc.verifyEqual(saved.matchedCount,10);
 end
 
 function test_lo_eval_default_no_peaks(tc)
+%TEST_LO_EVAL_DEFAULT_NO_PEAKS 验证默认采集配置和零波形的漏检报告。
+% 功能说明：检查 40 GSa/s 下保留其他通道显示、请求点数和默认触发参数。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查 SCPI 命令和评估结果。
 tmp = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
 cfg = struct('sessionDir',tmp.Folder,'useMock',true,'noPlots',true);
 log = evalc('[r,scpiLog] = bench_lo_eval(cfg);');
@@ -317,6 +337,7 @@ tc.verifyEqual(r.channel,2);
 % 只用默认的 1024 点零波形，按 SCPI 命令核对完整 PRI 的请求点数。
 tc.verifyEqual(r.samples,1024);
 tc.verifyEqual(r.sampleRateHz,40e9,'AbsTol',eps(40e9));
+tc.verifyEqual(scpiLog(startsWith(scpiLog,":CHANnel")),":CHANnel2:DISPlay ON");
 tc.verifyTrue(any(scpiLog == ":ACQuire:SRATe:ANALog 40000000000"));
 tc.verifyTrue(any(scpiLog == ":ACQuire:POINts:ANALog 40000000"));
 tc.verifyTrue(all(ismember([":TRIGger:EDGE:SOURce AUX",":TRIGger:EDGE:SLOPe NEG", ...
@@ -330,7 +351,31 @@ tc.verifyTrue(isnan(r.maxAbsErrUs));
 tc.verifyTrue(isfile(r.jsonPath));
 end
 
+function test_lo_eval_80g_single_channel(tc)
+%TEST_LO_EVAL_80G_SINGLE_CHANNEL 验证 80 GSa/s 下 CH2 的单通道采集。
+% 功能说明：使用短模拟记录，核对 AUX 触发时释放内存和请求 1 ms 的命令顺序。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查采集配置命令和触发源。
+tmp = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+cfg = struct('sessionDir',tmp.Folder,'useMock',true,'noPlots',true, ...
+    'channel',2,'triggerSource',"AUX",'sampleRateHz',80e9,'captureDurationSec',1e-3);
+evalc('[r,scpiLog] = bench_lo_eval(cfg);');
+tc.verifyEqual(r.channel,cfg.channel);
+tc.verifyEqual(r.sampleRateHz,cfg.sampleRateHz,'AbsTol',eps(cfg.sampleRateHz));
+expected = [":SYSTem:HEADer OFF"; "*CLS"; ":CHANnel1:DISPlay OFF"; ":CHANnel2:DISPlay ON"; ...
+    ":ACQuire:POINts:ANALog:AUTO ON"; ":SYST:ERR?"; ":ACQuire:SRATe:ANALog:AUTO OFF"; ...
+    ":ACQuire:SRATe:ANALog 80000000000"; ":TIMebase:RANGe 0.001"; ...
+    ":TIMebase:REFerence LEFT"; ":TIMebase:POSition 0.0012"; ":SYST:ERR?"; ...
+    ":ACQuire:POINts:ANALog:AUTO OFF"; ":SYST:ERR?"; ":ACQuire:POINts:ANALog 80000000"];
+tc.verifyEqual(scpiLog(1:numel(expected)),expected);
+tc.verifyTrue(any(scpiLog == ":TRIGger:EDGE:SOURce AUX"));
+end
+
 function test_lo_eval_channel_override(tc)
+%TEST_LO_EVAL_CHANNEL_OVERRIDE 验证 CH1 高采样率采集时保留 CH2 触发源。
+% 功能说明：用 160 GSa/s 模拟采集检查通道显示、边沿触发与保存结果。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查 SCPI 命令和报告通道。
 tmp = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
 cfg = struct('sessionDir',tmp.Folder,'channel',1,'useMock',true,'noPlots',true, ...
     'sampleRateHz',160e9,'captureDurationSec',0.25e-3, ...
@@ -338,6 +383,7 @@ cfg = struct('sessionDir',tmp.Folder,'channel',1,'useMock',true,'noPlots',true, 
 evalc('[r,scpiLog] = bench_lo_eval(cfg);');
 tc.verifyEqual(r.channel,1);
 tc.verifyEqual(r.sampleRateHz,160e9,'AbsTol',eps(160e9));
+tc.verifyEqual(scpiLog(startsWith(scpiLog,":CHANnel")),":CHANnel1:DISPlay ON");
 tc.verifyTrue(all(ismember([":TRIGger:EDGE:SOURce CHAN2",":TRIGger:EDGE:SLOPe POS", ...
     ":TRIGger:LEVel CHAN2,0.25"],scpiLog)));
 tc.verifyEqual(scpiLog(startsWith(scpiLog,":WAVeform:SOURce")),":WAVeform:SOURce CHANnel1");
@@ -405,6 +451,11 @@ wave = struct('xinc',1/rate,'xorg',-2.7e-6,'xref',7,'yinc',2^-14, ...
 end
 
 function verify_scope(tc,rate,trigger,interface)
+%VERIFY_SCOPE 核对模拟示波器单次采集的完整命令序列与波形定标。
+% 功能说明：按指定采样率和触发源采集已知波形，逐项检查波形头和分块读取。
+% 输入参数：tc 为 1×1 matlab.unittest.TestCase，rate 为标量 double (Hz)，
+%           trigger 和 interface 分别为触发源和连接接口，均为标量 string。
+% 输出参数：无，检查采集结果与 SCPI 日志。
 cfg = tc.TestData.cfg;
 cfg.dso.sampleRateHz = rate;
 cfg.dso.triggerSource = trigger;
@@ -433,7 +484,8 @@ src = trigger;
 if src == "EXT"
     src = "AUX";
 end
-expected = [":SYSTem:HEADer OFF"; ":CHANnel1:DISPlay ON"; ":ACQuire:SRATe:ANALog:AUTO OFF"; ...
+expected = [":SYSTem:HEADer OFF"; "*CLS"; ":CHANnel1:DISPlay ON"; ...
+    ":ACQuire:POINts:ANALog:AUTO ON"; ":SYST:ERR?"; ":ACQuire:SRATe:ANALog:AUTO OFF"; ...
     compose(":ACQuire:SRATe:ANALog %d",rate); ":TIMebase:RANGe 2e-06"; ":SYST:ERR?"; ...
     ":ACQuire:POINts:ANALog:AUTO OFF"; ":SYST:ERR?"; compose(":ACQuire:POINts:ANALog %d",2e-6*rate); ...
     ":TRIGger:MODE EDGE"; ":TRIGger:SWEep TRIGgered"; ":TRIGger:EDGE:SOURce "+src; ...
@@ -446,7 +498,12 @@ tc.verifyEqual(c.scpiLog,expected);
 end
 
 function test_scope_panel_and_mat(tc)
+%TEST_SCOPE_PANEL_AND_MAT 验证面板读取与 MAT 文件保存。
+% 功能说明：启用单通道选项后仅读取面板，确认不清错、不更改显示和采集设置。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查 SCPI 日志和保存结果。
 cfg = tc.TestData.cfg;
+cfg.dso.singleChannelOnly = true;
 cfg.dso.visaAddress = "TCPIP0::scope.example::hislip0::INSTR";
 wave = scope_wave(200e6);
 conn = hil_dso_connect(cfg,wave);
@@ -457,7 +514,7 @@ c = hil_dso_capture(conn,cfg,struct('configureInstrument',false,'saveMatPath',pa
 tc.verifyEqual(c.sampleRateHz,200e6);
 tc.verifyEqual(c.triggerSource,"AUX");
 tc.verifyEqual(c.scpiLog(2),":STOP");
-tc.verifyFalse(any(startsWith(c.scpiLog,[":ACQuire",":TIMebase",":SINGle"])));
+tc.verifyFalse(any(startsWith(c.scpiLog,["*CLS",":CHANnel",":ACQuire",":TIMebase",":SINGle"])));
 tc.verifyEqual(load(path,'capture').capture,c);
 conn.close();
 tc.verifyError(@()conn.query('*OPC?'),'hil:DsoClosed');
@@ -555,20 +612,27 @@ end
 end
 
 function test_scope_manual_points_firmware(tc)
+%TEST_SCOPE_MANUAL_POINTS_FIRMWARE 验证旧固件自动点数命令的回退行为。
+% 功能说明：模拟两种 -113 回复，分别核对解锁和锁定点数的兼容命令。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查 SCPI 查询与回退命令的顺序。
 cfg = tc.TestData.cfg;
 conn = hil_dso_connect(cfg);
 original = conn.query;
-rejectedCommand = ':ACQuire:POINts:ANALog:AUTO OFF';
+rejectedPrefix = ":ACQuire:POINts:ANALog:AUTO ";
 conn.query = @older_firmware;
 for undefinedHeader = ["-113","-113,""Undefined header"""]
     c = hil_dso_capture(conn,cfg);
-    idx = find(c.scpiLog==rejectedCommand,1);
-    tc.verifyEqual(c.scpiLog(idx+1:idx+2),[":SYST:ERR?";":ACQuire:POINts:AUTO OFF"]);
+    for state = ["ON","OFF"]
+        idx = find(c.scpiLog == rejectedPrefix + state);
+        tc.assertNumElements(idx,1);
+        tc.verifyEqual(c.scpiLog(idx+1:idx+2),[":SYST:ERR?";":ACQuire:POINts:AUTO " + state]);
+    end
 end
     function reply = older_firmware(cmd)
         prev = conn.getLog();
         reply = original(cmd);
-        if strcmp(cmd,':SYST:ERR?') && prev(end)==rejectedCommand
+        if strcmp(cmd,':SYST:ERR?') && startsWith(prev(end),rejectedPrefix)
             reply = undefinedHeader;
         end
     end

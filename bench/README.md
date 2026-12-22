@@ -339,6 +339,43 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 背侧 AUX
 
 ## P0-3 · RCS 与多历元
 
+### 阶段 2 · 先建 H3 波形库，再从磁盘回放
+
+在仓库根目录执行。`awg-cache` 不需要 `init`，不读写 `.current_session`，不连接仪器、不占 UDP 端口。[H3 变速十目标](profiles/targets_h3_varvel10.json) 保留默认初距和加速度，径向速度从 3468 到 3808 m/s 逐目标递增。工程投影采用 `Mach=340`、`g=10` 和 45°。文件只给平动真值，H3 由 `-MicroMotionMode coneSwingSpin` 选择。
+
+```powershell
+$truth = '.\bench\profiles\targets_h3_varvel10.json'
+$zxt = '.\cache\h3_zxt4'
+$rcs = '.\cache\h3_rcs10'
+$build = @{TargetsJson=$truth; MicroMotionMode='coneSwingSpin'; Epochs='0:0.2:2.0'; MaxThreads=8}
+.\bench\exp.ps1 awg-cache start -LibraryDir $zxt -TargetModel zxt4 @build
+.\bench\exp.ps1 awg-cache status -LibraryDir $zxt
+.\bench\exp.ps1 awg-cache logs -LibraryDir $zxt -Tail 30 -Follow
+# 如需中断，另开窗口执行 stop；确认进程退出后，重复原 start 接续。
+.\bench\exp.ps1 awg-cache stop -LibraryDir $zxt
+.\bench\exp.ps1 awg-cache start -LibraryDir $zxt -TargetModel zxt4 @build
+# 第二版另用一个目录，建议上一版完成后启动。
+.\bench\exp.ps1 awg-cache start -LibraryDir $rcs -TargetModel rcs10 @build
+```
+
+- 默认后台 `BelowNormal`，不指定 `-MaxThreads` 时使用约一半逻辑核。`-Foreground` 同步等待；`-DryRun` 只预演。后台使用本机 CIM 脱离 SSH，需要本机进程创建权限。`cache_job.json` 记录 MATLAB PID 与两路日志路径，`logs -Stream stderr` 查看错误。
+- 每帧 130 块，4,249,600,000 字节；每版 11 帧约 46.75 GB，两版约 93.5 GB，另留日志和文件系统空间。首帧 `exactScan` 后按真实峰值 × 1.20 统一缩放，逐块写小端 `int16`（CH1 DAC + CH3/4 `frame_sync`）。检查 `waveform_library.json` 的 `clippedSamples`；若削波，请在新目录用 MATLAB `bench_awg_cache_build` 增大 `headroomScale` 或指定 `fixedPeakScale`。
+- `stop` 在块边界生效，保留 `.bin.part` 和 `.state.json`。不要手工拼接、修改或删除断点。重跑会跳过完整帧、截掉断点以后的残字节；首次扫描未完成时重新扫描。模型、微动、目标、历元或缩放设置变化须换目录。以 `progress.json` 的 `completed` 和日志 `AWG_CACHE_DONE` 为准。
+
+发波前用 `init -TargetsJson $truth` 分别建好单帧会话 `$s` 和各批会话 `$b1` 等。`-FromCacheDir` 不重新生成或量化波形，不接受 `-Waveform`、`-TargetModel` 或 `-TargetsJson`。将 `$zxt` 换为 `$rcs` 即可切换库。
+
+```powershell
+.\bench\exp.ps1 awg -FromCacheDir $zxt -EpochSec 0.2 -Session $s
+.\bench\exp.ps1 awg -Stop -Session $s
+$batch = @{FromCacheDir=$zxt; CyclicSequence=$true; FramesPerBatch=3; OverlapFrames=1; BatchIndex=1; Session=$b1}
+.\bench\exp.ps1 awg @batch -ScheduleOnly
+.\bench\exp.ps1 awg @batch
+# 采集完成后
+.\bench\exp.ps1 awg -Stop -Session $b1
+```
+
+单帧默认 0 s，按 1 ns 容差匹配并连续 ARB 播放。循环默认全库、Sequence；`-Epochs "0:0.2:0.8"` 可选子集。四帧须确认容量并传 `-FramesPerBatch 4 -MaxBatchSamples 8589934592`；`-PlaybackMode arb` 可拼接回退。每批独立会话，预览与上传参数保持一致，按下文循环流程采集、解卷。
+
 ### 阶段 2 · 单帧成像验证
 
 完成接线、预检、DDS 与校准后，在新会话 `$s` 中执行。`-EpochSec` 为 RV 起始历元（秒，默认 0），`zxt4` 和 `rcs10` 可互换，发波和评估选同一模型。需要 DSOZ592A 同步核对拍频时，给 `capture wait` 加 `-WithUxr`。
@@ -382,9 +419,9 @@ Set-Variable -Name "b$k" -Value $bk
 
 ### 模型选择与计划单播
 
-**MATLAB 微动入口**　`exp.ps1` 无微动模式参数，`targets_default10.json` 只管平动距离、速度和加速度。`awg -Waveform multiframe`、`zxt4`、`rcs10` 均在 `bench/matlab/bench_awg_tx.m` 中设 `sim.isar.bodyRotationMode`。改该行或在 MATLAB 中预置 `hilCfg.simCfg.isar.bodyRotationMode` 再发波。
+**MATLAB 微动入口**　在线 `awg -Waveform` 在 `bench/matlab/bench_awg_tx.m` 中使用 H1；离线 `awg-cache start` 用 `-MicroMotionMode` 选择，默认 H3。两种目标 JSON 都只管平动，缓存回放以库清单为准。
 
-- H0 静止锥尖 `'spin'`（完全停止自旋再设 `spinFrequencyHz = 0`），H1 纯进动 `'coneSpin'`（默认 10 个目标均为 H1），H2 纯摆动 `'swingSpin'`，H3 进动 + 摆动 `'coneSwingSpin'`。
+- H0 静止锥尖 `'spin'`（完全停止自旋再设 `spinFrequencyHz = 0`），H1 纯进动 `'coneSpin'`（在线默认），H2 纯摆动 `'swingSpin'`，H3 进动 + 摆动 `'coneSwingSpin'`（建库默认）。
 - 在 `config/rv_isar_default_config.m` 第 123–128 行调整频率和角度，全部目标共用这些标量。默认 `spinFrequencyHz`、`precessionFrequencyHz`、`swingFrequencyHz` 均为 1 Hz，`precessionHalfAngleDeg` 为 10°，`swingAngleMinDeg`、`swingAngleMaxDeg` 分别为 −5°、+5°。
 
 ```powershell
@@ -453,5 +490,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\bench\tests\test_bench_exp
 startup_project
 assertSuccess(runtests({'tests/test_hil_instrument_drivers_mock.m', ...
     'tests/test_bench_matlab_wrappers.m','tests/test_hil_rcs_streaming.m', ...
-    'tests/test_hil_awg_sequence.m','tests/test_bench_eval_md_zt_multisession.m'}))
+    'tests/test_hil_awg_sequence.m','tests/test_hil_awg_cache.m', ...
+    'tests/test_bench_eval_md_zt_multisession.m'}))
 ```

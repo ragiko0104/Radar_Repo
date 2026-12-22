@@ -11,6 +11,7 @@ function uploadInfo = hil_awg_stream_upload(awgConn, stream, hilCfg, options)
 %   awgConn - 1×1 struct，hil_awg_connect 返回的连接。
 %   stream  - 标量结构或对象，含 plan、numChunks 和 getChunk(k)，后者
 %             返回实数向量、零基偏移和长度（点）。peakScale 可省略。
+%             packedInt16 为 true 时接收缓存中的双标记 int16 字，不再量化。
 %   hilCfg  - 1×1 struct，使用 tx.fsAwgHz 和 awg 设置。amplitudeVpp 和
 %             offsetV 的三个元素依次对应 CH1、CH3、CH4，单位 V。
 %   options - 可选标量结构，progressFcn(k,numChunks) 在每个源块后调用。
@@ -132,7 +133,8 @@ nextSample = 0;
 pending = zeros(0,1,dataFormat);
 numBlocks = 0;
 bytesSent = 0;
-wire = struct('edges',edges,'sequence',sequence,'limit',wireStep,'width',bytesPerSample);
+packed = isstruct(stream) && isfield(stream,'packedInt16') && stream.packedInt16;
+wire = struct('edges',edges,'sequence',sequence,'limit',wireStep,'width',bytesPerSample,'packed',packed);
 for k = 1:stream.numChunks
     [nextSample,pending,nBlocks,nBytes] = write_chunk(awgConn,stream,plan,k,hilCfg, ...
         nextSample,pending,wire);
@@ -151,6 +153,14 @@ if sequence
     handshake(awgConn);
 else
     awgConn.writeLine(':TRACe1:SELect 1');
+    if packed
+        awgConn.writeLine(':FUNC1:MODE ARB');
+        if loopMode == "continuous"
+            awgConn.writeLine(':INIT:CONT ON');
+        else
+            awgConn.writeLine(':INIT:CONT OFF');
+        end
+    end
 end
 channels = [1 3 4];
 active = channels(1:1+double(marker)+double(mode=="ch3_ch4"));
@@ -226,7 +236,13 @@ count = double(count);
 if offset ~= nextSample || count ~= numel(analog) || count > plan.totalSamplesAwg-offset
     error('hil:AwgStreamRange', '第 %d 块的偏移或长度与段内连续点数不符。',k);
 end
-[data,~,~,format] = hil_build_marker_chunk(analog,offset,plan,cfg);
+if wire.packed
+    data = analog;
+    format = 'int16';
+    validateattributes(data,{'int16'},{'vector'});
+else
+    [data,~,~,format] = hil_build_marker_chunk(analog,offset,plan,cfg);
+end
 if ~isa(tail,format)
     error('hil:AwgStreamFormat','第 %d 块的打包格式不符。',k);
 end

@@ -1,5 +1,5 @@
 function capture = hil_dso_capture(dsoConn, hilCfg, options)
-%HIL_DSO_CAPTURE 分块读取 UXR 的 WORD 或 BYTE 波形并按实测波形头定标。
+%HIL_DSO_CAPTURE 分块读取 Infiniium 的 WORD 或 BYTE 波形并按实测波形头定标。
 %
 % 功能说明：
 %   配置采集或停止面板上的当前记录，锁定同一帧后以 1 为首点读取各块。
@@ -11,6 +11,8 @@ function capture = hil_dso_capture(dsoConn, hilCfg, options)
 %             和读块点数。空时长默认一帧（含复合段间隙）加 10% 余量。
 %             可选 timebasePositionSec 指定左边界相对触发沿的时刻 (s)。
 %             默认 [] 在自动时长时设为 0，显式时长时保留面板位置。
+%             singleChannelOnly 默认 false，启用时在 CH1、CH2 中关闭
+%             未用于采集或边沿触发的另一通道，释放采集内存。
 %   options - 可选标量结构。configureInstrument 默认 true；false 时停止并
 %             读取面板记录。saveMatPath 默认空，仅显式给定时保存 capture。
 %
@@ -94,6 +96,10 @@ end
 end
 
 function trigger = configure_capture(conn,hilCfg)
+%CONFIGURE_CAPTURE 配置采集参数与触发并等待单次采集完成。
+% 功能说明：清除历史错误，解除旧点数限制，设置采样率和时基后锁定点数。
+% 输入参数：conn 为 1×1 示波器连接结构体，hilCfg 为 1×1 HIL 配置结构体。
+% 输出参数：trigger 为 1×1 string，表示配置的触发源。
 cfg = hilCfg.dso;
 mustBeMember(cfg.sampleRateHz,[200e6 1e9 40e9 50e9 64e9 80e9 128e9 160e9]);
 trigger = upper(string(cfg.triggerSource));
@@ -125,7 +131,16 @@ elseif autoRange
 end
 points = ceil(duration*cfg.sampleRateHz);
 validateattributes(points,{'numeric'},{'scalar','positive','<=',flintmax});
+conn.writeLine('*CLS');
+if isfield(cfg,'singleChannelOnly') && logical(cfg.singleChannelOnly) && cfg.channel <= 2
+    otherChannel = 3 - cfg.channel;
+    if trigger ~= "CHAN" + string(otherChannel)
+        conn.writeLine(sprintf(':CHANnel%d:DISPlay OFF',otherChannel));
+    end
+end
 conn.writeLine(sprintf(':CHANnel%d:DISPlay ON',cfg.channel));
+% 上次锁定的点数可能无法覆盖新采样率下的时基范围。
+set_points_auto(conn,"ON");
 conn.writeLine(':ACQuire:SRATe:ANALog:AUTO OFF');
 conn.writeLine(sprintf(':ACQuire:SRATe:ANALog %d',cfg.sampleRateHz));
 conn.writeLine(sprintf(':TIMebase:RANGe %.15g',duration));
@@ -134,14 +149,7 @@ if ~isempty(positionSec)
     conn.writeLine(sprintf(':TIMebase:POSition %.15g',positionSec));
 end
 check_error(conn);
-conn.writeLine(':ACQuire:POINts:ANALog:AUTO OFF');
-reply = string(conn.query(':SYST:ERR?'));
-if ~isempty(regexp(reply,'^\s*-113(?:\s*,|\s*$)','once'))
-    % 部分 UXR 固件仅为 POINts:AUTO 提供无 ANALog 节点的拼写。
-    conn.writeLine(':ACQuire:POINts:AUTO OFF');
-else
-    validate_reply(reply);
-end
+set_points_auto(conn,"OFF");
 conn.writeLine(sprintf(':ACQuire:POINts:ANALog %d',points));
 conn.writeLine(':TRIGger:MODE EDGE');
 if trigger == "IMMEDIATE"
@@ -172,6 +180,20 @@ catch cause
     end
     conn.close();
     rethrow(cause);
+end
+end
+
+function set_points_auto(conn,state)
+%SET_POINTS_AUTO 切换示波器的自动采集点数设置。
+% 功能说明：仅在固件返回 -113 时改用省略 ANALog 节点的命令。
+% 输入参数：conn 为 1×1 示波器连接结构体，state 为 1×1 string（"ON" 或 "OFF"）。
+% 输出参数：无，其他 SCPI 错误由 validate_reply 抛出。
+conn.writeLine(":ACQuire:POINts:ANALog:AUTO " + state);
+reply = string(conn.query(':SYST:ERR?'));
+if ~isempty(regexp(reply,'^\s*-113(?:\s*,|\s*$)','once'))
+    conn.writeLine(":ACQuire:POINts:AUTO " + state);
+else
+    validate_reply(reply);
 end
 end
 

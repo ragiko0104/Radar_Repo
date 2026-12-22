@@ -765,16 +765,49 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag gui) -replace '^SESSION=', ''
 
 路径 A / B 区分播放方式，板卡模式见第 1 节。手工采集均从**新会话**开始，先完成第 2–3 节并沿用已确认的校准值。
 
+**可选：预生成两版 H3 波形，替换单帧和第 6.4 节的在线发波**
+
+离线步骤不需要会话、仪器或 UDP。`targets_h3_varvel10.json` 保留 10 个目标的初距和加速度，径向速度逐目标递增（3468–3808 m/s）。两个模型各用一个目录，11 帧每版约 46.75 GB。建议依次生成，未传 `-MaxThreads` 时后台默认使用约一半逻辑核，低于普通优先级。加 `-Foreground` 可同步等待。
+
+```powershell
+$truth = '.\bench\profiles\targets_h3_varvel10.json'
+$zxt = '.\cache\h3_zxt4'; $rcs = '.\cache\h3_rcs10'
+$h3 = @{MicroMotionMode='coneSwingSpin'; TargetsJson=$truth; Epochs='0:0.2:2.0'; MaxThreads=8}
+.\bench\exp.ps1 awg-cache start -LibraryDir $zxt -TargetModel zxt4 @h3
+.\bench\exp.ps1 awg-cache status -LibraryDir $zxt
+.\bench\exp.ps1 awg-cache logs -LibraryDir $zxt -Tail 30
+# 可选：中断，等待进程退出，再用完全相同的命令续传
+.\bench\exp.ps1 awg-cache stop -LibraryDir $zxt
+.\bench\exp.ps1 awg-cache start -LibraryDir $zxt -TargetModel zxt4 @h3
+# 在另一个目录后台生成 FEKO 版，查询和续传时也改用 $rcs、rcs10
+.\bench\exp.ps1 awg-cache start -LibraryDir $rcs -TargetModel rcs10 @h3
+```
+
+首帧精确扫描后，全库统一使用首帧峰值的 1.20 倍。`status` 显示帧、块、ETA 与字节数；`stop` 在块边界退出，保留 `.bin.part` 与 `.state.json`，重启按已提交字节截尾。不要改动目标、历元或模型后复用旧库。检查 `AWG_CACHE_DONE`、`progress.json` 的 `completed` 和 `waveform_library.json` 中各帧的 `clippedSamples`。
+
+回放时每批用相同真值初始化新会话，例如 `.\bench\exp.ps1 init -Mode A -Tag h3_b1 -TargetsJson $truth`，将输出的 `SESSION` 路径记为 `$b1`。`$s` 是另建的单帧会话。以下只替换发波命令，板卡配置和采集步骤不变：
+
+```powershell
+.\bench\exp.ps1 awg -FromCacheDir $zxt -EpochSec 0.2 -Session $s
+# 单帧采集完毕后停播
+.\bench\exp.ps1 awg -Stop -Session $s
+$play = @{FromCacheDir=$rcs; CyclicSequence=$true; FramesPerBatch=3; OverlapFrames=1; BatchIndex=1; Session=$b1}
+.\bench\exp.ps1 awg @play -ScheduleOnly
+.\bench\exp.ps1 awg @play
+```
+
+单帧固定 ARB；循环默认按全库历元写 `awg_cyclic_batch.json`，可用 `-Epochs` 指定库内子集。默认 Sequence，可在计划和发波两步均传 `-PlaybackMode arb` 回退。四帧改为 `-FramesPerBatch 4 -MaxBatchSamples 8589934592`。完成该批后 `awg -Stop -Session $b1`，再换会话和批号。
+
 **在 MATLAB 中切换目标微动模式与参数**
 
-`exp.ps1` 无微动模式参数，`targets_default10.json` 只配置平动距离、速度和加速度。`awg -Waveform multiframe`、`zxt4`、`rcs10` 均由 `bench/matlab/bench_awg_tx.m` 中设置 `sim.isar.bodyRotationMode`，默认 10 个目标均为 H1。切换时改该行，或直接在 MATLAB 中预置 `hilCfg.simCfg.isar.bodyRotationMode` 再运行发波脚本。
+目标 JSON 只配置平动。在线 `awg -Waveform` 使用 `bench/matlab/bench_awg_tx.m` 中的 H1；离线 `awg-cache start -MicroMotionMode` 默认 H3。直接运行 MATLAB 发波脚本时可预置 `hilCfg.simCfg.isar.bodyRotationMode`。
 
 | 锥尖微动 | `bodyRotationMode` |
 |---|---|
 | H0 静止锥尖 | `'spin'`，若还要停止自旋，设 `spinFrequencyHz = 0` |
-| H1 纯进动（默认） | `'coneSpin'` |
+| H1 纯进动（在线默认） | `'coneSpin'` |
 | H2 纯摆动 | `'swingSpin'` |
-| H3 进动 + 摆动 | `'coneSwingSpin'` |
+| H3 进动 + 摆动（建库默认） | `'coneSwingSpin'` |
 
 在 `config/rv_isar_default_config.m` 第 123–128 行调整频率和角度，全部目标共用这些标量。默认 `spinFrequencyHz`、`precessionFrequencyHz`、`swingFrequencyHz` 均为 1 Hz，`precessionHalfAngleDeg` 为 10°，`swingAngleMinDeg`、`swingAngleMaxDeg` 分别为 −5°、+5°。
 

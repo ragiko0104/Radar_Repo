@@ -1,7 +1,7 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Position=0)][ValidateSet('help','init','preflight','boot','bias','arm','fft-scale','dds','dds-push','lo-eval','dryrun','rv-error','capture','ila','uxr','eval-single','eval-latency','awg','eval-md','run-preset')]
+    [Parameter(Position=0)][ValidateSet('help','init','preflight','boot','bias','arm','fft-scale','dds','dds-push','lo-eval','dryrun','rv-error','capture','ila','uxr','eval-single','eval-latency','awg','awg-cache','eval-md','run-preset')]
     [string]$Command = 'help',
     [Parameter(Position=1)][Alias('Action')][string]$SubCommand,
     [string]$Profile,
@@ -52,6 +52,9 @@ param(
     [switch]$CyclicSequence, [ValidateRange(0,10)][int]$OverlapFrames = 0,
     [double]$EpochSec = 0,
     [ValidateSet('zxt4','rcs10')][string]$TargetModel = 'zxt4',
+    [ValidateNotNullOrEmpty()][string]$LibraryDir, [ValidateNotNullOrEmpty()][string]$FromCacheDir,
+    [ValidateSet('spin','coneSpin','swingSpin','coneSwingSpin')][string]$MicroMotionMode = 'coneSwingSpin',
+    [ValidateRange(1,256)][int]$MaxThreads, [switch]$Foreground,
     [ValidateNotNullOrEmpty()][string]$Epochs, [switch]$ScheduleOnly, [switch]$Background,
     [ValidateRange(1,2147483647)][int]$BatchIndex = 1,
     [ValidateRange(1,2147483647)][int]$FramesPerBatch = 1,
@@ -180,6 +183,16 @@ zxt4 / rcs10 用 -EpochSec 指定单帧 RV 起始历元（秒，非负，默认 
 .\exp.ps1 awg -Waveform multiframe -TargetModel zxt4 -Epochs "0:0.2:2.0" -CyclicSequence -FramesPerBatch 3 -OverlapFrames 1 -ScheduleOnly
 循环分批支持 zxt4 和 rcs10，默认 sequence、3 帧、重叠 1 帧、上限 8000000000 点。可用 -PlaybackMode arb 连续播放单段。
 4 帧需显式指定 -FramesPerBatch 4 -MaxBatchSamples 8589934592。每批使用独立会话，-BatchIndex 可与 -ScheduleOnly 一起预览该批。
+.\exp.ps1 awg -FromCacheDir 目录 [-EpochSec 0.2] -Session $s
+.\exp.ps1 awg -FromCacheDir 目录 -CyclicSequence -BatchIndex 1 -Session $b1 [-Epochs "0:0.2:2"] [-ScheduleOnly]
+缓存单帧固定 ARB，循环默认取全库，可选子集和 -PlaybackMode sequence|arb。不可覆盖库内模型、目标或微动。
+@awg-cache 离线生成波形库，独立于采集会话；默认后台 BelowNormal、半数逻辑核，-Foreground 前台等待。
+.\exp.ps1 awg-cache start -LibraryDir 目录 -TargetModel zxt4 -MicroMotionMode coneSwingSpin -TargetsJson .\profiles\targets_h3_varvel10.json [-Epochs "0:0.2:2"] [-MaxThreads 8]
+rcs10 请另选目录。微动模式为 spin、coneSpin、swingSpin 或 coneSwingSpin（默认）。
+.\exp.ps1 awg-cache status -LibraryDir 目录
+.\exp.ps1 awg-cache logs -LibraryDir 目录 [-Stream stderr] [-Tail 30] [-Follow]
+.\exp.ps1 awg-cache stop -LibraryDir 目录
+停止时保留块断点；进程退出后原样重跑 start 接续。完成标志 AWG_CACHE_DONE。
 @eval-md MD_ZT 多历元评估，默认从计划匹配时间，-Epochs 可指定各 CPI 的 ISAR 时刻。
 默认 -TargetIds auto 按实测目标评估。可用 -TargetsJson 路径覆盖归档真值。
 -TipGateBounds "[]" 关闭距离门。-LoOffsetUs 显式传入本振偏移，默认使用帧清单。
@@ -217,7 +230,7 @@ selftest_hrrp、single_zxt4、single_rcs10、multiframe 用 -CalibrationJson 自
 普通采集预设支持 -Receiver、-NoIsarRender、-SavePng、-ViewerPhaseComp、-ComputeBackend。预设需保存 BIN，不支持 -NoSaveBin。
 #>
 if ($Command -eq 'help') {
-    foreach ($name in 'EpochSec','Stop','PlaybackMode','CyclicSequence','OverlapFrames','CompensateRvDelay') {
+    foreach ($name in 'EpochSec','Stop','PlaybackMode','CyclicSequence','OverlapFrames','CompensateRvDelay','LibraryDir','FromCacheDir','MicroMotionMode','MaxThreads','Foreground') {
         if ($PSBoundParameters.ContainsKey($name)) { throw "Invalid option -$name for help" }
     }
     $docs = ([IO.File]::ReadAllText($PSCommandPath,[Text.Encoding]::UTF8) -split '<#',2)[1].Split('#')[0]
@@ -964,6 +977,9 @@ $Command = $Command.ToLowerInvariant()
 $SubCommand = $SubCommand.ToLowerInvariant()
 if ($Command -eq 'capture') {
     if ($SubCommand -notin 'start','wait','stop','status','logs') { throw 'Use capture start|wait|stop|status|logs' }
+} elseif ($Command -eq 'awg-cache') {
+    if ($SubCommand -notin 'start','status','stop','logs') { throw 'Use awg-cache start|status|stop|logs' }
+    if (!$LibraryDir) { throw 'awg-cache requires -LibraryDir' }
 } elseif ($Command -eq 'bias') {
     if ($SubCommand -notin 'start','stop') { throw 'Use bias start|stop' }
 } elseif ($SubCommand) { throw "Unexpected action: $SubCommand" }
@@ -990,6 +1006,8 @@ $allowed = @{
     ila='Target Image TimeoutSec Immediate'; uxr='Channels Assess Waveform AllowWithoutRelay Process TargetsJson NoPlots'
     'eval-single'='BinIndex BinFile Waveform RcmcRadius PhaseComp NoPlots TargetsJson'
     awg='Waveform Background TargetsJson PlaybackMode'
+    'awg-cache start'='LibraryDir TargetModel MicroMotionMode TargetsJson TargetIndices Epochs MaxThreads Foreground'
+    'awg-cache status'='LibraryDir'; 'awg-cache stop'='LibraryDir'; 'awg-cache logs'='LibraryDir Tail Follow Stream'
     'eval-md'='Sessions BatchFrameSelection TrackGateM EpochStepSec TargetIds TipGateBounds TipGateOffset HrrpFrameIds Epochs RcmcRadius LoOffsetUs NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
     'run-preset'="Preset Tag ColdBoot SkipAwg NoEval RcmcRadius DelayUs WaitTimeoutSec Yes TargetIndices $receiverOptions $liveOptions"
 }
@@ -1002,6 +1020,14 @@ if ($Command -eq 'awg' -and $Waveform -eq 'multiframe') {
 if ($Waveform -eq 'rv_rf') {
     if ($Command -notin 'awg','uxr') { throw 'Use -Waveform rv_rf only with awg or uxr' }
     $allowed.awg += ' ApplyMicroMotion'
+}
+if ($FromCacheDir -and $Command -eq 'awg') {
+    $allowed.awg = 'FromCacheDir Background CyclicSequence'
+    if ($CyclicSequence) {
+        $allowed.awg += ' Epochs ScheduleOnly BatchIndex FramesPerBatch OverlapFrames MaxBatchSamples PlaybackMode'
+        $Waveform = 'multiframe'
+        $supportsEpochSec = $false
+    } else { $allowed.awg += ' EpochSec' }
 }
 if ($Stop) { $allowed.awg = 'Stop' }
 if ($CyclicPlayback) { $allowed['capture start'] += ' CompensateRvDelay' }
@@ -1043,8 +1069,9 @@ if ($Command -eq 'run-preset') {
         throw 'MaxCpiFrames must be positive for a preset'
     }
 }
-$key = if ($Command -eq 'capture') { "capture $SubCommand" } else { $Command }
+$key = if ($Command -in 'capture','awg-cache') { "$Command $SubCommand" } else { $Command }
 $valid = ('Command SubCommand Profile SessionRoot Session Mode DryRun Verbose Debug ErrorAction ' + $allowed[$key]) -split ' '
+if ($Command -eq 'awg-cache') { $valid = $valid | Where-Object { $_ -notin 'Session','Mode' } }
 foreach ($option in $PSBoundParameters.Keys) {
     if ($option -notin $valid) { throw "Invalid option -$option for $key" }
 }
@@ -1090,6 +1117,11 @@ if ($NoSaveBin -and $Receiver -ne 'viewer') { throw 'NoSaveBin requires -Receive
 if ($ShowGui -and $Receiver -ne 'viewer') { throw 'ShowGui requires -Receiver viewer' }
 if ($ShowGui -and $NoIsarRender) { throw 'ShowGui conflicts with NoIsarRender' }
 if ($TargetsJson -and $TargetIndices) { throw 'TargetsJson conflicts with TargetIndices' }
+if ($Command -eq 'awg-cache') {
+    . "$PSScriptRoot\lib\BenchAwgCache.ps1"
+    Invoke-AwgCache
+    return
+}
 if ($NoIsarRender -and $SavePng) { throw 'NoIsarRender conflicts with SavePng' }
 if ($Receiver -eq 'udp' -and ($NoIsarRender -or $SavePng -or $PSBoundParameters.ContainsKey('ViewerPhaseComp') -or
     $PSBoundParameters.ContainsKey('ComputeBackend') -or ($key -eq 'capture start' -and $MaxCpiFrames))) {
@@ -1187,7 +1219,7 @@ if ($standaloneFft) {
         if (!$Mode) { $Mode = $meta.mode }
         if ($Mode -ne $meta.mode) { throw 'Mode conflicts with session. Use init for a new mode.' }
     }
-    if (($key -eq 'awg' -and !$Stop) -or $key -in 'dryrun','rv-error','capture start','eval-single','eval-md','dds-push','lo-eval' -or
+    if (($key -eq 'awg' -and !$Stop -and !$FromCacheDir) -or $key -in 'dryrun','rv-error','capture start','eval-single','eval-md','dds-push','lo-eval' -or
         ($key -eq 'uxr' -and ($Process -ne 'none' -or $TargetsJson)) -or ($key -eq 'capture wait' -and $WithUxr)) {
         $archived = "$Session\targets_truth.json"
         if ($TargetsJson) { $TargetsJson = Get-BenchPath $TargetsJson }
@@ -1351,20 +1383,26 @@ switch ($Command) {
             break
         }
         $options = @{waveform=$Waveform.ToLowerInvariant(); ipAddress=$p.AwgIp}
+        if ($FromCacheDir) {
+            $options = @{fromCacheDir=(Get-BenchPath $FromCacheDir); ipAddress=$p.AwgIp}
+            if (!$DryRun -and ![IO.File]::Exists("$($options.fromCacheDir)\waveform_library.json")) { throw 'Missing waveform_library.json' }
+        }
         if ($CyclicSequence -or $PSBoundParameters.ContainsKey('PlaybackMode')) {
             $options.playbackMode = $PlaybackMode.ToLowerInvariant()
         }
         if ($supportsEpochSec) { $options.epochSec = $EpochSec }
         if ($Waveform -eq 'rv_rf') { $options.applyMicroMotion = [bool]$ApplyMicroMotion }
         if ($Waveform -eq 'multiframe') {
-            if (!$Epochs) { $Epochs = '0:0.2:2.0' }
-            $times = @(ConvertTo-BenchEpochs $Epochs -Multi)
+            if (!$Epochs -and !$FromCacheDir) { $Epochs = '0:0.2:2.0' }
+            $times = @()
+            if ($Epochs) { $times = @(ConvertTo-BenchEpochs $Epochs -Multi) }
             if (!$CyclicSequence -and $ScheduleOnly -and $PSBoundParameters.ContainsKey('BatchIndex')) { throw 'Use ScheduleOnly or BatchIndex' }
             if ($MaxBatchSamples -lt 1 -or $MaxBatchSamples -gt 9007199254740992 -or
                 [math]::Floor($MaxBatchSamples) -ne $MaxBatchSamples) { throw 'Invalid MaxBatchSamples' }
             $capacity = [math]::Floor($MaxBatchSamples/$fullFrameSamples)
             if ($CyclicSequence) {
-                if ($times.Count -lt 3 -or $FramesPerBatch -lt 3) { throw 'CyclicSequence needs at least 3 Epochs and FramesPerBatch >= 3' }
+                if (($Epochs -and $times.Count -lt 3) -or $FramesPerBatch -lt 3) { throw 'CyclicSequence needs at least 3 Epochs and FramesPerBatch >= 3' }
+                if ($FromCacheDir -and ($FramesPerBatch -gt 4 -or ($Epochs -and $times[0] -lt 0))) { throw 'Cache needs 3-4 frames and nonnegative Epochs' }
                 if ($OverlapFrames -ge $FramesPerBatch) { throw 'OverlapFrames must be less than FramesPerBatch' }
                 if ($FramesPerBatch -gt $capacity) { throw "FramesPerBatch exceeds MaxBatchSamples capacity ($capacity frames)" }
                 $stride = $FramesPerBatch - $OverlapFrames
@@ -1380,8 +1418,10 @@ switch ($Command) {
                 $perBatch = [math]::Min([double]$FramesPerBatch,$capacity)
                 $batchCount = [math]::Ceiling($times.Count/$perBatch)
             }
-            if ($BatchIndex -gt $batchCount) { throw 'BatchIndex exceeds batch count' }
-            $options += @{targetModel=$TargetModel.ToLowerInvariant(); frameEpochsSec=$times; scheduleOnly=[bool]$ScheduleOnly
+            if ($Epochs -and $BatchIndex -gt $batchCount) { throw 'BatchIndex exceeds batch count' }
+            if (!$FromCacheDir) { $options.targetModel = $TargetModel.ToLowerInvariant() }
+            if ($Epochs) { $options.frameEpochsSec = $times }
+            $options += @{scheduleOnly=[bool]$ScheduleOnly
                 batchIndex=$BatchIndex; framesPerBatch=$FramesPerBatch; firstFrameId=$FirstFrameId; maxBatchSamplesAwg=$MaxBatchSamples}
         }
         Invoke-MatlabEntry bench_awg_tx $options

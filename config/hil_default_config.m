@@ -7,6 +7,7 @@ function hilCfg = hil_default_config(overrides)
 %
 % 输入参数：
 %   overrides - 可选 1×1 struct，任意层的局部覆盖，默认 []。
+%               dso.singleChannelOnly 默认 false，接受逻辑标量或数值 0、1。
 %
 % 输出参数：
 %   hilCfg - 1×1 struct，含 simCfg、tx、awg、dso 和 rx。频率单位 Hz，
@@ -32,7 +33,7 @@ hilCfg.awg = struct('ipAddress', "169.254.213.173", 'visaAddress', "", ...
     'ch4MarkerType', "pri_sync", 'markerPulseWidthSec', 1e-6, ...
     'amplitudeVpp', [0.5 0.5 0.5], 'offsetV', [0 0 0], 'useMock', false);
 hilCfg.dso = struct('ipAddress', "169.254.0.10", 'visaAddress', "", ...
-    'interface', "inst0", 'channel', 1, 'sampleRateHz', 1e9, ...
+    'interface', "inst0", 'channel', 1, 'singleChannelOnly', false, 'sampleRateHz', 1e9, ...
     'captureDurationSec', [], 'timebasePositionSec', [], 'triggerSource', "EXT", ...
     'triggerLevelV', 0.2, 'triggerSlope', "POS", 'readChunkSamples', 4e6, ...
     'timeoutSec', 60, 'useMock', false, 'waveformFormat', "WORD");
@@ -85,6 +86,8 @@ validateattributes(awg.markerPulseWidthSec, {'double'}, {'scalar','real','finite
 validateattributes(awg.amplitudeVpp, {'double'}, {'vector','numel',3,'real','finite','positive'});
 validateattributes(awg.offsetV, {'double'}, {'vector','numel',3,'real','finite'});
 mustBeMember(hilCfg.dso.interface, ["inst0","hislip0"]);
+validateattributes(hilCfg.dso.singleChannelOnly, {'logical','numeric'}, {'scalar','binary'});
+hilCfg.dso.singleChannelOnly = logical(hilCfg.dso.singleChannelOnly);
 mustBeMember(hilCfg.dso.sampleRateHz, [200e6 1e9 40e9 50e9 64e9 80e9 128e9 160e9]);
 if ~isempty(hilCfg.dso.timebasePositionSec)
     validateattributes(hilCfg.dso.timebasePositionSec,{'numeric'},{'scalar','real','finite'});

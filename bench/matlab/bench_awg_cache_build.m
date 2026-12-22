@@ -1,0 +1,320 @@
+function library = bench_awg_cache_build(cfg)
+%BENCH_AWG_CACHE_BUILD 离线生成按历元分帧、可逐块接续的双标记波形库。
+%
+% 功能说明：
+%   只扫描第一帧，固定全库归一化除数。每块小端 int16 关闭文件后再
+%   原子提交断点；重启核对库配置和断点，丢弃未提交尾部。不连接仪器。
+%
+% 输入参数：
+%   cfg - UTF-8 JSON 文件路径或 1×1 struct。必填 libraryDir。targetModel
+%         默认 zxt4，可选 rcs10；bodyRotationMode 默认 coneSwingSpin，也可
+%         为 spin、coneSpin、swingSpin。frameEpochsSec 为严格递增非负秒向量
+%         （默认 0:0.2:2）。targetsJson、targetIndices、customTargets 任选
+%         一种，默认全部目标。headroomScale 默认 1.20，fixedPeakScale 默认
+%         []，非空时直接指定正有限除数。maxThreads 默认 []（不限制），
+%         正整数时仅在本次生成期间生效。useMock 默认 false，true 时 Na=1。
+%
+% 输出参数：
+%   library - 标量 struct，含配置、peakScale、frameBytes（字节）、各帧
+%             文件名、历元（s）、状态、峰值和削波点数。
+
+if ~isstruct(cfg)
+    mustBeTextScalar(cfg);
+    cfg = jsondecode(fileread(cfg,'Encoding','UTF-8'));
+end
+validateattributes(cfg,{'struct'},{'scalar'});
+defaults = struct('libraryDir',"",'targetModel',"zxt4",'bodyRotationMode',"coneSwingSpin", ...
+    'frameEpochsSec',0:0.2:2,'targetsJson',"",'targetIndices',[],'customTargets',[], ...
+    'headroomScale',1.20,'fixedPeakScale',[],'maxThreads',[],'useMock',false);
+extra = setdiff(fieldnames(cfg),fieldnames(defaults));
+assert(isempty(extra),'bench:CacheConfig','未知配置字段：%s',strjoin(extra,', '));
+for name = string(fieldnames(defaults)).'
+    if ~isfield(cfg,name), cfg.(name) = defaults.(name); end
+end
+mustBeTextScalar(cfg.libraryDir);
+folder = string(cfg.libraryDir);
+mustBeNonzeroLengthText(strip(folder));
+mustBeTextScalar(cfg.targetModel);
+mustBeTextScalar(cfg.bodyRotationMode);
+model = string(cfg.targetModel);
+motion = string(cfg.bodyRotationMode);
+mustBeMember(model,["zxt4","rcs10"]);
+mustBeMember(motion,["spin","coneSpin","swingSpin","coneSwingSpin"]);
+validateattributes(cfg.frameEpochsSec,{'numeric'},{'real','finite','vector','nonempty','nonnegative','increasing'});
+epochs = double(cfg.frameEpochsSec(:));
+validateattributes(cfg.useMock,{'logical'},{'scalar'});
+validateattributes(cfg.headroomScale,{'numeric'},{'real','finite','scalar','positive'});
+if ~isempty(cfg.fixedPeakScale)
+    validateattributes(cfg.fixedPeakScale,{'numeric'},{'real','finite','scalar','positive'});
+end
+if ~isempty(cfg.maxThreads)
+    validateattributes(cfg.maxThreads,{'numeric'},{'real','finite','scalar','positive','integer'});
+    previousThreads = maxNumCompThreads(cfg.maxThreads);
+    threadGuard = onCleanup(@() maxNumCompThreads(previousThreads));
+end
+[sim,summary] = bench_apply_targets_config(rv_isar_default_config(),cfg);
+sim.switches.runMode = "both";
+sim.isar.bodyRotationMode = motion;
+if model=="rcs10"
+    sim.scatterer.modelTypes = "rcs_cone";
+    sim.scatterer.overrides.initialAttitudeYprRad = [-3*pi/4,pi/2,0];
+end
+if cfg.useMock, sim.isar.Na = 1; end
+hilCfg = hil_default_config(struct('simCfg',sim,'tx',struct('waveformType',"composite_rf", ...
+    'frameEpochsSec',epochs(1),'normalizationMode',"exactScan"), ...
+    'awg',struct('markerMode',"ch3_ch4",'ch3MarkerType',"frame_sync",'ch4MarkerType',"frame_sync")));
+scene = rv_isar_build_scene(hilCfg.simCfg);
+plan = hil_plan_waveforms(scene,hilCfg);
+frameBytes = 2*plan.totalSamplesAwg;
+assert(cfg.useMock || frameBytes==4249600000,'bench:CacheSize','完整帧应为 4249600000 字节。');
+if ~isfolder(folder), mkdir(folder); end
+[found,attributes] = fileattrib(folder);
+assert(found && isscalar(attributes),'bench:CacheDirectory','无法确定库目录：%s',folder);
+folder = string(attributes.Name);
+lockFile = java.io.RandomAccessFile(char(fullfile(folder,'.cache.lock')),'rw');
+lockGuard = onCleanup(@() lockFile.close());
+lock = lockFile.getChannel().tryLock();
+assert(~isempty(lock),'bench:CacheBusy','波形库正在写入：%s',folder);
+manifestPath = fullfile(folder,'waveform_library.json');
+progressPath = fullfile(folder,'progress.json');
+stopPath = fullfile(folder,'.cache.stop');
+header = struct('formatVersion',1,'targetModel',model,'bodyRotationMode',motion, ...
+    'frameEpochsSec',epochs,'targetCount',summary.targetCount,'targets',summary.targets, ...
+    'markerMode',hilCfg.awg.markerMode,'ch3MarkerType',hilCfg.awg.ch3MarkerType, ...
+    'ch4MarkerType',hilCfg.awg.ch4MarkerType,'markerPulseWidthSec',hilCfg.awg.markerPulseWidthSec, ...
+    'fsAwgHz',plan.fsAwgHz,'frameSamplesAwg',plan.totalSamplesAwg,'frameBytes',frameBytes, ...
+    'isarDelaySec',plan.frames.isarOffsetSamples(1)/plan.fsAwgHz,'chunkSamples',plan.chunkSamples, ...
+    'totalChunks',plan.numChunks,'useMock',cfg.useMock,'headroomScale',double(cfg.headroomScale), ...
+    'fixedPeakScale',double(cfg.fixedPeakScale));
+library = open_library(folder,manifestPath,header);
+timer = tic;
+written = 0;
+progress = struct('state',"running",'targetModel',model,'bodyRotationMode',motion, ...
+    'totalFrames',numel(epochs),'completedFrames',0,'currentFrameIndex',1, ...
+    'currentEpochSec',epochs(1),'currentChunk',0,'totalChunks',plan.numChunks, ...
+    'overallPct',0,'elapsedSec',0,'avgSecPerChunk',0,'etaSec',[],'updatedAtUtc',"",'pid',feature('getpid'));
+try
+    for index = 1:numel(epochs)
+        frame = library.frames(index);
+        binPath = fullfile(folder,string(frame.fileName));
+        partPath = binPath+".part";
+        statePath = fullfile(folder,replace(string(frame.fileName),".bin",".state.json"));
+        progress.currentFrameIndex = index;
+        progress.currentEpochSec = epochs(index);
+        progress.currentChunk = 0;
+        if isfile(binPath)
+            assert(~isfile(partPath) && file_bytes(binPath)==frameBytes && ...
+                frame.completedChunks==plan.numChunks && frame.bytesWritten==frameBytes && ...
+                isequal(frame.peakScale,library.peakScale) && ~isempty(library.peakScale), ...
+                'bench:CacheSize','完整帧与清单不符：%s',binPath);
+        else
+            check_stop(stopPath);
+            hilCfg.tx.frameEpochsSec = epochs(index);
+            if isempty(library.peakScale)
+                assert(index==1 && ~isfile(partPath) && ~isfile(statePath),'bench:CacheScale','缺少全库缩放。');
+                publish_progress(progressPath,progress,library,timer,written);
+                fprintf('AWG cache exactScan: %s\n',binPath);
+                library.peakScale = first_peak(scene,hilCfg,stopPath)*double(cfg.headroomScale);
+                validateattributes(library.peakScale,{'double'},{'real','finite','scalar','positive'});
+                publish_json(manifestPath,library);
+                progress.scanSec = toc(timer);
+            end
+            frame = resume_frame(frame,partPath,statePath,library);
+            library.frames(index) = frame;
+            progress.currentChunk = frame.completedChunks;
+            publish_json(manifestPath,library);
+            publish_progress(progressPath,progress,library,timer,written);
+            check_stop(stopPath);
+            if frame.completedChunks<plan.numChunks
+                stream = hil_stream_composite_rf(scene,hilCfg,struct('fixedPeakScale',library.peakScale));
+            end
+            for chunk = frame.completedChunks+1:plan.numChunks
+                check_stop(stopPath);
+                frame = append_chunk(partPath,frame,stream,chunk,hilCfg);
+                publish_json(statePath,frame);
+                library.frames(index) = frame;
+                publish_json(manifestPath,library);
+                written = written+1;
+                progress.currentChunk = chunk;
+                publish_progress(progressPath,progress,library,timer,written);
+                fprintf('AWG cache frame %d/%d chunk %d/%d bytes=%d clipped=%d\n', ...
+                    index,numel(epochs),chunk,plan.numChunks,frame.bytesWritten,frame.clippedSamples);
+            end
+            assert(frame.bytesWritten==frameBytes && file_bytes(partPath)==frameBytes, ...
+                'bench:CacheSize','帧长度校验失败：%s',partPath);
+            atomic_move(partPath,binPath);
+        end
+        frame.status = 'completed';
+        library.frames(index) = frame;
+        progress.currentChunk = plan.numChunks;
+        publish_json(manifestPath,library);
+        if isfile(statePath), delete(statePath); end
+        publish_progress(progressPath,progress,library,timer,written);
+    end
+    progress.state = "completed";
+    publish_progress(progressPath,progress,library,timer,written);
+catch cause
+    progress.state = "failed";
+    progress.message = cause.message;
+    publish_progress(progressPath,progress,library,timer,written);
+    rethrow(cause);
+end
+fprintf('AWG_CACHE_DONE %s\n',folder);
+end
+
+function peak = first_peak(scene,hilCfg,stopPath)
+%FIRST_PEAK 扫描首帧并释放扫描阶段的缓存。
+% 功能说明：去掉流的默认余量，返回首帧未归一化峰值。
+% 输入参数：scene、hilCfg 为标量场景与 HIL 配置，stopPath 为停止标记路径。
+% 输出参数：peak 为正有限 double 标量，原始波形幅度。
+scan = hil_stream_composite_rf(scene,hilCfg,struct('scanProgressFcn',@() check_stop(stopPath)));
+peak = scan.peakScale/hilCfg.tx.peakHeadroom;
+end
+
+function library = open_library(folder,manifestPath,header)
+%OPEN_LIBRARY 初始化清单或严格核对原库身份。
+% 功能说明：以 JSON 往返后的字段比较，未通过校验前不改写原库。
+% 输入参数：folder、manifestPath 为目录和文件路径，header 为标量库配置。
+% 输出参数：library 为标量清单结构，frames 为逐历元结构数组。
+names = compose("frame_%04d_%.4fs.bin",(1:numel(header.frameEpochsSec)).',header.frameEpochsSec);
+names = regexprep(names,'\.(\d{4})s\.bin$','p$1s.bin');
+if isfile(manifestPath)
+    library = jsondecode(fileread(manifestPath,'Encoding','UTF-8'));
+    expected = jsondecode(jsonencode(header));
+    for name = string(fieldnames(expected)).'
+        assert(isfield(library,name) && isequaln(library.(name),expected.(name)), ...
+            'bench:CacheMismatch','已有波形库的 %s 不一致，请改用新目录。',name);
+    end
+    assert(numel(library.frames)==numel(names) && isequal(string({library.frames.fileName}).',names) && ...
+        isequal([library.frames.epochSec].',expected.frameEpochsSec),'bench:CacheMismatch','帧索引与历元不符。');
+    if ~isempty(library.peakScale)
+        validateattributes(library.peakScale,{'double'},{'scalar','positive','finite'});
+    end
+    assert(isempty(header.fixedPeakScale) || isequal(library.peakScale,header.fixedPeakScale), ...
+        'bench:CacheMismatch','固定缩放与原库不一致。');
+    return
+end
+assert(isempty(dir(fullfile(folder,'frame_*.bin*'))) && isempty(dir(fullfile(folder,'frame_*.state.json'))), ...
+    'bench:CacheMismatch','存在无清单的波形或断点，请改用新目录。');
+library = header;
+library.peakScale = header.fixedPeakScale;
+library.frames = struct('epochSec',num2cell(header.frameEpochsSec),'fileName',cellstr(names), ...
+    'status','pending','completedChunks',0,'bytesWritten',0,'maxAbsRaw',0,'clippedSamples',0,'peakScale',[]);
+publish_json(manifestPath,library);
+end
+
+function frame = resume_frame(frame,partPath,statePath,library)
+%RESUME_FRAME 校验断点并截断未提交尾部。
+% 功能说明：块状态先于清单提交，因此仅以状态文件决定接续位置。
+% 输入参数：frame、library 为帧与清单标量结构，partPath、statePath 为文件路径。
+% 输出参数：frame 为更新后的帧结构，bytesWritten 为已提交字节数。
+frame.status = 'running';
+frame.peakScale = library.peakScale;
+if ~isfile(statePath)
+    assert(~isfile(partPath) && frame.completedChunks==0 && frame.bytesWritten==0, ...
+        'bench:CacheState','缺少断点或数据：%s',partPath);
+    publish_json(statePath,frame);
+    return
+end
+state = jsondecode(fileread(statePath,'Encoding','UTF-8'));
+validateattributes(state.completedChunks,{'double'},{'scalar','integer','>=',0,'<=',library.totalChunks});
+validateattributes(state.maxAbsRaw,{'double'},{'scalar','finite','nonnegative'});
+expected = min(library.frameBytes,2*state.completedChunks*library.chunkSamples);
+validateattributes(state.clippedSamples,{'double'},{'scalar','integer','>=',0,'<=',expected/2});
+assert(isequal(state.peakScale,library.peakScale) && isequal(state.bytesWritten,expected) && ...
+    (~isfield(state,'fileName') || strcmp(state.fileName,frame.fileName)) && ...
+    (~isfield(state,'epochSec') || state.epochSec==frame.epochSec) && ...
+    (expected==0 || isfile(partPath)) && file_bytes(partPath)>=expected, ...
+    'bench:CacheState','断点与波形不符：%s',partPath);
+if file_bytes(partPath)>expected
+    file = java.io.RandomAccessFile(char(partPath),'rw');
+    guard = onCleanup(@() file.close());
+    file.setLength(expected);
+end
+for name = ["completedChunks","bytesWritten","maxAbsRaw","clippedSamples"]
+    frame.(name) = state.(name);
+end
+end
+
+function frame = append_chunk(partPath,frame,stream,chunk,hilCfg)
+%APPEND_CHUNK 打包一块并关闭文件后确认写入长度。
+% 功能说明：按全帧绝对偏移生成标记，统计量化前峰值和超满幅点数。
+% 输入参数：partPath 为临时文件路径，frame、stream、hilCfg 为标量结构，chunk 为一基块号。
+% 输出参数：frame 为本块写入后的标量断点结构。
+[analog,offset,count] = stream.getChunk(chunk);
+assert(offset*2==frame.bytesWritten && numel(analog)==count,'bench:CacheOffset','波形块不连续。');
+packed = hil_build_marker_chunk(analog,offset,stream.plan,hilCfg);
+frame.maxAbsRaw = max(frame.maxAbsRaw,max(abs(analog))*frame.peakScale);
+frame.clippedSamples = frame.clippedSamples+nnz(abs(analog)>1);
+frame.completedChunks = chunk;
+frame.bytesWritten = 2*(offset+count);
+[fid,msg] = fopen(partPath,'ab','ieee-le');
+assert(fid>=0,'bench:CacheWrite','%s',msg);
+try
+    written = fwrite(fid,packed,'int16');
+catch cause
+    fclose(fid);
+    rethrow(cause);
+end
+assert(fclose(fid)==0 && written==count && file_bytes(partPath)==frame.bytesWritten, ...
+    'bench:CacheWrite','块写入失败，请检查可用空间：%s',partPath);
+end
+
+function count = file_bytes(path)
+%FILE_BYTES 查询文件的实际长度。
+% 功能说明：以长整数读取大文件长度，不存在时返回零。
+% 输入参数：path 为标量文件路径。
+% 输出参数：count 为非负 double 标量（字节）。
+count = double(java.io.File(char(path)).length());
+end
+
+function check_stop(path)
+%CHECK_STOP 在扫描及写盘块边界响应协作停止请求。
+% 功能说明：抛出可接续错误，保留已提交块。
+% 输入参数：path 为停止标记路径。
+% 输出参数：无。
+assert(~isfile(path),'bench:CacheStopped','已请求停止，保留断点。');
+end
+
+function publish_progress(path,progress,library,timer,written)
+%PUBLISH_PROGRESS 更新全库进度和本次运行的剩余耗时估计。
+% 功能说明：跳过的块计入完成率，但不参与本次写入速率估算。
+% 输入参数：path 为路径，progress、library 为标量结构，timer 为计时器，written 为新写块数。
+% 输出参数：无。
+progress.completedFrames = nnz(strcmp({library.frames.status},'completed'));
+done = sum([library.frames.completedChunks]);
+total = progress.totalFrames*progress.totalChunks;
+progress.overallPct = 100*done/total;
+progress.elapsedSec = toc(timer);
+if written>0
+    elapsed = progress.elapsedSec;
+    if isfield(progress,'scanSec'), elapsed = elapsed-progress.scanSec; end
+    progress.avgSecPerChunk = elapsed/written;
+    progress.etaSec = (total-done)*progress.avgSecPerChunk;
+elseif done==total
+    progress.etaSec = 0;
+end
+progress.updatedAtUtc = string(datetime('now','TimeZone','UTC','Format',"yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"));
+publish_json(path,progress);
+end
+
+function publish_json(path,value)
+%PUBLISH_JSON 在同一目录完整写入 UTF-8 文件后发布。
+% 功能说明：临时文件由库写锁保护，读者只能看到完整版本。
+% 输入参数：path 为标量路径，value 为标量结构。
+% 输出参数：无。
+temporary = path+".tmp";
+writelines(string(jsonencode(value)),temporary,'Encoding','UTF-8');
+atomic_move(temporary,path);
+end
+
+function atomic_move(source,destination)
+%ATOMIC_MOVE 原子发布库内文件。
+% 功能说明：不支持原子重命名时直接报错，不退化为复制再删除。
+% 输入参数：source、destination 为同目录文件路径标量。
+% 输出参数：无。
+options = javaArray('java.nio.file.CopyOption',2);
+options(1) = java.nio.file.StandardCopyOption.ATOMIC_MOVE;
+options(2) = java.nio.file.StandardCopyOption.REPLACE_EXISTING;
+java.nio.file.Files.move(java.io.File(char(source)).toPath(),java.io.File(char(destination)).toPath(),options);
+end

@@ -15,7 +15,9 @@ function stream = hil_stream_isar_rf(scene, hilCfg, options)
 %   options - 可选 1×1 struct。priorMotion 为距离 (m)、径向速度 (m/s)
 %             先验，默认 []。sceneOptions 透传给 isarpath_build_scene，
 %             默认空结构。targetAmplitude 为目标数×Na 或目标数×1 的
-%             相干幅度（无量纲），默认全 1。
+%             相干幅度（无量纲），默认全 1。fixedPeakScale 默认 []，传正有限
+%             标量时直接用作归一化除数，不扫描峰值。scanProgressFcn 默认 []，
+%             非空时在每个扫描块前调用无参函数，可用于检查取消请求。
 %
 % 输出参数：
 %   stream - 1×1 struct，含 plan、isarScene、peakScale、numChunks。
@@ -28,6 +30,9 @@ if nargin < 3 || isempty(options)
     options = struct();
 end
 validateattributes(options, {'struct'}, {'scalar'});
+if isfield(options,'fixedPeakScale') && ~isempty(options.fixedPeakScale)
+    validateattributes(options.fixedPeakScale,{'numeric'},{'scalar','real','finite','positive'});
+end
 % RV 和复合入口只传扫频参数，共用下方的调度和分块合成器。
 if isfield(scene, 'lfmSequence')
     stream = build_rf_stream(scene.lfmSequence, hilCfg.tx, options);
@@ -223,8 +228,27 @@ for j = 1:nChirps
     end
 end
 
+if isfield(options,'fixedPeakScale') && ~isempty(options.fixedPeakScale)
+    scale = double(options.fixedPeakScale);
+else
+    scale = scan_scale(blocks,rf,tx,exactScan,scanLength,options);
+end
+stream = struct('plan', plan, 'peakScale', scale, 'numChunks', plan.numChunks, ...
+    'getChunk', @(k) read_chunk(k, rf, blocks, tx.rfInterpSampleRateHz, scale));
+if any(isRcs), stream.getRcsCacheStats = getRcsCacheStats; end
+end
+
+function scale = scan_scale(blocks,rf,tx,exactScan,scanLength,options)
+%SCAN_SCALE 扫描有效窗并应用归一化余量。
+% 功能说明：按配置选择精确扫描或相干上界估计。
+% 输入参数：blocks 为逐块窗元胞，rf、tx、options 为标量配置结构，
+%   exactScan 为逻辑标量，scanLength 为每次渲染的最大采样点数。
+% 输出参数：scale 为正有限 double 标量，归一化除数。
 peak = 0;
 for k = 1:numel(blocks)
+    if isfield(options,'scanProgressFcn') && ~isempty(options.scanProgressFcn)
+        options.scanProgressFcn();
+    end
     windows = sample_windows(blocks{k}, rf, tx.rfInterpSampleRateHz);
     if isempty(windows), continue, end
     first = [windows.first].';
@@ -256,9 +280,6 @@ if scale == 0, scale = 1; end
 if exactScan
     fprintf('RF exactScan complete: %d chunks, peak=%.6g, scale=%.6g\n',numel(blocks),peak,scale);
 end
-stream = struct('plan', plan, 'peakScale', scale, 'numChunks', plan.numChunks, ...
-    'getChunk', @(k) read_chunk(k, rf, blocks, tx.rfInterpSampleRateHz, scale));
-if any(isRcs), stream.getRcsCacheStats = getRcsCacheStats; end
 end
 
 function rf = expand_sequence(rf)

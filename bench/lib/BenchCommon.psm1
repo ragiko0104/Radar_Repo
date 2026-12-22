@@ -329,7 +329,7 @@ function Get-BenchRelayArguments {
 
 function Get-BenchMatlabArguments {
     param([hashtable]$Profile, [string]$Session,
-          [ValidateSet('bench_config_dds','bench_uxr_capture','bench_eval_single_frame','bench_awg_tx','bench_eval_md_zt','bench_lo_eval','hil_hrrp_udp_eval')][string]$Entry,
+          [ValidateSet('bench_config_dds','bench_uxr_capture','bench_eval_single_frame','bench_awg_tx','bench_awg_cache_build','bench_eval_md_zt','bench_lo_eval','hil_hrrp_udp_eval')][string]$Entry,
           [hashtable]$Config, [switch]$DryRun)
     $paths = @([IO.Path]::GetFullPath("$PSScriptRoot\..\matlab"))
     $batch = ''
@@ -360,7 +360,7 @@ function Get-BenchMatlabArguments {
         if ($Entry -eq 'bench_eval_single_frame') { $paths += "$($Profile.FpgaRoot)\repo\script" }
     }
     $names = @{bench_config_dds='dds'; bench_uxr_capture='uxr'; bench_eval_single_frame='eval-single'
-               bench_awg_tx='awg'; bench_eval_md_zt='eval-md'; bench_lo_eval='lo-eval'}
+               bench_awg_tx='awg'; bench_awg_cache_build='awg-cache'; bench_eval_md_zt='eval-md'; bench_lo_eval='lo-eval'}
     $suffix = $names[$Entry] + '_' + (Get-Date -Format yyyyMMdd_HHmmssfff) + '_' + [guid]::NewGuid().ToString('N').Substring(0,8)
     $path = "$Session\logs\matlab_cfg_$suffix.json"
     if ($Entry -in 'bench_config_dds','bench_awg_tx') { $Config.resultJsonPath = "$Session\logs\result_$suffix.json" }

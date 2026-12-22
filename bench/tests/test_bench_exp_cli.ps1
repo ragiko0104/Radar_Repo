@@ -486,6 +486,89 @@ function Test-CaptureWaitOffline {
     }
 }
 
+function Test-AwgCacheOffline {
+    $folder = "$root\H3 cache"
+    $targets = "$bench\profiles\targets_h3_varvel10.json"
+    $truth = Resolve-BenchTargetsConfig -TargetsJson $targets
+    Assert-Result (($truth.targets.v_radial_mps -join ',') -eq '3468,3506,3544,3581,3619,3657,3695,3732,3770,3808') 'H3 target speeds'
+    Assert-Preview help awg-cache @{} @('awg-cache start','awg-cache status','awg-cache logs','awg-cache stop','-Foreground','-MaxThreads')
+    Assert-Preview help awg @{} @('-FromCacheDir','-CyclicSequence')
+    Assert-Preview awg-cache start @{LibraryDir=$folder; MicroMotionMode='coneSwingSpin'; MaxThreads=8; TargetsJson=$targets} @(
+        'bench_awg_cache_build','"bodyRotationMode":"coneSwingSpin"','"targetModel":"zxt4"','"libraryDir"','"maxThreads":8',
+        'targets_h3_varvel10.json','Background BelowNormal','cache_job.json','cache_build_','.stdout.log','.stderr.log','-wait -batch'
+    ) @('session_preview','"sessionDir"','"mode"','"resultJsonPath"','192.168.1.3','UDP port')
+    Assert-Preview awg-cache start @{LibraryDir=$folder; TargetModel='rcs10'; Epochs='0:0.2:0.4'} @(
+        '"targetModel":"rcs10"','"maxThreads":','"frameEpochsSec":[0,0.2,0.4]')
+    Assert-Preview awg-cache start @{LibraryDir=$folder; Foreground=$true; TargetIndices='1,3'; MicroMotionMode='swingSpin'} @(
+        'Foreground','"bodyRotationMode":"swingSpin"','"targetIndices":[1,3]') @('BelowNormal','"maxThreads"')
+    Assert-Preview awg-cache logs @{LibraryDir=$folder; Tail=30; Follow=$true; Stream='stderr'} @('Tail=30','Follow=True','Stream=stderr')
+    Assert-Preview awg-cache stop @{LibraryDir=$folder} @('resume','.bin.part','.state.json')
+    Assert-Preview awg-cache status @{LibraryDir=$folder} @('process=unmanaged','progress.json','bytes=0')
+    Assert-Rejected { & $cli awg-cache start -DryRun } 'LibraryDir'
+    Assert-Rejected { & $cli awg-cache build -LibraryDir $folder -DryRun } 'Use awg-cache'
+    Assert-Rejected { & $cli awg-cache start -LibraryDir $folder -MaxThreads 257 -DryRun } 'MaxThreads'
+    Assert-Rejected { & $cli awg-cache start -LibraryDir $folder -Epochs '0,0' -DryRun } 'increase strictly'
+    Assert-Rejected { & $cli awg-cache start -LibraryDir $folder -Epochs '-0.2,0' -DryRun } 'nonnegative'
+    Assert-Rejected { & $cli awg-cache start -LibraryDir $folder -TargetsJson $targets -TargetIndices 1 -DryRun } 'conflicts'
+    Assert-Rejected { & $cli awg-cache start -LibraryDir $folder -Background -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli awg-cache status -LibraryDir $folder -Session $root -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli awg-cache stop -LibraryDir $folder -MaxThreads 8 -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli awg-cache logs -LibraryDir $folder -MicroMotionMode spin -DryRun } 'Invalid option'
+    Assert-Preview awg '' @{FromCacheDir=$folder} @('bench_awg_tx','"fromCacheDir"','"epochSec":0') @('"targetsJson"','"waveform"')
+    Assert-Preview awg '' @{FromCacheDir=$folder; EpochSec=0.2} @('"epochSec":0.2','"fromCacheDir"')
+    $cycle = @{FromCacheDir=$folder; CyclicSequence=$true}
+    Assert-Preview awg '' ($cycle + @{BatchIndex=2; ScheduleOnly=$true}) @('"batchIndex":2','"framesPerBatch":3','"overlapFrames":1',
+        '"playbackMode":"sequence"','"scheduleOnly":true','"cyclicSequence":true') @('"targetModel"','"epochSec"','"frameEpochsSec"')
+    Assert-Preview awg '' ($cycle + @{PlaybackMode='arb'; FramesPerBatch=4; MaxBatchSamples=8589934592L; Epochs='0:0.2:0.6'}) @(
+        '"playbackMode":"arb"','"frameEpochsSec":[0,0.2,0.4,0.6]','"framesPerBatch":4')
+    Assert-Rejected { & $cli awg @cycle -FramesPerBatch 4 -DryRun } 'capacity'
+    Assert-Rejected { & $cli awg @cycle -EpochSec 0.2 -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli awg @cycle -TargetModel rcs10 -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli awg -FromCacheDir $folder -TargetsJson $targets -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli awg -FromCacheDir $folder -Waveform rcs10 -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli awg -FromCacheDir $folder -ScheduleOnly -DryRun } 'Invalid option'
+    Assert-Rejected { & $cli awg -FromCacheDir $folder -Stop -DryRun } 'Invalid option'
+    Assert-Result (![IO.Directory]::Exists($folder)) 'cache previews are read-only'
+    [void][IO.Directory]::CreateDirectory($folder)
+    $stdout = "$folder\sample.stdout.log"
+    Write-BenchText $stdout "first-line`nlast-line"
+    Write-BenchText "$folder\cache_job.json" (ConvertTo-Json @{pid=$PID; stdout_log=$stdout; stderr_log=$stdout})
+    Write-BenchText "$folder\progress.json" '{"state":"running","completedFrames":1,"totalFrames":3,"currentFrameIndex":2,"currentEpochSec":0.2,"currentChunk":13,"totalChunks":130,"overallPct":36.67,"etaSec":45}'
+    Write-BenchText "$folder\waveform_library.json" '{"targetModel":"rcs10","bodyRotationMode":"coneSwingSpin","targets":[{},{}],"frameEpochsSec":[0,0.2,0.4]}'
+    Write-BenchText "$folder\frame_0002_0p2000s.bin.part" '12345'
+    Assert-Preview awg-cache status @{LibraryDir=$folder} @('process=running',"PID=$PID",'model=rcs10','targets=2','epochs=3','completed=1/3','chunk 13/130','ETA=','bytes=5')
+    Assert-Rejected { & $cli awg-cache start -LibraryDir $folder -DryRun } 'Already running'
+    $log = & $cli awg-cache logs -LibraryDir $folder -Tail 1 6>&1 | Out-String
+    Assert-Result ($log.Contains('last-line') -and !$log.Contains('first-line')) 'cache log tail'
+    Assert-Preview awg-cache stop @{LibraryDir=$folder} @('resume')
+    Assert-Result (![IO.File]::Exists("$folder\.cache.stop")) 'cache stop preview preserved live process'
+    . "$bench\lib\BenchAwgCache.ps1"
+    $Profile = "$folder\stub.psd1"
+    Write-BenchText $Profile ($profileText.Replace($p.Matlab,"$PSHOME\powershell.exe"))
+    $Foreground = $false; $DryRun = $false; $MaxThreads = 3; $TargetModel = 'zxt4'
+    $MicroMotionMode = 'coneSwingSpin'; $TargetIndices = ''; $TargetsJson = $targets; $Epochs = '0:0.2:0.4'
+    $LibraryDir = $folder; $SubCommand = 'start'
+    $fakeProc = [pscustomobject]@{Id=123; StartTime=[datetime]::Now; Path="$PSHOME\powershell.exe"}
+    $fakeProc | Add-Member ScriptMethod WaitForExit { param($Milliseconds) [IO.File]::Exists("$folder\.cache.stop") }
+    function Start-BenchCacheProcess {
+        param($Launch)
+        Assert-Result ($Launch.WindowStyle -eq 'Hidden' -and $Launch.WorkingDirectory -eq $folder -and
+            $Launch.ArgumentList -like '*bench_awg_cache_build*') 'offline cache launcher arguments'
+        $fakeProc
+    }
+    function Get-Process { param($Id,$ErrorAction) if ($Id -eq $fakeProc.Id) { $fakeProc } }
+    Write-BenchText "$folder\cache_job.json" '{"pid":456}'
+    Write-BenchText "$folder\.cache.stop" 'stop'
+    Invoke-AwgCache
+    $job = Read-CacheJson "$folder\cache_job.json"
+    Assert-Result ($job.pid -eq $fakeProc.Id -and $job.config.maxThreads -eq 3 -and $job.targetCount -eq 10 -and
+        ![IO.File]::Exists("$folder\.cache.stop") -and ![IO.File]::Exists("$folder\.current_session")) 'cache restart and job replacement'
+    Assert-Rejected { Invoke-AwgCache } 'Already running'
+    $SubCommand = 'stop'
+    Invoke-AwgCache
+    Assert-Result ([IO.File]::Exists("$folder\.cache.stop") -and [IO.File]::Exists("$folder\frame_0002_0p2000s.bin.part")) 'cooperative stop preserves data'
+}
+
 function Test-DetachedAwgOffline {
     # Exercise the SSH-only launcher without WMI or a real MATLAB process.
     $observed = & (Get-Module BenchProcess) {
@@ -930,6 +1013,7 @@ try {
     Test-FftOffline
     Test-SelfTestPreviews
     Test-CalibrationPreviews
+    Test-AwgCacheOffline
     Assert-Result ($p.DefaultMode -eq 'A' -and $p.Dds.HostPort -eq 12000 -and $p.ForbiddenBiasCom -eq 'COM23') 'profile'
     Assert-Result ($p.AwgIp -eq '192.168.1.3' -and $p.UxrIp -eq '192.168.1.2' -and
         $p.LoChannel -eq 2 -and $p.LoSampleRateGSa -eq 40 -and $p.DsoTriggerSource -eq 'AUX' -and

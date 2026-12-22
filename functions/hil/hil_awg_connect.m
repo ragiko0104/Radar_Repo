@@ -7,14 +7,15 @@ function awgConn = hil_awg_connect(hilCfg)
 %
 % 输入参数：
 %   hilCfg - 1×1 struct，使用 awg.visaAddress 或 ipAddress、timeoutSec (s)
-%            及 useMock。显式 VISA 地址优先。
+%            及 useMock。显式 VISA 地址优先。mockSegmentByteLimit 可选，
+%            为 Mock 每段保留原始字节的上限（默认 16 MiB）。
 %
 % 输出参数：
 %   awgConn - 1×1 struct，含 visaAddress、writeLine(cmd)、query(cmd)、
 %             writeBinblock(prefix,data)、getLog() 和 close()。data 为有符号
 %             int8/int16 向量。Mock 另提供 enqueueError(reply) 和 snapshot()。
 %             快照含段长、逐块采样偏移/字节数/字节和，以及按设备偏移重组的
-%             segmentBytes。超过 16 MiB 的模拟段仅保留逐块摘要。segments
+%             segmentBytes。超过上限的模拟段仅保留逐块摘要。segments
 %             按段保存上述字段，顶层仅映射段 1。sequenceTable 为按零基
 %             idx 写入的表项，outputsEnabled 的下标为物理通道号。
 
@@ -27,6 +28,11 @@ end
 validateattributes(cfg.timeoutSec, {'numeric'}, {'scalar','real','positive','finite'});
 validateattributes(cfg.useMock, {'logical','numeric'}, {'scalar','binary'});
 mock = logical(cfg.useMock);
+mockLimit = 16*1024^2;
+if mock && isfield(cfg,'mockSegmentByteLimit')
+    validateattributes(cfg.mockSegmentByteLimit,{'numeric'},{'scalar','integer','nonnegative','finite'});
+    mockLimit = cfg.mockSegmentByteLimit;
+end
 device = [];
 if ~mock
     try
@@ -84,7 +90,7 @@ end
             segment = emptySegment;
             segment.id = args(1);
             segment.segmentSamples = args(2);
-            if args(2)*sampleBytes <= 16 * 1024^2
+            if args(2)*sampleBytes <= mockLimit
                 segment.segmentBytes = zeros(args(2)*sampleBytes,1,'uint8');
             end
             slot = find([segments.id] == segment.id,1);

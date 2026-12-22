@@ -855,16 +855,50 @@ fprintf('DDS_COLDBOOT_CONFIG_PASS\n');
 
 单帧 AWG 播放并通过第 6 节验包后，若需长时间观摩，请按第 7 节在服务器远程桌面内直接打开 PowerShell，运行 `capture start -DtSec 0.0012 -ShowGui -NoSaveBin -MaxCpiFrames 0`。SSH 采集保留默认 `--no-gui`。
 
+**提前准备 H3：离线缓存与零合成回放**
+
+可以在上电前完成本步。仓库根目录运行以下命令，`awg-cache` 独立于 `results\.current_session`，不访问仪器或 UDP。变速版保留默认初距和加速度，10 个径向速度覆盖 3468–3808 m/s；H3 还需选择 `coneSwingSpin`。两版后台任务建议错峰运行，每库预留至少 47 GB。默认 `BelowNormal`、约一半逻辑核；可加 `-MaxThreads 8` 或 `-Foreground`。
+
+```powershell
+$truth = '.\bench\profiles\targets_h3_varvel10.json'
+$zxt = '.\cache\h3_zxt4'; $rcs = '.\cache\h3_rcs10'
+$h3 = @{MicroMotionMode='coneSwingSpin'; TargetsJson=$truth; Epochs='0:0.2:2.0'}
+.\bench\exp.ps1 awg-cache start -LibraryDir $zxt -TargetModel zxt4 @h3
+.\bench\exp.ps1 awg-cache status -LibraryDir $zxt
+.\bench\exp.ps1 awg-cache logs -LibraryDir $zxt -Tail 30
+# 第二版：另用目录后台生成；以下 stop 和重启仅在需要时执行
+.\bench\exp.ps1 awg-cache start -LibraryDir $rcs -TargetModel rcs10 @h3
+.\bench\exp.ps1 awg-cache stop -LibraryDir $rcs
+.\bench\exp.ps1 awg-cache status -LibraryDir $rcs
+# 确认进程退出后原样重跑
+.\bench\exp.ps1 awg-cache start -LibraryDir $rcs -TargetModel rcs10 @h3
+```
+
+`cache_job.json` 管理 PID 和日志。首帧扫描完成前中断需重扫；此后所有帧共用首帧峰值 × 1.20，单遍量化 CH1 和 CH3/CH4 双帧同步标记。每写完一块即更新 `.state.json`，恢复时只保留 `.bin.part` 已提交前缀，完整 `.bin` 直接跳过。更换模型、微动、历元或目标须换库。以 `AWG_CACHE_DONE` 和 `progress.json` 的 `completed` 确认成功；核对清单中每帧 4,249,600,000 字节及削波点数。
+
+完成台架预检与配置后，用 `init -TargetsJson $truth` 为单帧及每一批分别建会话。以下 `$s`、`$b1` 是各自的会话路径。仅需替换第 5.1 或 5.4 节的发波命令，不再传 `-Waveform`、`-TargetModel` 或 `-TargetsJson`：
+
+```powershell
+.\bench\exp.ps1 awg -FromCacheDir $zxt -EpochSec 0.2 -Session $s
+# 单帧采集结束后
+.\bench\exp.ps1 awg -Stop -Session $s
+$batch = @{FromCacheDir=$rcs; CyclicSequence=$true; BatchIndex=1; Session=$b1; FramesPerBatch=3; OverlapFrames=1}
+.\bench\exp.ps1 awg @batch -ScheduleOnly
+.\bench\exp.ps1 awg @batch
+```
+
+单帧 ARB 按 RV 历元匹配（容差 1 ns）。循环默认 Sequence，按库内全部历元分批，可用 `-Epochs` 取子集；需要单段回退时两步都传 `-PlaybackMode arb`。四帧确认容量后改用 `-FramesPerBatch 4 -MaxBatchSamples 8589934592`。核对 `awg_cyclic_batch.json` 的模型和有效历元，采集完成后 `awg -Stop -Session $b1`；`awg-cache stop` 只停止建库，不会关闭 AWG 输出。
+
 **在 MATLAB 中切换目标微动模式与参数**
 
-`exp.ps1` 无微动模式参数，`targets_default10.json` 只配置平动距离、速度和加速度。`awg -Waveform multiframe`、`zxt4`、`rcs10` 均由 `bench/matlab/bench_awg_tx.m` 中设置 `sim.isar.bodyRotationMode`，默认 10 个目标均为 H1。切换时改该行，或直接在 MATLAB 中预置 `hilCfg.simCfg.isar.bodyRotationMode` 再运行发波脚本（替换第 5.1、5.3 节示例中的对应赋值）。
+在线 `awg -Waveform` 在 `bench/matlab/bench_awg_tx.m` 中设置 H1。离线 `awg-cache start` 可用 `-MicroMotionMode` 选择，默认 H3。直接运行 MATLAB 发波脚本时可预置 `hilCfg.simCfg.isar.bodyRotationMode`（替换第 5.1、5.3 节示例中的对应赋值）。
 
 | 锥尖微动 | `bodyRotationMode` |
 |---|---|
 | H0 静止锥尖 | `'spin'`，若还要停止自旋，设 `spinFrequencyHz = 0` |
-| H1 纯进动（默认） | `'coneSpin'` |
+| H1 纯进动（在线默认） | `'coneSpin'` |
 | H2 纯摆动 | `'swingSpin'` |
-| H3 进动 + 摆动 | `'coneSwingSpin'` |
+| H3 进动 + 摆动（建库默认） | `'coneSwingSpin'` |
 
 在 `config/rv_isar_default_config.m` 第 123–128 行调整频率和角度，全部目标共用这些标量。默认 `spinFrequencyHz`、`precessionFrequencyHz`、`swingFrequencyHz` 均为 1 Hz，`precessionHalfAngleDeg` 为 10°，`swingAngleMinDeg`、`swingAngleMaxDeg` 分别为 −5°、+5°。
 

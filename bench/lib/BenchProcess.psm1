@@ -84,9 +84,20 @@ function Start-DetachedAwg {
         $params = @{}
         foreach ($property in $Options.PSObject.Properties) { $params[$property.Name] = $property.Value }
         try {
-            $process = Start-Process @params -Wait
+            if ($params.ContainsKey('CachePidFile')) {
+                $ready = $params.CachePidFile
+                $params.Remove('CachePidFile')
+                $process = Start-Process @params
+                $process.PriorityClass = 'BelowNormal'
+                [IO.File]::WriteAllText("$ready.tmp",[string]$process.Id)
+                [IO.File]::Move("$ready.tmp",$ready)
+                $process.WaitForExit()
+            } else {
+                $process = Start-Process @params -Wait
+            }
             exit $process.ExitCode
         } catch {
+            if ($ready -and $process -and !$process.HasExited) { [IO.File]::WriteAllText("$($params.WorkingDirectory)\.cache.stop",'stop') }
             [IO.File]::AppendAllText($params.RedirectStandardError,$_.Exception.Message)
             exit 1
         }
@@ -102,11 +113,23 @@ function Start-DetachedAwg {
     # Keep StartTime available to the caller even if the log pump exits early.
     [void]$proc.Handle
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    while (![IO.File]::Exists($Launch.RedirectStandardOutput)) {
+    $ready = if ($Launch.ContainsKey('CachePidFile')) { $Launch.CachePidFile } else { $Launch.RedirectStandardOutput }
+    while (![IO.File]::Exists($ready)) {
         $remainingMs = 5000 - $timer.ElapsedMilliseconds
         if ($remainingMs -le 0 -or $proc.WaitForExit([Math]::Min(100,$remainingMs))) { break }
     }
     $proc
+}
+
+function Start-BenchCacheProcess {
+    param([hashtable]$Launch)
+    $Launch.CachePidFile = $Launch.RedirectStandardOutput + '.pid'
+    $pump = Start-DetachedAwg $Launch
+    if (![IO.File]::Exists($Launch.CachePidFile)) {
+        [IO.File]::WriteAllText("$($Launch.WorkingDirectory)\.cache.stop",'stop')
+        throw "Cache launcher PID $($pump.Id) did not report MATLAB PID. Check $($Launch.RedirectStandardError)"
+    }
+    Get-Process -Id ([int][IO.File]::ReadAllText($Launch.CachePidFile)) -ErrorAction Stop
 }
 
 function Stop-BenchManagedProcess {

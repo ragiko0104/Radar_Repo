@@ -11,6 +11,7 @@ function [result,scpiLog] = bench_lo_eval(cfg)
 %     可选 pushedTableJson 优先于 targetsJson 路径，两者均空时用默认 10 目标。
 %     dsoIp 默认 192.168.1.2，channel 默认 2，在线支持 1..2。
 %     sampleRateHz 默认 40e9 Hz，另支持 50/64/80/128/160 GSa/s。
+%     在线采样率达到 80 GSa/s 时关闭未用于采集或边沿触发的另一通道。
 %     captureDurationSec 默认 1 ms（40 GSa/s 时采集 4000 万点），
 %     timebasePositionSec 默认 1.2 ms（无静默窗设 0）。triggerSource 默认
 %     AUX，triggerSlope 默认 NEG，triggerLevelV 默认 0.4 V。
@@ -145,6 +146,7 @@ function capture = read_scope(cfg)
 % 输入参数：cfg 为已填充采集默认值的标量结构体，时间单位 s，采样率单位 Hz。
 % 输出参数：capture 为标量结构体，含 N×1 实电压 (V) 与实测时间轴。
 dso = struct('ipAddress',string(cfg.dsoIp),'channel',cfg.channel, ...
+    'singleChannelOnly',cfg.sampleRateHz >= 80e9 && cfg.channel <= 2, ...
     'sampleRateHz',cfg.sampleRateHz,'captureDurationSec',cfg.captureDurationSec, ...
     'timebasePositionSec',cfg.timebasePositionSec,'triggerSource',upper(string(cfg.triggerSource)), ...
     'triggerSlope',cfg.triggerSlope,'triggerLevelV',cfg.triggerLevelV,'useMock',cfg.useMock);
