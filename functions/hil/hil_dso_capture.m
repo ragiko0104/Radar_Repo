@@ -2,13 +2,14 @@ function capture = hil_dso_capture(dsoConn, hilCfg, options)
 %HIL_DSO_CAPTURE 分块读取 Infiniium 的 WORD 或 BYTE 波形并按实测波形头定标。
 %
 % 功能说明：
-%   配置采集或停止面板上的当前记录，锁定同一帧后以 1 为首点读取各块。
+%   单次采集时等待采集与处理完成，面板模式直接停止当前记录并读取。
 %   逐块校验 IEEE 488.2 长度、字节序和终止符，复用缓冲区还原电压。
 %
 % 输入参数：
 %   dsoConn - 1×1 struct，hil_dso_connect 的返回值。
 %   hilCfg  - 1×1 struct，dso 含通道、采样率 (Hz)、采集时长 (s)、触发
 %             和读块点数。空时长默认一帧（含复合段间隙）加 10% 余量。
+%             timeoutSec (s) 为 *OPC? 后等待采集与处理完成的总时限。
 %             可选 timebasePositionSec 指定左边界相对触发沿的时刻 (s)。
 %             默认 [] 在自动时长时设为 0，显式时长时保留面板位置。
 %             singleChannelOnly 默认 false，启用时在 CH1、CH2 中关闭
@@ -97,10 +98,11 @@ end
 
 function trigger = configure_capture(conn,hilCfg)
 %CONFIGURE_CAPTURE 配置采集参数与触发并等待单次采集完成。
-% 功能说明：清除历史错误，解除旧点数限制，设置采样率和时基后锁定点数。
+% 功能说明：停止旧采集并清除错误和事件，配置采样率、时基、点数及触发。
 % 输入参数：conn 为 1×1 示波器连接结构体，hilCfg 为 1×1 HIL 配置结构体。
 % 输出参数：trigger 为 1×1 string，表示配置的触发源。
 cfg = hilCfg.dso;
+validateattributes(cfg.timeoutSec,{'numeric'},{'scalar','real','positive','finite'});
 mustBeMember(cfg.sampleRateHz,[200e6 1e9 40e9 50e9 64e9 80e9 128e9 160e9]);
 trigger = upper(string(cfg.triggerSource));
 mustBeMember(trigger,["AUX","EXT","CHAN2","IMMEDIATE"]);
@@ -131,6 +133,7 @@ elseif autoRange
 end
 points = ceil(duration*cfg.sampleRateHz);
 validateattributes(points,{'numeric'},{'scalar','positive','<=',flintmax});
+conn.writeLine(':STOP');
 conn.writeLine('*CLS');
 if isfield(cfg,'singleChannelOnly') && logical(cfg.singleChannelOnly) && cfg.channel <= 2
     otherChannel = 3 - cfg.channel;
@@ -171,8 +174,10 @@ try
         conn.writeLine(':TRIGger:FORCe');
     end
     wait_complete(conn);
+    % Infiniium 的 *OPC? 可能在单次采集刚武装时就返回 1。
+    wait_acquisition_done(conn,cfg.timeoutSec);
 catch cause
-    % 外触发超时可能留下等待中的采集及迟到的 OPC 响应。
+    % 超时可能留下等待中的采集及迟到的查询响应。
     try
         conn.writeLine(':STOP');
     catch stopError
@@ -180,6 +185,41 @@ catch cause
     end
     conn.close();
     rethrow(cause);
+end
+end
+
+function wait_acquisition_done(conn,timeoutSec)
+%WAIT_ACQUISITION_DONE 等待单次采集和波形处理依次完成。
+%
+% 功能说明：
+%   两个事件寄存器读后清零，先等待 ADER 命中，再轮询 PDER，共用同一时限。
+%
+% 输入参数：
+%   conn       - 1×1 struct，示波器连接，提供 query(cmd)。
+%   timeoutSec - 1×1 正实数，两个事件的总等待时限 (s)。
+%
+% 输出参数：
+%   无。状态无效时抛出 hil:DsoAcqState，超时抛出 hil:DsoTimeout。
+startTime = tic;
+for queryCmd = [":ADER?",":PDER?"]
+    ready = false;
+    while true
+        reply = conn.query(queryCmd);
+        state = str2double(reply);
+        if state == 1
+            ready = true;
+            break
+        elseif state ~= 0
+            error('hil:DsoAcqState','Infiniium %s 返回无效状态 %s。',queryCmd,reply);
+        end
+        if toc(startTime) >= timeoutSec
+            break
+        end
+        pause(0.01);
+    end
+    if ~ready
+        error('hil:DsoTimeout','Infiniium 等待 %s 超时，总时限为 %g s。',queryCmd,timeoutSec);
+    end
 end
 end
 

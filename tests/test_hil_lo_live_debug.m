@@ -76,7 +76,6 @@ function test_live_mock_capture_and_workspace_retune(tc)
 % 输出参数：无，检查结果由 tc 记录。
 captureSource = 'live';
 dsoUseMock = true;
-dsoSampleRateHz = 40e9;
 dsoCaptureDurationSec = 300e-6;
 figVisible = 'off';
 enableSaveCapture = true;
@@ -98,6 +97,9 @@ tc.verifyEqual(isfile(inspectMatPath),enableSaveCapture);
 tc.verifyEqual(saveOpts.enable,enableSaveOutputs);
 tc.verifyEqual(loTruthPath,string(targetsJson));
 tc.verifyEqual(hilCfg.dso.useMock,dsoUseMock);
+tc.verifyEqual(hilCfg.dso.sampleRateHz,40e9);
+tc.verifyFalse(hilCfg.dso.singleChannelOnly);
+tc.verifyFalse(any(dsoCapture.scpiLog == ":CHANnel1:DISPlay OFF"));
 tc.verifyEqual(hilCfg.dso.captureDurationSec,dsoCaptureDurationSec);
 tc.verifyEqual(dsoCapture.channel,2);
 tc.verifyEqual(dsoCapture.sampleRateHz,dsoSampleRateHz,'AbsTol',eps(dsoSampleRateHz));
@@ -167,6 +169,32 @@ tc.verifyEqual(loDelayTable.AbsErrNs,37.5,'AbsTol',0.1);
 tc.verifyEqual(fileparts(inspectSaveDir),string(saveDir));
 tc.verifyNumElements(dir(fullfile(saveDir,'*.mat')),1);
 verify_exports(tc,inspectSaveDir,[figLoTfSpec figLoEval],loDelayTable,loBandTable);
+end
+
+function test_live_mock_single_channel_80gsa(tc)
+%TEST_LIVE_MOCK_SINGLE_CHANNEL_80GSA 验证 80 GSa/s 下的单通道采集配置。
+% 功能说明：仅运行前两节，核对 AUX 触发时 CH1 关闭、CH2 开启与采样率设置的顺序。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查结果由 tc 记录。
+captureSource = 'live';
+dsoUseMock = true;
+dsoSampleRateHz = 80e9;
+dsoChannel = 2;
+dsoTriggerSource = 'AUX';
+mockWaveform = zeros(1024,1,'single');
+dsoCaptureDurationSec = numel(mockWaveform)/dsoSampleRateHz;
+
+lines = readlines(tc.TestData.script,'Encoding','UTF-8');
+sections = find(startsWith(lines,"%%"));
+writelines(lines(1:sections(3)-1),fullfile(tc.TestData.folder,'capture_lo_frame.m'),'Encoding','UTF-8');
+tc.applyFixture(matlab.unittest.fixtures.CurrentFolderFixture(tc.TestData.root));
+tc.applyFixture(matlab.unittest.fixtures.PathFixture(tc.TestData.folder));
+capture_lo_frame;
+
+tc.verifyTrue(hilCfg.dso.singleChannelOnly);
+commands = ["*CLS";":CHANnel1:DISPlay OFF";":CHANnel2:DISPlay ON"; ...
+    ":ACQuire:SRATe:ANALog:AUTO OFF";":ACQuire:SRATe:ANALog 80000000000";":TRIGger:EDGE:SOURce AUX"];
+tc.verifyEqual(dsoCapture.scpiLog(ismember(dsoCapture.scpiLog,commands)),commands);
 end
 
 function test_file_replay_short_session(tc)

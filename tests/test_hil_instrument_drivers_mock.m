@@ -362,7 +362,7 @@ cfg = struct('sessionDir',tmp.Folder,'useMock',true,'noPlots',true, ...
 evalc('[r,scpiLog] = bench_lo_eval(cfg);');
 tc.verifyEqual(r.channel,cfg.channel);
 tc.verifyEqual(r.sampleRateHz,cfg.sampleRateHz,'AbsTol',eps(cfg.sampleRateHz));
-expected = [":SYSTem:HEADer OFF"; "*CLS"; ":CHANnel1:DISPlay OFF"; ":CHANnel2:DISPlay ON"; ...
+expected = [":SYSTem:HEADer OFF"; ":STOP"; "*CLS"; ":CHANnel1:DISPlay OFF"; ":CHANnel2:DISPlay ON"; ...
     ":ACQuire:POINts:ANALog:AUTO ON"; ":SYST:ERR?"; ":ACQuire:SRATe:ANALog:AUTO OFF"; ...
     ":ACQuire:SRATe:ANALog 80000000000"; ":TIMebase:RANGe 0.001"; ...
     ":TIMebase:REFerence LEFT"; ":TIMebase:POSition 0.0012"; ":SYST:ERR?"; ...
@@ -484,12 +484,13 @@ src = trigger;
 if src == "EXT"
     src = "AUX";
 end
-expected = [":SYSTem:HEADer OFF"; "*CLS"; ":CHANnel1:DISPlay ON"; ...
+expected = [":SYSTem:HEADer OFF"; ":STOP"; "*CLS"; ":CHANnel1:DISPlay ON"; ...
     ":ACQuire:POINts:ANALog:AUTO ON"; ":SYST:ERR?"; ":ACQuire:SRATe:ANALog:AUTO OFF"; ...
     compose(":ACQuire:SRATe:ANALog %d",rate); ":TIMebase:RANGe 2e-06"; ":SYST:ERR?"; ...
     ":ACQuire:POINts:ANALog:AUTO OFF"; ":SYST:ERR?"; compose(":ACQuire:POINts:ANALog %d",2e-6*rate); ...
     ":TRIGger:MODE EDGE"; ":TRIGger:SWEep TRIGgered"; ":TRIGger:EDGE:SOURce "+src; ...
     ":TRIGger:EDGE:SLOPe POS"; ":TRIGger:LEVel "+src+",0.2"; ":SYST:ERR?"; ":SINGle"; "*OPC?"; ...
+    ":ADER?"; ":PDER?"; ...
     ":WAVeform:SOURce CHANnel1"; ":WAVeform:FORMat WORD"; ":WAVeform:BYTeorder LSBFirst"; ...
     ":WAVeform:STReaming OFF"; ":SYST:ERR?"; ":WAVeform:PREamble?"; ...
     ":WAVeform:DATA? 1,19"; ":WAVeform:DATA? 20,19"; ":WAVeform:DATA? 39,19"; ...
@@ -514,13 +515,18 @@ c = hil_dso_capture(conn,cfg,struct('configureInstrument',false,'saveMatPath',pa
 tc.verifyEqual(c.sampleRateHz,200e6);
 tc.verifyEqual(c.triggerSource,"AUX");
 tc.verifyEqual(c.scpiLog(2),":STOP");
-tc.verifyFalse(any(startsWith(c.scpiLog,["*CLS",":CHANnel",":ACQuire",":TIMebase",":SINGle"])));
+tc.verifyFalse(any(startsWith(c.scpiLog, ...
+    ["*CLS",":CHANnel",":ACQuire",":TIMebase",":SINGle",":ADER?",":PDER?"])));
 tc.verifyEqual(load(path,'capture').capture,c);
 conn.close();
 tc.verifyError(@()conn.query('*OPC?'),'hil:DsoClosed');
 end
 
 function test_scope_auto_duration_and_trigger(tc)
+%TEST_SCOPE_AUTO_DURATION_AND_TRIGGER 验证自动采集时长与触发流程。
+% 功能说明：核对不同波形的采集点数、外触发源和强制触发后的等待顺序。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查模拟 SCPI 日志。
 cfg = tc.TestData.cfg;
 cfg.simCfg.isar.Na = 3;
 cfg.simCfg.isar.Ta = 1e-6;
@@ -541,7 +547,7 @@ for mode = ["isar_rf","rv_bb_200m"]
     tc.verifyTrue(any(c.scpiLog==compose(":ACQuire:POINts:ANALog %d",ceil(duration*1e9))));
     if cfg.dso.triggerSource == "IMMEDIATE"
         arm = find(c.scpiLog==":SINGle");
-        tc.verifyEqual(c.scpiLog(arm:arm+2),[":SINGle";":TRIGger:FORCe";"*OPC?"]);
+        tc.verifyEqual(c.scpiLog(arm:arm+4),[":SINGle";":TRIGger:FORCe";"*OPC?";":ADER?";":PDER?"]);
     else
         tc.verifyTrue(any(c.scpiLog==":TRIGger:EDGE:SOURce AUX"));
     end
@@ -573,6 +579,10 @@ end
 end
 
 function test_scope_preamble_and_acquisition_errors(tc)
+%TEST_SCOPE_PREAMBLE_AND_ACQUISITION_ERRORS 验证波形头和单次采集握手错误。
+% 功能说明：拒绝无效波形头，确认 *OPC? 失败时直接停机并关闭连接。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查异常标识、命令顺序和连接状态。
 cfg = tc.TestData.cfg;
 conn = hil_dso_connect(cfg);
 original = conn.query;
@@ -582,11 +592,81 @@ for pre = ["2,1,103","2,1,103,1,0,0,0,1,0,0","1,1,103,1,1e-9,0,0,1,0,0"]
     tc.verifyError(@()hil_dso_capture(conn,cfg,panel),'hil:DsoPreamble');
 end
 tc.verifyFalse(any(startsWith(conn.getLog(),":WAVeform:DATA?")));
+conn = hil_dso_connect(cfg);
+original = conn.query;
 conn.query = @(cmd) override_reply(original,cmd,"*OPC?","0");
 tc.verifyError(@()hil_dso_capture(conn,cfg),'hil:DsoOpc');
 log = conn.getLog();
 tc.verifyEqual(log(end-2:end),[":SINGle";"*OPC?";":STOP"]);
+tc.verifyFalse(any(ismember(log,[":ADER?",":PDER?",":WAVeform:PREamble?"])));
 tc.verifyError(@()conn.writeLine(':SINGle'),'hil:DsoClosed');
+end
+
+function test_scope_delayed_acquisition(tc)
+%TEST_SCOPE_DELAYED_ACQUISITION 验证外触发和波形处理延迟时的单次采集。
+% 功能说明：模拟 ADER 两次未就绪、PDER 一次未就绪，检查读取波形的时机。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查查询顺序和还原的电压 (V)。
+cfg = tc.TestData.cfg;
+cfg.dso.sampleRateHz = 80e9;
+cfg.dso.captureDurationSec = 1e-3;
+cfg.dso.triggerSource = "AUX";
+wave = scope_wave(cfg.dso.sampleRateHz);
+conn = hil_dso_connect(cfg,wave);
+original = conn.query;
+conn.query = @delayed_query;
+c = hil_dso_capture(conn,cfg);
+expected = [":SINGle";"*OPC?";":ADER?";":ADER?";":ADER?";":PDER?";":PDER?";":WAVeform:PREamble?"];
+tc.verifyEqual(c.scpiLog(ismember(c.scpiLog,expected)),expected);
+tc.verifyEqual(double(c.voltageV),wave.voltageV,'AbsTol',wave.yinc);
+
+    function reply = delayed_query(cmd)
+        %DELAYED_QUERY 按查询次数模拟尚未完成的事件。
+        % 功能说明：先记录原始查询，仅在各事件就绪前覆盖默认的 +1。
+        % 输入参数：cmd - 字符向量或标量 string，SCPI 查询命令。
+        % 输出参数：reply - 1×1 string，模拟响应。
+        reply = original(cmd);
+        count = nnz(conn.getLog() == string(cmd));
+        if (strcmp(cmd,':ADER?') && count <= 2) || (strcmp(cmd,':PDER?') && count == 1)
+            reply = "0";
+        end
+    end
+end
+
+function test_scope_acquisition_timeout(tc)
+%TEST_SCOPE_ACQUISITION_TIMEOUT 验证采集或处理事件持续未就绪时的超时保护。
+% 功能说明：分别让两个寄存器持续返回 0，确认超时后停止采集并关闭连接。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查超时标识、命令顺序和连接状态。
+cfg = tc.TestData.cfg;
+cfg.dso.timeoutSec = 0.05;
+for queryCmd = [":ADER?",":PDER?"]
+    conn = hil_dso_connect(cfg);
+    original = conn.query;
+    conn.query = @(cmd) override_reply(original,cmd,queryCmd,"0");
+    tc.verifyError(@()hil_dso_capture(conn,cfg),'hil:DsoTimeout');
+    log = conn.getLog();
+    tc.verifyEqual(log(end-1:end),[queryCmd;":STOP"]);
+    tc.verifyFalse(any(log == ":WAVeform:PREamble?"));
+    tc.verifyError(@()conn.writeLine(':SINGle'),'hil:DsoClosed');
+end
+end
+
+function test_scope_invalid_acquisition_state(tc)
+%TEST_SCOPE_INVALID_ACQUISITION_STATE 验证事件寄存器的异常响应。
+% 功能说明：分别模拟非二值和不可解析的状态，确认立即停止采集并关闭连接。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查异常标识、命令顺序和连接状态。
+cfg = tc.TestData.cfg;
+for scenario = [":ADER?",":PDER?";"2","invalid"]
+    conn = hil_dso_connect(cfg);
+    original = conn.query;
+    conn.query = @(cmd) override_reply(original,cmd,scenario(1),scenario(2));
+    tc.verifyError(@()hil_dso_capture(conn,cfg),'hil:DsoAcqState');
+    log = conn.getLog();
+    tc.verifyEqual(log(end-1:end),[scenario(1);":STOP"]);
+    tc.verifyError(@()conn.writeLine(':SINGle'),'hil:DsoClosed');
+end
 end
 
 function test_scope_scpi_zero_replies(tc)

@@ -4,6 +4,7 @@ function dsoConn = hil_dso_connect(hilCfg, mockWaveform)
 % 功能说明：
 %   真实会话和模拟器提供相同的文本和字节读取接口。模拟器保留输入记录
 %   的采样间隔和点数，按每次 DATA? 的起点与点数生成定长块及 LF。
+%   模拟器默认对 :ADER? 和 :PDER? 均返回 +1，表示采集和处理已完成。
 %
 % 输入参数：
 %   hilCfg       - 1×1 struct，使用 dso 的 visaAddress 或 ipAddress 与
@@ -120,6 +121,8 @@ dsoConn = struct('visaAddress',addr,'writeLine',@write_line,'query',@query, ...
         switch upper(string(cmd))
             case "*OPC?"
                 reply = "1";
+            case {":ADER?",":PDER?"}
+                reply = "+1";
             case ":SYST:ERR?"
                 reply = "0,""No error""";
             case ":WAVEFORM:PREAMBLE?"
