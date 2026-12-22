@@ -27,6 +27,10 @@ function [result,mockSnapshot] = bench_awg_tx(cfg)
 %   result - 标量 struct，含波形、目标数、电平 (V)、计划路径、批数和上传摘要。
 %            单帧另含 epochSec (1×1 double，s)，rv_rf 固定为 0。停播时含 stop 状态。
 %   mockSnapshot - 可选，缓存 Mock 上传后的内存快照结构，其他情况为 []。
+%
+% 无 JVM 回归（仓库根目录，Mock 循环计划发布与复用）：
+%   assert(ispc && NET.isNETSupported && ~usejava('jvm'));
+%   assertSuccess(runtests('tests/test_hil_awg_sequence.m'));
 
 mockSnapshot = [];
 if ~isstruct(cfg)
@@ -278,7 +282,7 @@ for index = 1:numel(requested)
     files(index) = fullfile(folder,expected);
     assert(strcmp(frame.fileName,expected) && strcmp(frame.status,'completed') && ...
         isequal(frame.peakScale,cache.peakScale) && frame.bytesWritten==cache.frameBytes && ...
-        isfile(files(index)) && java.io.File(char(files(index))).length()==cache.frameBytes, ...
+        isfile(files(index)) && file_bytes(files(index))==cache.frameBytes, ...
         'bench:CacheIncomplete','缓存帧未完成、缺失或长度/缩放不符：%s',files(index));
 end
 if cfg.cyclicSequence
@@ -343,8 +347,15 @@ else
     tmp = [char(tempname(cfg.sessionDir)) '.json'];
     cleanup = onCleanup(@() remove_temp(tmp));
     writelines(string(data),tmp,'Encoding','UTF-8');
-    java.nio.file.Files.move(java.io.File(tmp).toPath(),java.io.File(char(file)).toPath(), ...
-        javaArray('java.nio.file.CopyOption',0));
+    if ispc && NET.isNETSupported
+        System.IO.File.Move(char(tmp),char(file));
+    elseif usejava('jvm')
+        java.nio.file.Files.move(java.io.File(tmp).toPath(),java.io.File(char(file)).toPath(), ...
+            javaArray('java.nio.file.CopyOption',0));
+    else
+        assert(~isfile(file),'hil:ExistingSchedule','会话已有循环批次计划：%s',file);
+        movefile(tmp,file);
+    end
 end
 planned = struct('batchTable',batches,'schedulePath',string(file));
 fprintf('AWG cyclic batch %d/%d, %d frames, %d samples: %s\n', ...
@@ -357,6 +368,19 @@ function remove_temp(file)
 % 输入参数：file 为临时路径。
 % 输出参数：无。
 if isfile(file), delete(file); end
+end
+
+function count = file_bytes(path)
+%FILE_BYTES 查询文件的实际长度。
+% 功能说明：通过目录信息读取大文件长度，不存在时返回零。
+% 输入参数：path 为标量文本文件路径。
+% 输出参数：count 为非负 double 标量（字节）。
+details = dir(path);
+if isempty(details)
+    count = 0;
+else
+    count = double(details(1).bytes);
+end
 end
 
 function result = run_batch(hilCfg,cfg)

@@ -17,6 +17,10 @@ function library = bench_awg_cache_build(cfg)
 % 输出参数：
 %   library - 标量 struct，含配置、peakScale、frameBytes（字节）、各帧
 %             文件名、历元（s）、状态、峰值和削波点数。
+%
+% 无 JVM 回归（仓库根目录，Mock 建库、断点截断与缓存回放）：
+%   assert(ispc && NET.isNETSupported && ~usejava('jvm'));
+%   assertSuccess(runtests('tests/test_hil_awg_cache.m'));
 
 if ~isstruct(cfg)
     mustBeTextScalar(cfg);
@@ -71,10 +75,7 @@ if ~isfolder(folder), mkdir(folder); end
 [found,attributes] = fileattrib(folder);
 assert(found && isscalar(attributes),'bench:CacheDirectory','无法确定库目录：%s',folder);
 folder = string(attributes.Name);
-lockFile = java.io.RandomAccessFile(char(fullfile(folder,'.cache.lock')),'rw');
-lockGuard = onCleanup(@() lockFile.close());
-lock = lockFile.getChannel().tryLock();
-assert(~isempty(lock),'bench:CacheBusy','波形库正在写入：%s',folder);
+lockGuard = acquire_lock(fullfile(folder,'.cache.lock'),folder);
 manifestPath = fullfile(folder,'waveform_library.json');
 progressPath = fullfile(folder,'progress.json');
 stopPath = fullfile(folder,'.cache.stop');
@@ -162,6 +163,32 @@ end
 fprintf('AWG_CACHE_DONE %s\n',folder);
 end
 
+function guard = acquire_lock(lockPath,folder)
+%ACQUIRE_LOCK 获取波形库排他写锁。
+% 功能说明：Windows 优先独占打开文件，其他环境依次回退到 JVM 文件锁和原子建目录。
+% 输入参数：lockPath、folder 为 string 标量，分别为锁文件和波形库目录的绝对路径。
+% 输出参数：guard 为标量 onCleanup 对象，销毁时释放写锁。
+if ispc && NET.isNETSupported
+    try
+        lockStream = System.IO.File.Open(char(lockPath),System.IO.FileMode.OpenOrCreate, ...
+            System.IO.FileAccess.ReadWrite,System.IO.FileShare.None);
+    catch cause
+        error('bench:CacheBusy','无法获取波形库写锁：%s（%s）',folder,cause.message);
+    end
+    guard = onCleanup(@() lockStream.Close());
+elseif usejava('jvm')
+    lockFile = java.io.RandomAccessFile(char(lockPath),'rw');
+    guard = onCleanup(@() lockFile.close());
+    lock = lockFile.getChannel().tryLock();
+    assert(~isempty(lock),'bench:CacheBusy','波形库正在写入：%s',folder);
+else
+    lockDir = lockPath+'.dir';
+    [created,~,messageId] = mkdir(lockDir);
+    assert(created && isempty(messageId),'bench:CacheBusy','无法获取波形库写锁：%s',folder);
+    guard = onCleanup(@() rmdir(lockDir));
+end
+end
+
 function peak = first_peak(scene,hilCfg,stopPath)
 %FIRST_PEAK 扫描首帧并释放扫描阶段的缓存。
 % 功能说明：去掉流的默认余量，返回首帧未归一化峰值。
@@ -221,18 +248,64 @@ validateattributes(state.completedChunks,{'double'},{'scalar','integer','>=',0,'
 validateattributes(state.maxAbsRaw,{'double'},{'scalar','finite','nonnegative'});
 expected = min(library.frameBytes,2*state.completedChunks*library.chunkSamples);
 validateattributes(state.clippedSamples,{'double'},{'scalar','integer','>=',0,'<=',expected/2});
+actualBytes = file_bytes(partPath);
 assert(isequal(state.peakScale,library.peakScale) && isequal(state.bytesWritten,expected) && ...
     (~isfield(state,'fileName') || strcmp(state.fileName,frame.fileName)) && ...
     (~isfield(state,'epochSec') || state.epochSec==frame.epochSec) && ...
-    (expected==0 || isfile(partPath)) && file_bytes(partPath)>=expected, ...
+    (expected==0 || isfile(partPath)) && actualBytes>=expected, ...
     'bench:CacheState','断点与波形不符：%s',partPath);
-if file_bytes(partPath)>expected
-    file = java.io.RandomAccessFile(char(partPath),'rw');
-    guard = onCleanup(@() file.close());
-    file.setLength(expected);
+if actualBytes>expected
+    truncate_file(partPath,expected);
 end
 for name = ["completedChunks","bytesWritten","maxAbsRaw","clippedSamples"]
     frame.(name) = state.(name);
+end
+end
+
+function truncate_file(partPath,expected)
+%TRUNCATE_FILE 丢弃断点之后未提交的字节。
+% 功能说明：优先通过 .NET 或 JVM 原地截断，否则复制已提交前缀并在同目录替换。
+% 输入参数：partPath 为 string 标量临时帧路径，expected 为非负整数 double 标量（字节）。
+% 输出参数：无。
+if ispc && NET.isNETSupported
+    fs = System.IO.FileStream(char(partPath),System.IO.FileMode.Open,System.IO.FileAccess.ReadWrite);
+    guard = onCleanup(@() fs.Close());
+    fs.SetLength(int64(expected));
+elseif usejava('jvm')
+    file = java.io.RandomAccessFile(char(partPath),'rw');
+    guard = onCleanup(@() file.close());
+    file.setLength(expected);
+else
+    temporary = tempname(fileparts(partPath));
+    try
+        copy_prefix(partPath,temporary,expected);
+        assert(file_bytes(temporary)==expected,'bench:CacheWrite','截断副本长度不符：%s',temporary);
+        atomic_move(temporary,partPath);
+    catch cause
+        if isfile(temporary), delete(temporary); end
+        rethrow(cause);
+    end
+end
+end
+
+function copy_prefix(source,destination,expected)
+%COPY_PREFIX 按最多 4 MiB 一块复制指定长度的文件前缀。
+% 功能说明：逐块校验读写字节数，返回前关闭两个文件以便替换。
+% 输入参数：source、destination 为标量文本路径，expected 为非负整数 double 标量（字节）。
+% 输出参数：无。
+[inputId,msg] = fopen(source,'rb');
+assert(inputId>=0,'bench:CacheRead','%s',msg);
+inputGuard = onCleanup(@() fclose(inputId));
+[outputId,msg] = fopen(destination,'wb');
+assert(outputId>=0,'bench:CacheWrite','%s',msg);
+outputGuard = onCleanup(@() fclose(outputId));
+remaining = expected;
+while remaining>0
+    count = min(remaining,4*1024*1024);
+    bytes = fread(inputId,count,'*uint8');
+    assert(numel(bytes)==count,'bench:CacheRead','读取已提交数据失败：%s',source);
+    assert(fwrite(outputId,bytes,'uint8')==count,'bench:CacheWrite','写入截断副本失败：%s',destination);
+    remaining = remaining-count;
 end
 end
 
@@ -262,10 +335,15 @@ end
 
 function count = file_bytes(path)
 %FILE_BYTES 查询文件的实际长度。
-% 功能说明：以长整数读取大文件长度，不存在时返回零。
-% 输入参数：path 为标量文件路径。
+% 功能说明：通过目录信息读取大文件长度，不存在时返回零。
+% 输入参数：path 为标量文本文件路径。
 % 输出参数：count 为非负 double 标量（字节）。
-count = double(java.io.File(char(path)).length());
+details = dir(path);
+if isempty(details)
+    count = 0;
+else
+    count = double(details(1).bytes);
+end
 end
 
 function check_stop(path)
@@ -309,12 +387,26 @@ atomic_move(temporary,path);
 end
 
 function atomic_move(source,destination)
-%ATOMIC_MOVE 原子发布库内文件。
-% 功能说明：不支持原子重命名时直接报错，不退化为复制再删除。
-% 输入参数：source、destination 为同目录文件路径标量。
+%ATOMIC_MOVE 发布同目录下的库文件。
+% 功能说明：优先使用 .NET 或 JVM 原子替换，均不可用时才回退到 movefile。
+% 输入参数：source、destination 为同目录下的源和目标文件路径（标量文本）。
 % 输出参数：无。
-options = javaArray('java.nio.file.CopyOption',2);
-options(1) = java.nio.file.StandardCopyOption.ATOMIC_MOVE;
-options(2) = java.nio.file.StandardCopyOption.REPLACE_EXISTING;
-java.nio.file.Files.move(java.io.File(char(source)).toPath(),java.io.File(char(destination)).toPath(),options);
+if ispc && NET.isNETSupported
+    try
+        if isfile(destination)
+            System.IO.File.Replace(char(source),char(destination),[]);
+        else
+            System.IO.File.Move(char(source),char(destination));
+        end
+    catch cause
+        error('bench:CachePublish','发布波形库文件失败：%s -> %s（%s）',source,destination,cause.message);
+    end
+elseif usejava('jvm')
+    options = javaArray('java.nio.file.CopyOption',2);
+    options(1) = java.nio.file.StandardCopyOption.ATOMIC_MOVE;
+    options(2) = java.nio.file.StandardCopyOption.REPLACE_EXISTING;
+    java.nio.file.Files.move(java.io.File(char(source)).toPath(),java.io.File(char(destination)).toPath(),options);
+else
+    movefile(source,destination,'f');
+end
 end
