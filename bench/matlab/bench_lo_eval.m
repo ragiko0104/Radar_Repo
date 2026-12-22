@@ -9,18 +9,19 @@ function [result,scpiLog] = bench_lo_eval(cfg)
 % 输入参数：
 %   cfg - JSON 路径或 1×1 struct。必填 sessionDir 为会话目录。
 %     可选 pushedTableJson 优先于 targetsJson 路径，两者均空时用默认 10 目标。
-%     dsoIp 默认 192.168.1.100，channel 默认 4，支持 1..4。
-%     sampleRateHz 默认 64e9 Hz，另支持 40/50/80/128 GSa/s。
-%     captureDurationSec 默认 1 ms（64 GSa/s 时采集 6400 万点），
+%     dsoIp 默认 192.168.1.2，channel 默认 2，在线支持 1..2。
+%     sampleRateHz 默认 40e9 Hz，另支持 50/64/80/128/160 GSa/s。
+%     captureDurationSec 默认 1 ms（40 GSa/s 时采集 4000 万点），
 %     timebasePositionSec 默认 1.2 ms（无静默窗设 0）。triggerSource 默认
-%     CHAN2，triggerSlope 默认 NEG，triggerLevelV 默认 0.4 V。
+%     AUX，triggerSlope 默认 NEG，triggerLevelV 默认 0.4 V。
 %     absToleranceUs / relToleranceUs 默认 0.5 / 0.05 µs。
 %     useMock / noPlots 默认 false。mockWaveform 可为实电压向量 (V)
 %     或 hil_dso_connect 模拟记录。captureMatPath 非空则仅读取离线 MAT。
 %     模拟或离线记录首点为 0 时，视为已从 PRI 0 起点截取。
 %
 % 输出参数：
-%   result - 1×1 struct，含配置通道 channel、匹配、漏检、多检计数，误差 (µs)、逐槽状态、
+%   result - 1×1 struct，channel 优先取文件记录的实际通道（兼容历史 CH4）。
+%            另含匹配、漏检、多检计数，误差 (µs)、逐槽状态、
 %            passed、jsonPath 及可选 pngPath。漏检的数值在 JSON 中为 null。
 %   scpiLog - N×1 string，可选的示波器命令记录，离线回放时为空。
 
@@ -31,9 +32,9 @@ end
 validateattributes(cfg,{'struct'},{'scalar'});
 mustBeNonzeroLengthText(cfg.sessionDir);
 defaults = struct('pushedTableJson',"",'targetsJson',"",'captureMatPath',"", ...
-    'dsoIp',"192.168.1.100",'channel',4,'sampleRateHz',64e9, ...
+    'dsoIp',"192.168.1.2",'channel',2,'sampleRateHz',40e9, ...
     'captureDurationSec',1e-3,'timebasePositionSec',1.2e-3, ...
-    'triggerSource',"CHAN2",'triggerSlope',"NEG",'triggerLevelV',0.4, ...
+    'triggerSource',"AUX",'triggerSlope',"NEG",'triggerLevelV',0.4, ...
     'absToleranceUs',0.5,'relToleranceUs',0.05,'noPlots',false, ...
     'useMock',false,'mockWaveform',[]);
 for key = string(fieldnames(defaults)).'
@@ -43,9 +44,11 @@ for key = ["pushedTableJson","targetsJson","captureMatPath"]
     mustBeTextScalar(cfg.(key));
     cfg.(key) = string(cfg.(key));
 end
-validateattributes(cfg.channel,{'numeric'},{'scalar','integer','>=',1,'<=',4});
+maxChannel = 2;
+if cfg.captureMatPath ~= "", maxChannel = 4; end
+validateattributes(cfg.channel,{'numeric'},{'scalar','integer','>=',1,'<=',maxChannel});
 validateattributes(cfg.sampleRateHz,{'numeric'},{'scalar','real','finite'});
-mustBeMember(cfg.sampleRateHz,[40e9 50e9 64e9 80e9 128e9]);
+mustBeMember(cfg.sampleRateHz,[40e9 50e9 64e9 80e9 128e9 160e9]);
 validateattributes(cfg.captureDurationSec,{'numeric'},{'scalar','real','positive','finite'});
 validateattributes(cfg.timebasePositionSec,{'numeric'},{'scalar','real','finite'});
 validateattributes(cfg.absToleranceUs,{'numeric'},{'scalar','real','finite','nonnegative'});
@@ -61,6 +64,10 @@ evalCfg.relToleranceSec = cfg.relToleranceUs*1e-6;
 evalCfg.enablePlot = ~cfg.noPlots;
 if cfg.captureMatPath ~= ""
     capture = hil_load_dso_waveform(cfg.captureMatPath);
+    if isfield(capture,'channel') && ~isempty(capture.channel)
+        validateattributes(capture.channel,{'numeric'},{'scalar','integer','>=',1,'<=',4});
+        cfg.channel = capture.channel;
+    end
     scpiLog = strings(0,1);
 else
     capture = read_scope(cfg);

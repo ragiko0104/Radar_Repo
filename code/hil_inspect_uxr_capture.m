@@ -3,7 +3,7 @@
 % 切换通道时将 captureMatPath 置空，再从第 2 节开始。脚本只读离线记录。
 if ~exist('sessionDir','var'),       sessionDir = ''; end          % 空时读 results/.current_session
 if ~exist('captureMatPath','var'),   captureMatPath = ''; end      % 空时取该通道最新记录
-if ~exist('channelMode','var'),      channelMode = 'rv'; end       % rv (CH3) / isar (CH1)
+if ~exist('channelMode','var'),      channelMode = 'rv'; end       % rv (CH2，兼容历史 CH3) / isar (CH1)
 if ~exist('rvSpectrumMode','var'),   rvSpectrumMode = 'floating'; end % floating / fixedPoint / idealTime
 if ~exist('plotPulseIndex','var'),   plotPulseIndex = 1; end       % RV 脉冲序号，从 1 开始
 if ~exist('isarTargetIndex','var'),  isarTargetIndex = 1; end      % 真值列表中的序号，从 1 开始
@@ -57,11 +57,15 @@ inspectMatPath = string(captureMatPath);
 autoSelect = inspectMatPath == "";
 if autoSelect
     assert(isfolder(uxrDir),'hil:MissingUxrDir','未找到会话采集目录 %s。',uxrDir);
-    pattern = "*_ch3.mat";
-    if strcmp(channelMode,'isar'), pattern = "*_ch1.mat"; end
-    records = dir(fullfile(uxrDir,pattern));
-    records = records(~[records.isdir]);
-    assert(~isempty(records),'hil:MissingCapture','目录 %s 下没有 %s 采集记录。',uxrDir,pattern);
+    inspectChannels = [2 3];
+    if strcmp(channelMode,'isar'), inspectChannels = 1; end
+    for inspectChannel = inspectChannels
+        records = dir(fullfile(uxrDir,"*_ch"+inspectChannel+".mat"));
+        if isempty(records), continue; end
+        records = records(~[records.isdir] & ~startsWith({records.name},'lo_debug_','IgnoreCase',true));
+        if ~isempty(records), break; end
+    end
+    assert(~isempty(records),'hil:MissingCapture','目录 %s 下没有 %s 采集记录。',uxrDir,channelMode);
     % 同一修改时刻按台架文件名中的毫秒时间戳取较新的一份。
     newest = find([records.datenum] == max([records.datenum]),1,'last');
     inspectMatPath = fullfile(uxrDir,records(newest).name);
@@ -70,11 +74,12 @@ assert(isfile(inspectMatPath),'hil:MissingCapture','示波器文件不存在，�
 assert(endsWith(inspectMatPath,".mat",'IgnoreCase',true),'hil:CaptureFormat','请选择 UXR 的 .mat 文件。');
 dsoCapture = hil_load_dso_waveform(inspectMatPath);
 assert(isfield(dsoCapture,'channel') && isnumeric(dsoCapture.channel) && ...
-    isscalar(dsoCapture.channel) && ismember(dsoCapture.channel,[1 3]), ...
-    'hil:CaptureChannel','%s 的 capture.channel 应为 1 或 3。',inspectMatPath);
-if (dsoCapture.channel == 3) ~= strcmp(channelMode,'rv')
-    assert(~autoSelect,'hil:CaptureChannel','文件名与实际通道 CH%d 不符，请检查 %s。', ...
-        dsoCapture.channel,inspectMatPath);
+    isscalar(dsoCapture.channel) && ismember(dsoCapture.channel,[1 2 3]), ...
+    'hil:CaptureChannel','%s 的 capture.channel 应为 1、2 或 3。',inspectMatPath);
+if autoSelect
+    assert(dsoCapture.channel == inspectChannel,'hil:CaptureChannel', ...
+        '文件名与实际通道 CH%d 不符，请检查 %s。',dsoCapture.channel,inspectMatPath);
+elseif (dsoCapture.channel == 1) ~= strcmp(channelMode,'isar')
     if dsoCapture.channel == 1
         channelMode = 'isar';
     else
@@ -183,7 +188,7 @@ if strcmp(channelMode,'rv')
 else
     validateattributes(isarTargetIndex,{'numeric'},{'scalar','integer','positive','<=',scene.nTargets});
 end
-% 复用标准入口的复合帧分流。CH3 段偏移为 0，CH1 从 RV 时长加间隔处取窗，
+% 复用标准入口的复合帧分流。RV 段偏移为 0，CH1 从 RV 时长加间隔处取窗，
 % 同时将真值推进至该历元。两路都要扣除示波器首样本相对触发沿的时刻。
 rxChain = string(channelMode);
 useTimeOrigin = true;
@@ -212,10 +217,11 @@ if result.ranRV
     cfar = rvRes.cfar;
     meas = rvRes.measurement;
     rangeKm = pc.fastTimeSec * scene.constants.c / 2e3;
-    figRvPc = figure('Name','CH3 六段脉压','Color','w','Visible',figVisible, ...
+    figRvPc = figure('Name',sprintf('CH%d 六段脉压',dsoCapture.channel),'Color','w','Visible',figVisible, ...
         'WindowStyle','normal','Position',[110 60 1160 780]);
     pcLayout = tiledlayout(figRvPc,3,2,'TileSpacing','compact','Padding','compact');
-    title(pcLayout,sprintf('CH3   |   脉冲 %d   |   %s   |   红圈为 CFAR 峰',plotPulseIndex,pc.localOscillatorMode));
+    title(pcLayout,sprintf('CH%d   |   脉冲 %d   |   %s   |   红圈为 CFAR 峰', ...
+        dsoCapture.channel,plotPulseIndex,pc.localOscillatorMode));
     for segIdx = 1:6
         axPc = nexttile(pcLayout);
         envelopeDb = max(-120,fpga.compare.safe_db(pc.compressed{segIdx}(plotPulseIndex,:)));
@@ -240,7 +246,7 @@ if result.ranRV
     detectedCount = matchedCount + meas.falseEstimateCount(plotPulseIndex);
     rangeErrM = meas.rawRangeErrorM(plotPulseIndex,:);
     velocityErrMps = meas.rawVelocityErrorMps(plotPulseIndex,:);
-    fprintf('CH3 检出 %d，匹配 %d/%d (%.1f%%)\n',detectedCount,matchedCount, ...
+    fprintf('CH%d 检出 %d，匹配 %d/%d (%.1f%%)\n',dsoCapture.channel,detectedCount,matchedCount, ...
         scene.nTargets,100*matchedCount/scene.nTargets);
     fprintf('原始误差（实测减真值） 距离均值 %+.4f m，RMS %.4f m，速度均值 %+.4f m/s，RMS %.4f m/s\n', ...
         mean(rangeErrM,'omitnan'),sqrt(mean(rangeErrM.^2,'omitnan')), ...

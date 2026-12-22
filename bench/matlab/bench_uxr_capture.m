@@ -1,21 +1,22 @@
 function result = bench_uxr_capture(cfg)
-%BENCH_UXR_CAPTURE 采集 UXR 通道，按需评估脉冲、测量距速和生成 ISAR 图像。
+%BENCH_UXR_CAPTURE 采集 DSOZ592A 通道，按需评估脉冲、测量距速和生成 ISAR 图像。
 %
 % 功能说明：
-%   CH2 负沿 0.4 V 触发，CH1 采 33.3 ms，CH3 采 1.3 ms，均为 200 MSa/s。
+%   默认背侧 AUX 负沿 0.4 V 触发，CH1 采 33.3 ms，CH2 采 1.3 ms，均为 200 MSa/s。
 %   两通道各留 0.1 ms 触发余量。单段缺失不超过 64 点且覆盖至少 99% 时按实测段评估。
-%   CH1 从静默窗后逐 PRI 估计谱峰相对噪声底的 SNR，CH3 统计整段 RV。
+%   CH1 从静默窗后逐 PRI 估计谱峰相对噪声底的 SNR，CH2 统计整段 RV。
 %
 % 输入参数：
 %   cfg - JSON 路径或标量 struct。sessionDir 为会话目录，channels 默认
-%         ["CH1","CH3"]，doAssess 默认 false，ipAddress 默认 192.168.1.100。
+%         ["CH1","CH2"]，doAssess 默认 false，dsoIp 默认 "192.168.1.2"（兼容 ipAddress）。
+%         triggerSource、triggerSlope 默认 "AUX"、"NEG"，triggerLevelV 默认 0.4 V。
 %         mockWaveforms 可按通道名提供电压向量 (V) 或驱动的模拟波形结构。
-%         processMode 默认 none，可选 rv（CH3）、isar（CH1）或 both。
+%         processMode 默认 none，可选 rv（CH2）、isar（CH1）或 both。
 %         targetsJson 为可选真值路径，默认 10 目标。mode 默认 A，可选 B；
 %         waveform 默认 zxt4，可选 rcs10、rv_rf。noPlots 默认 false。
 %
 % 输出参数：
-%   result - 标量 struct，含通道记录、MAT 路径和 JSON 摘要路径。
+%   result - 标量 struct，含通道记录、*_ch1.mat / *_ch2.mat 路径和 JSON 摘要路径。
 %            assessment 中 snrDb 为逐段估计值 (dB)，覆盖不足的段标记为空值。
 %            processing.rv 统计匹配率及未校准距速误差 (m、m/s)；
 %            processing.isar 含逐目标质量指标及可选预览图路径。
@@ -26,18 +27,23 @@ if ~isstruct(cfg)
 end
 validateattributes(cfg,{'struct'},{'scalar'});
 mustBeNonzeroLengthText(cfg.sessionDir);
-if ~isfield(cfg,'channels'), cfg.channels = ["CH1","CH3"]; end
+if ~isfield(cfg,'channels'), cfg.channels = ["CH1","CH2"]; end
 if ~isfield(cfg,'doAssess'), cfg.doAssess = false; end
-if ~isfield(cfg,'ipAddress'), cfg.ipAddress = '192.168.1.100'; end
+if ~isfield(cfg,'dsoIp')
+    cfg.dsoIp = "192.168.1.2";
+    if isfield(cfg,'ipAddress'), cfg.dsoIp = cfg.ipAddress; end
+end
+if ~isfield(cfg,'triggerSource'), cfg.triggerSource = "AUX"; end
+if ~isfield(cfg,'triggerSlope'), cfg.triggerSlope = "NEG"; end
+if ~isfield(cfg,'triggerLevelV'), cfg.triggerLevelV = 0.4; end
 if ~isfield(cfg,'mode'), cfg.mode = 'A'; end
 if ~isfield(cfg,'waveform'), cfg.waveform = 'zxt4'; end
 if ~isfield(cfg,'processMode'), cfg.processMode = 'none'; end
 if ~isfield(cfg,'noPlots'), cfg.noPlots = false; end
 channels = upper(strip(string(cfg.channels)));
 if isscalar(channels), channels = strip(split(channels,',')); end
-mustBeMember(channels,["CH1","CH3"]);
-assert(~isempty(channels) && numel(unique(channels)) == numel(channels), ...
-    'bench:Channels','通道列表为空或重复。');
+assert(isvector(channels) && ~isempty(channels) && all(ismember(channels,["CH1","CH2"])) && ...
+    numel(unique(channels)) == numel(channels),'bench:Channels','仅支持 CH1、CH2，通道列表不可为空或重复。');
 validateattributes(cfg.doAssess,{'logical','numeric'},{'scalar','binary'});
 validateattributes(cfg.noPlots,{'logical','numeric'},{'scalar','binary'});
 mustBeTextScalar(cfg.mode);
@@ -47,20 +53,16 @@ mustBeMember(upper(string(cfg.mode)),["A","B"]);
 mustBeMember(lower(string(cfg.waveform)),["zxt4","rcs10","rv_rf"]);
 processMode = lower(string(cfg.processMode));
 mustBeMember(processMode,["none","rv","isar","both"]);
-doRv = ismember(processMode,["rv","both"]) && any(channels == "CH3");
+doRv = ismember(processMode,["rv","both"]) && any(channels == "CH2");
 doIsar = ismember(processMode,["isar","both"]) && any(channels == "CH1");
 
-h = hil_default_config();
+dso = struct('ipAddress',string(cfg.dsoIp),'sampleRateHz',200e6,'timebasePositionSec',0, ...
+    'triggerSource',upper(string(cfg.triggerSource)),'triggerSlope',upper(string(cfg.triggerSlope)), ...
+    'triggerLevelV',cfg.triggerLevelV,'useMock',isfield(cfg,'mockWaveforms'));
+h = hil_default_config(struct('dso',dso));
 h.simCfg = rv_isar_default_config();
 h.simCfg.isar.bodyRotationMode = "coneSpin";
 h.tx.waveformType = "composite_rf";
-h.dso.ipAddress = string(cfg.ipAddress);
-h.dso.sampleRateHz = 200e6;
-h.dso.timebasePositionSec = 0;
-h.dso.triggerSource = "CHAN2";
-h.dso.triggerSlope = "NEG";
-h.dso.triggerLevelV = 0.4;
-h.dso.useMock = isfield(cfg,'mockWaveforms');
 processing = struct();
 if doRv || doIsar
     [h.simCfg,truth] = bench_apply_targets_config(h.simCfg,cfg);
@@ -95,7 +97,15 @@ records = repmat(struct('channel',"",'matPath',"",'sampleRateHz',0,'samples',0, 
 for k = 1:numel(channels)
     channel = channels(k);
     h.dso.channel = str2double(extractAfter(channel,"CH"));
-    h.dso.captureDurationSec = 1.3e-3 + (channel == "CH1") * 32e-3;
+    switch channel
+        case "CH1"
+            role = "isar";
+            % 33.3 ms × 200 MSa/s 浮点乘积略大于 6660000，避免驱动 ceil 多取一点。
+            h.dso.captureDurationSec = 33.3e-3 - eps(33.3e-3);
+        case "CH2"
+            role = "rv";
+            h.dso.captureDurationSec = 1.3e-3;
+    end
     wave = [];
     if h.dso.useMock
         if iscell(cfg.mockWaveforms)
@@ -116,14 +126,14 @@ for k = 1:numel(channels)
     records(k).samples = numel(capture.voltageV);
     records(k).durationSec = numel(capture.voltageV)/capture.sampleRateHz;
     if cfg.doAssess
-        a = assess_segments(capture);
+        a = assess_segments(capture,role);
         records(k).assessment = a;
         fprintf('%s %d/%d segments >= 25 dB, min SNR %.2f dB\n', ...
             channel,a.complete,a.expected,a.minSnrDb);
     end
-    if doRv && channel == "CH3"
+    if doRv && role == "rv"
         processing.rv = process_rv(capture,scene,h);
-    elseif doIsar && channel == "CH1"
+    elseif doIsar && role == "isar"
         processing.isar = process_isar(capture,scene,h,truth.targets,stem,cfg.noPlots);
     end
 end
@@ -145,7 +155,7 @@ capture = hil_dso_capture(conn,h,struct('saveMatPath',matPath));
 end
 
 function summary = process_rv(capture,scene,h)
-%PROCESS_RV 评估 CH3 六段回波。
+%PROCESS_RV 评估 CH2 六段回波。
 % 功能说明：只对已匹配目标统计原始误差，无匹配时均值和 RMS 为 NaN。
 % 输入参数：capture、scene、h 分别为标量采集、场景及 HIL 结构体。
 % 输出参数：summary 为含检测数、匹配率和距速误差 (m、m/s) 的标量结构体。
@@ -194,9 +204,13 @@ summary = struct('targetCount',numel(metrics),'validCount',nnz([metrics.valid]),
 fprintf('UXR ISAR valid %d/%d\n',summary.validCount,summary.targetCount);
 end
 
-function a = assess_segments(capture)
+function a = assess_segments(capture,role)
+%ASSESS_SEGMENTS 按采集用途统计有效段数和谱峰。
+% 功能说明：ISAR 逐 PRI 评估，RV 整段评估。
+% 输入参数：capture 为采集结构体，role 为 "isar" 或 "rv" 字符串标量。
+% 输出参数：a 为含段数、信噪比 (dB) 和峰值频率 (Hz) 的标量结构体。
 fs = capture.sampleRateHz;
-if capture.channel == 1
+if role == "isar"
     n = 32;
     durationSec = 1e-3;
     startSec = 1.2e-3;

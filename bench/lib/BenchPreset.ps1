@@ -98,11 +98,11 @@ function Read-SelfTestReport {
 }
 
 function Invoke-CountSelfTest {
-    Write-Host 'Keep B12 isolated from the 1.2 ms RV frame sync. Use the RV IF tap on UXR CH3.'
+    Write-Host 'Keep B12 isolated from the 1.2 ms RV frame sync. Use the RV IF tap on UXR CH2.'
     if ($ColdBoot) { Invoke-PresetStep boot @{Target='count'} }
     Invoke-PresetStep arm @{Target='count'}
     if (!$SkipAwg) { Invoke-PresetStep awg @{Waveform='rv_rf'} }
-    Invoke-PresetStep uxr @{Channels='CH3'; Waveform='rv_rf'; Process='rv'; AllowWithoutRelay=$true; NoPlots=[bool]$NoPlots}
+    Invoke-PresetStep uxr @{Channels='CH2'; Waveform='rv_rf'; Process='rv'; AllowWithoutRelay=$true; NoPlots=[bool]$NoPlots}
     $smoke = Invoke-PresetStep dryrun @{MaxFrames=10; RvMatchGateM=$RvMatchGateM}
     if ($WithIla) { Invoke-PresetStep ila @{Target='count'} }
     if ($DryRun) { return }
@@ -119,7 +119,7 @@ function Invoke-CountSelfTest {
         throw "Incomplete RV detection or timing. Check $($dir[0].FullName)\rv_error_summary.json"
     }
     if ($scope.expectedCount -ne $expectedCount -or $scope.detectedCount -ne $expectedCount -or
-        $scope.matchedCount -ne $expectedCount) { throw 'CH3 RV target mismatch' }
+        $scope.matchedCount -ne $expectedCount) { throw 'CH2 RV target mismatch' }
 }
 
 function Invoke-DdsSelfTest {
@@ -128,7 +128,8 @@ function Invoke-DdsSelfTest {
     Invoke-PresetStep dds-push @{LoOffsetUs=$LoOffsetUs}
     if (!$SkipAwg) { Invoke-PresetStep awg @{Waveform='zxt4'} }
     $trigger = if ($SkipAwg) { 'AWG CH3+ or external trigger' } else { 'AWG CH3+' }
-    Confirm-PresetStep "LO_PUSH_PASS, $trigger (33.2 ms frame period) reconnected to .1 B12, UXR CH2 negative edge at 0.4 V, UXR CH$Channel ready"
+    $edge = switch -Wildcard ($p.DsoTriggerSlope) { 'NEG*' { 'negative' } 'POS*' { 'positive' } default { 'either' } }
+    Confirm-PresetStep "LO_PUSH_PASS, $trigger (33.2 ms frame period) reconnected to .1 B12, UXR $($p.DsoTriggerSource) $edge edge at $($p.DsoTriggerLevelV) V, UXR CH$Channel ready"
     $table = "$presetSession\lo_pushed_table.json"
     $testResult.pushedTableJson = $table
     try {
@@ -150,7 +151,7 @@ function Invoke-DdsSelfTest {
 }
 
 function Invoke-HrrpSelfTest {
-    Confirm-PresetStep '.1 SD ready, LO restored to mixer, CH1 on beat tap, .2 COM23 bias manual, AWG B12 paused'
+    Confirm-PresetStep '.1 SD ready, .1 LO restored to mixer, .3 RV IF restored to UXR CH2, CH1 on beat tap, .2 COM23 bias manual, AWG B12 paused'
     if ($ColdBoot) { Invoke-PresetStep boot }
     $arm = @{DelayUs=$DelayUs}
     if ($cfg.PassRcmcRadius) { $arm.RcmcRadius = $RcmcRadius }

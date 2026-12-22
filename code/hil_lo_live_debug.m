@@ -3,23 +3,23 @@
 % 仅第 2 节 live 连接示波器。同一帧可反复运行第 3、4 节。
 % SSH -batch 示例（工程根目录）：captureSource='file'; sessionDir='会话名';
 % figVisible='off'; enableSaveOutputs=true; run('code/hil_lo_live_debug.m')
-if ~exist('dsoIp','var'),                  dsoIp = '192.168.1.100'; end
-if ~exist('dsoChannel','var'),             dsoChannel = 4; end              % CH1..4
-if ~exist('dsoSampleRateHz','var'),        dsoSampleRateHz = 64e9; end     % [40 50 64 80 128] GSa/s
-if ~exist('dsoCaptureDurationSec','var'),  dsoCaptureDurationSec = 1e-3; end % 1 PRI，64 GSa/s 时 6400 万点
+if ~exist('dsoIp','var'),                  dsoIp = '192.168.1.2'; end
+if ~exist('dsoChannel','var'),             dsoChannel = 2; end              % CH1..2，CH2 临时接衰减后的合路本振
+if ~exist('dsoSampleRateHz','var'),        dsoSampleRateHz = 40e9; end     % [40 50 64 80 128 160] GSa/s
+if ~exist('dsoCaptureDurationSec','var'),  dsoCaptureDurationSec = 1e-3; end % 1 PRI，40 GSa/s 时 4000 万点
 if ~exist('dsoTimebasePositionSec','var'), dsoTimebasePositionSec = 1.2e-3; end % 跳过静默窗，单次突发设 0
-if ~exist('dsoTriggerSource','var'),       dsoTriggerSource = 'CHAN2'; end % AUX / EXT / CHAN2 / IMMEDIATE
+if ~exist('dsoTriggerSource','var'),       dsoTriggerSource = 'AUX'; end % AUX / EXT / CHAN2 / IMMEDIATE
 if ~exist('dsoTriggerSlope','var'),        dsoTriggerSlope = 'NEG'; end    % POS / NEG / EITH
 if ~exist('dsoTriggerLevelV','var'),       dsoTriggerLevelV = 0.4; end
 if ~exist('dsoUseMock','var'),             dsoUseMock = false; end
 if ~exist('mockWaveform','var'),           mockWaveform = []; end % 实电压向量 (V) 或模拟器结构体
 
 if ~exist('captureSource','var'),     captureSource = 'live'; end % live / file / workspace
-if ~exist('enableSaveCapture','var'), enableSaveCapture = false; end % 仅 live，64M single 约 256 MB
+if ~exist('enableSaveCapture','var'), enableSaveCapture = false; end % 仅 live，40M single 约 160 MB
 if ~exist('sessionDir','var'),        sessionDir = ''; end % 绝对路径或 results 下短会话名
 if ~exist('pushedTableJson','var'),   pushedTableJson = ''; end % 已下发的量化起点优先
 if ~exist('targetsJson','var'),       targetsJson = ''; end % 无量化表时用目标真值，缺省用默认 10 目标
-if ~exist('captureMatPath','var'),    captureMatPath = ''; end % file 留空时选会话内本通道最新记录
+if ~exist('captureMatPath','var'),    captureMatPath = ''; end % file 留空时优先 lo_debug，历史 CH4 可指定完整路径
 if ~exist('figVisible','var'),        figVisible = 'on'; end
 if ~exist('enableSaveOutputs','var'), enableSaveOutputs = false; end
 if ~exist('saveDir','var'),           saveDir = ''; end % 默认每帧一个时间戳目录
@@ -52,9 +52,9 @@ mustBeTextScalar(captureMatPath);
 mustBeTextScalar(saveDir);
 validateattributes(enableSaveCapture,{'logical','numeric'},{'scalar','binary'});
 validateattributes(dsoUseMock,{'logical','numeric'},{'scalar','binary'});
-validateattributes(dsoChannel,{'numeric'},{'scalar','integer','>=',1,'<=',4});
+validateattributes(dsoChannel,{'numeric'},{'scalar','integer','>=',1,'<=',2});
 validateattributes(dsoSampleRateHz,{'numeric'},{'scalar','real','finite'});
-mustBeMember(dsoSampleRateHz,[40 50 64 80 128]*1e9);
+mustBeMember(dsoSampleRateHz,[40 50 64 80 128 160]*1e9);
 validateattributes(dsoCaptureDurationSec,{'numeric'},{'scalar','real','finite','positive'});
 validateattributes(dsoTimebasePositionSec,{'numeric'},{'scalar','real','finite'});
 
@@ -148,22 +148,33 @@ switch string(captureSource)
             % 包含会话根目录、uxr 和历次调试的时间戳子目录。
             records = dir(fullfile(inspectSessionDir,'**','*.mat'));
             records = records(~[records.isdir]);
+            [~,loOrder] = sort([records.datenum],'descend');
+            records = records(loOrder);
             loNames = lower(string({records.name}));
             loChannelTag = "ch"+dsoChannel;
-            loMatch = startsWith(loNames,"lo_debug_"+loChannelTag+"_") | endsWith(loNames,"_"+loChannelTag+".mat");
-            if ~any(loMatch)
-                loMatch = contains("_"+loNames,"_"+loChannelTag+"_") | loNames == loChannelTag+".mat";
+            % 先找本振直采，再检查其他同通道记录。CH2 的 200 MSa/s RV 不能作射频输入。
+            loDebug = startsWith(loNames,"lo_debug_"+loChannelTag+"_");
+            loMatch = contains("_"+loNames,"_"+loChannelTag+"_") | endsWith("_"+loNames,"_"+loChannelTag+".mat");
+            loOther = loMatch & ~startsWith(loNames,["lo_debug_","rv_debug_","isar_debug_"]);
+            for loIndex = [find(loDebug(:)); find(loOther(:))].'
+                loCandidate = hil_load_dso_waveform(fullfile(records(loIndex).folder,records(loIndex).name));
+                if loCandidate.sampleRateHz > 36e9
+                    inspectMatPath = loCandidate.sourcePath;
+                    dsoCapture = loCandidate;
+                    break
+                end
             end
-            records = records(loMatch);
-            assert(~isempty(records),'hil:MissingCapture','会话内没有 CH%d 记录，请指定 captureMatPath。',dsoChannel);
-            newest = find([records.datenum] == max([records.datenum]),1,'last');
-            inspectMatPath = string(fullfile(records(newest).folder,records(newest).name));
-        end
-        assert(isfile(inspectMatPath) && endsWith(inspectMatPath,".mat",'IgnoreCase',true), ...
-            'hil:MissingCapture','请选择有效的示波器 MAT 文件：%s。',inspectMatPath);
-        dsoCapture = hil_load_dso_waveform(inspectMatPath);
-        if string(captureMatPath) == "" && isfield(dsoCapture,'channel')
-            assert(isequal(dsoCapture.channel,dsoChannel),'hil:CaptureChannel','记录通道与文件名不符。');
+            clear loCandidate
+            assert(inspectMatPath ~= "",'hil:MissingCapture', ...
+                '会话内没有采样率高于 36 GSa/s 的 CH%d 本振记录，请指定 captureMatPath。',dsoChannel);
+            if isfield(dsoCapture,'channel')
+                assert(isequal(dsoCapture.channel,dsoChannel),'hil:CaptureChannel','记录通道与文件名不符。');
+            end
+        else
+            assert(isfile(inspectMatPath) && endsWith(inspectMatPath,".mat",'IgnoreCase',true), ...
+                'hil:MissingCapture','请选择有效的示波器 MAT 文件：%s。',inspectMatPath);
+            dsoCapture = hil_load_dso_waveform(inspectMatPath);
+            assert(dsoCapture.sampleRateHz > 36e9,'hil:LoNyquist','本振实射频采样率必须高于 36 GSa/s。');
         end
     case "workspace"
         assert(exist('dsoCapture','var') && isstruct(dsoCapture) && isscalar(dsoCapture) && ...

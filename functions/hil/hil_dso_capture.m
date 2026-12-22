@@ -95,7 +95,7 @@ end
 
 function trigger = configure_capture(conn,hilCfg)
 cfg = hilCfg.dso;
-mustBeMember(cfg.sampleRateHz,[200e6 1e9 40e9 50e9 64e9 80e9 128e9]);
+mustBeMember(cfg.sampleRateHz,[200e6 1e9 40e9 50e9 64e9 80e9 128e9 160e9]);
 trigger = upper(string(cfg.triggerSource));
 mustBeMember(trigger,["AUX","EXT","CHAN2","IMMEDIATE"]);
 if trigger ~= "IMMEDIATE"

@@ -2,7 +2,8 @@
 
 适用于通过 SSH 登录 `amd495`、使用 Windows PowerShell 5.1 的台架操作员。日常联调按本文执行。恢复接线、检查底层 Tcl、MATLAB 或仪器指令时查[原版底层操作手册](THREE_CHASSIS_END_TO_END_EXPERIMENT_GUIDE.md)，查单项参数见 [bench 速查](../bench/README.md)。
 
-> **先停触发，再配 DDS。** `.1` 只从 SD 卡启动。`.2 COM23` 只允许手动调偏。严禁提高 CH3、CH4 电平。每轮正式采集用新会话，任一步报错先停下核查。
+> **先停触发，再配 DDS。** `.1` 只从 SD 卡启动。`.2 COM23` 只允许手动调偏。严禁提高 AWG CH3、CH4 电平。每轮正式采集用新会话，任一步报错先停下核查。
+> **换机后重新标定**　先重跑 `.3` 的 `selftest_count` 和 `.1` 的 `selftest_dds`。核实两次实测结果后，将新会话分别填入 `bench/profiles/selftest_calibration.json` 的 `countSession` 和 `ddsSession`，再用 `-CalibrationJson` 联调。旧会话仅供历史复核。
 
 | 本轮目的 | 手工路线 | 预设入口 |
 |---|---|---|
@@ -11,7 +12,7 @@
 | 分机定位故障，再三机联调 | [三机箱分步自测流程](#三机箱分步自测流程) | `selftest_count` → `selftest_dds` → `selftest_hrrp` |
 | P0-1 单帧闭环、P0-2 拍频居中 | 第 2–5 节 | 第 5.3 节，单帧连续回放 |
 | P0-3 已有多帧循环源 | 第 2–3 节，按第 4 节校准后走第 6.1 节 | 第 6.1 节，外部循环播放 |
-| P0-3 台架一次只能装一帧 | 第 2–3 节，按第 4 节校准后走第 6.4 节逐历元循环 | 第 6.2 节为计划单播，先核对模式 A 失步风险 |
+| P0-3 按单帧 ARB 分批 | 第 2–3 节，按第 4 节校准后走第 6.4 节逐历元循环 | 第 6.2 节为计划单播，先核对模式 A 失步风险 |
 
 **手工和预设二选一。** 预设自行新建会话、预检并配置参与本轮的设备。两条路线都要完成人工确认和第 7 节收尾。下文按实操分步核对。`exp.ps1 -DryRun` 只打印计划，第 3.4 节 Python `--dry-run` 会写离线摘要。
 
@@ -19,19 +20,21 @@
 
 ### 1.1 接线和电平
 
-单帧 33.2 ms，由 1.2 ms RV 和 32 个 1 ms ISAR 脉冲周期组成。两种模式均用 CH3、CH4 的 `frame_sync`，在帧头触发。
+示波器为 Keysight **DSOZ592A**（59 GHz，最高 160 GSa/s，单通道 100 Mpts、双通道每路 50 Mpts）。`uxr` 命令、`UxrIp` 和 `uxr/` 目录沿用原名。AWG 为 Keysight **M8195A**（M9502A 机箱，选件 `004,16G,SEQ`），阶段 1 沿用 ARB 和原分批上传流程，硬件 Sequence 上传留到阶段 2。
+
+单帧 33.2 ms，由 1.2 ms RV 和 32 个 1 ms ISAR 脉冲周期组成。两种模式均用 AWG CH3、CH4 的 `frame_sync`，在帧头触发。
 
 | 起点 | 连接与用途 | 必查设置 |
 |---|---|---|
 | AWG CH1 | 射频前端功分，去斜拍频至 `.2`，带通下变频至 `.3` | **0.5 Vpp / 0 V** |
 | AWG CH3+ | 正相端直连 `.1 B12`（`trigger0`），不经功分 | **0.8 Vpp / +0.4 V**，上升沿 |
-| AWG CH3- | 反相端直连 UXR CH2 | DC50，**NEG 下降沿，0.4 V** |
+| AWG CH3- | 反相端直连 DSOZ592A 背侧 `AUX` | **NEG 下降沿，0.4 V** |
 | AWG CH4 | 一分二功分至 `.3` 和 `.2` 外触发 | **1.0 Vpp / +0.5 V**，上升沿，核对实际负载下功分后电平 |
 | `.1` 合路 RF | 射频前端去斜混频器 LO 口 | 12–18 GHz 本振 |
-| 拍频 / RV 监视 | `.2` 前级 −20 dB 耦合抽头至 UXR CH1，`.3` 前级 RV 中频抽头至 UXR CH3 | 两路 DC50，CH2 专作触发 |
-| 10 MHz 参考源 | 功分至 AWG、UXR、射频前端和三台 47DR | 确认全部共参考 |
+| 拍频 / RV 监视 | `.2` 前级 −20 dB 耦合抽头至示波器 CH1，`.3` 前级 RV 中频抽头至 CH2 | 两路 DC50，`.1` 本振自测时 CH2 临时改接衰减后的合路 RF |
+| 10 MHz 参考源 | 功分至 AWG、DSOZ592A、射频前端和三台 47DR | 确认全部共参考 |
 
-> **LVCMOS18 红线**　CH3、CH4 严守表中幅度和偏置。无触发时先查正反相端、功分、负载与触发沿，禁止加压试通。
+> **LVCMOS18 红线**　AWG CH3、CH4 严守表中幅度和偏置。无触发时先查正反相端、功分、负载与触发沿，禁止加压试通。
 
 ### 1.2 固定网络、JTAG 和串口
 
@@ -41,7 +44,7 @@
 | `.1` DDS / 1 | `192.168.10.1:5000` | `02:00:00:00:00:01` | 12000 LO / ACK | **仅 SD 卡 `BOOT.BIN`** | COM31–35 预留 |
 | `.2` HRRP / 2 | `192.168.10.2:5000` | `02:00:00:00:00:02` | 12001 HRRP | `47DRHRRP0002` | COM21 UART，22 备用，**COM23 仅手动调偏**，24 PL2303GT，25 预留 |
 | `.3` count / 3 | `192.168.10.3:5000` | `02:00:00:00:00:03` | 12002 RV | `47DRCOUNT001` | COM11 UART，12 备用，**COM13 脚本调偏**，14/15 CH342 |
-| 仪器 LAN | AWG `192.168.1.102`，UXR `192.168.1.100:5025` | — | — | 千兆仪器网 | — |
+| 仪器 LAN | M8195A `192.168.1.3`，DSOZ592A `192.168.1.2` | — | — | 千兆仪器网 | — |
 
 三板经同一 10GbE 交换机接服务器光口，全路径开 Jumbo，MTU ≥ 9000。JTAG 枚举串为表中 SN 加 `A`。COM11、COM21 均为 115200 8N1，COM13 为 9600 bps。
 
@@ -83,7 +86,7 @@ Set-Location 'M:\MatlabProj\lms\FPGA_HRRP_UDP_opticalInjection\RV_ISAR_Path'
 | 检查 | 放行条件 |
 |---|---|
 | 10GbE | `192.168.10.100/24` 为 `Preferred`，网卡 `Up`，收发均 ≥ 10 Gbps，IPv4 MTU ≥ 9000（台架设 9000） |
-| 仪器与 JTAG | AWG、UXR 均能 ping 通，XSCT 列出 `47DRCOUNT001A` 和 `47DRHRRP0002A`。ping 通过后仍须看实际仪器回读 |
+| 仪器与 JTAG | AWG、DSOZ592A 均能 ping 通，XSCT 列出 `47DRCOUNT001A` 和 `47DRHRRP0002A`。ping 通过后仍须看实际仪器回读 |
 | 串口与端口 | 只读枚举 COM11、13、21、23，UDP 12000、12001、12002 全空闲 |
 | 服务器 P1 接口 | HRRP Tcl 有 `-ltx`、`-status_only`，中继有 `step2x10`、`--lo-relock-first`、`--rv-truth`、`--eval-rv-csv`，viewer 有成像、相位及后端开关，RV 有 `rcs_pulse_cache`，MD_ZT 有 `loStartSecPerPulse`、`tipGateSearchBoundsM`、`cyclicMode` |
 
@@ -155,11 +158,11 @@ Get-Content -LiteralPath "$s\targets_truth.json" -Encoding UTF8
 
 按 **1. 运动参数测量机箱 `selftest_count` → 2. 波形产生机箱 `selftest_dds` → 3. 匹配滤波机箱 `selftest_hrrp`** 逐项验收。每项可独立预演，例如 `.\bench\exp.ps1 run-preset -Preset selftest_dds -DryRun`。预设只需运行该项的一键命令，手动排查时改用相应代码块。独立自测从第 2.1 节完成登录后用下列分项预检，避免要求无关机箱在线。
 
-**换线前暂停触发、关闭相关 RF 输出。** 保持第 1.1 节的共参考、负载和电平，AWG CH3− 始终接 UXR CH2，触发为 NEG、0.4 V。每轮保留 `SESSION=` 目录。预设在该目录生成 `selftest_count_result.json`、`selftest_dds_result.json` 或 `selftest_hrrp_result.json`。只在 `passed=true` 时进入下一步。失败时查看 `error` 与 `logs`。手动路线按相同判据检查分步产物。
+**换线前暂停触发、关闭相关 RF 输出。** 保持第 1.1 节的共参考、负载和电平，AWG CH3− 始终接示波器背侧 AUX，触发为 NEG、0.4 V。每轮保留 `SESSION=` 目录。预设在该目录生成 `selftest_count_result.json`、`selftest_dds_result.json` 或 `selftest_hrrp_result.json`。只在 `passed=true` 时进入下一步。失败时查看 `error` 与 `logs`。手动路线按相同判据检查分步产物。
 
 ### 1. 运动参数测量机箱 `.3`
 
-AWG CH1 经前端至 RV 支路，UXR CH3 取 RV 中频，AWG CH4 经功分触发 `.3`。隔离 `.1` 的 B12，短帧期间避免给它连续触发。`rv_rf` 默认 4 散射点、10 目标，每帧 1.2 ms，共 76,800,000 点，双 `frame_sync`。仅手动 `awg -Waveform rv_rf -ApplyMicroMotion` 时开启该短帧微动。
+AWG CH1 经前端至 RV 支路，示波器 CH2 取 RV 中频，AWG CH4 经功分触发 `.3`。隔离 `.1` 的 B12，短帧期间避免给它连续触发。`rv_rf` 默认 4 散射点、10 目标，每帧 1.2 ms，共 76,800,000 点，双 `frame_sync`。仅手动 `awg -Waveform rv_rf -ApplyMicroMotion` 时开启该短帧微动。
 
 一键执行 `.\bench\exp.ps1 run-preset -Preset selftest_count -WithIla`。需要烧录时加 `-ColdBoot`，仅作用于 `.3`。有等效外部短帧源时可用 `-SkipAwg`。不抓 ILA 时去掉 `-WithIla`，并省略手动流程中的 `ila`。
 
@@ -169,7 +172,7 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag count) -replace '^SESSION=', ''
 # 冷启动时先执行 .\bench\exp.ps1 boot -Target count -Session $s
 .\bench\exp.ps1 arm -Target count -Session $s
 .\bench\exp.ps1 awg -Waveform rv_rf -Session $s
-.\bench\exp.ps1 uxr -Channels CH3 -Process rv -AllowWithoutRelay -Session $s
+.\bench\exp.ps1 uxr -Channels CH2 -Process rv -AllowWithoutRelay -Session $s
 .\bench\exp.ps1 dryrun -MaxFrames 10 -Session $s
 .\bench\exp.ps1 ila -Target count -Session $s
 ```
@@ -180,7 +183,7 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag count) -replace '^SESSION=', ''
 
 **A. 会话目录离线复核**　[`code/hil_inspect_uxr_capture.m`](../code/hil_inspect_uxr_capture.m)
 
-上文 `.\bench\exp.ps1 uxr -Channels CH3 -Process rv ...` 落盘后，默认以 `channelMode='rv'` 只读加载会话中最新的 `uxr\*_ch3.mat`。查看原始波形、单边功率谱、6 段脉压和 CFAR 峰，对照真值检查距速解算误差。有 CH1 记录时可设 `channelMode='isar'` 复核距离像和成像结果。
+上文 `.\bench\exp.ps1 uxr -Channels CH2 -Process rv ...` 落盘后，默认以 `channelMode='rv'` 只读加载会话中最新的 `uxr\*_ch2.mat`。排除 `lo_debug_*` 后，若无 CH2 记录则回退到历史 `*_ch3.mat`。查看原始波形、单边功率谱、6 段脉压和 CFAR 峰，对照真值检查距速解算误差。有 CH1 记录时可设 `channelMode='isar'` 复核距离像和成像结果。
 
 - `sessionDir` 可填绝对路径或 `results/` 下的短目录名，留空默认读 `results/.current_session`。切换通道时设 `captureMatPath=''`，从第 2 节重跑。
 - `rvSpectrumMode` 默认 `'floating'`，可改为 `'fixedPoint'` 或 `'idealTime'`。`doStandardPlot=true` 加画标准图，`enableSave=true` 导出 PNG 到会话的 `uxr\manual_inspect`，两项默认均为 `false`。
@@ -195,11 +198,11 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag count) -replace '^SESSION=', ''
 
 **B. 示波器直采与测速测距调参**　[`code/hil_rv_live_debug.m`](../code/hil_rv_live_debug.m)
 
-**实采前确认 AWG 正在循环播放 `rv_rf`，UXR CH2 触发和 CH3 中频信号均已正常接入。** 脚本将单帧回波送入 RV 链路，可查看原始时域波形、单边功率谱、时频图及 6 段脉压与 CFAR 检测结果。
+**实采前确认 AWG 正在循环播放 `rv_rf`，背侧 AUX 触发和 CH2 中频信号均已正常接入。** 脚本将单帧回波送入 RV 链路，可查看原始时域波形、单边功率谱、时频图及 6 段脉压与 CFAR 检测结果。
 
 - `captureSource` 默认 `'live'` 直采，`'file'` 读文件，`'workspace'` 复用内存中的 `dsoCapture`。此脚本的 `sessionDir` 留空时不读会话指针，默认用工程场景。
-- 示波器默认 `dsoIp='192.168.1.100'`、`dsoChannel=3`、`dsoSampleRateHz=200e6`、`dsoNumSamples=260000`。采样率也可从 `[1 40 50 64 80 128]*1e9` 中选一档，提高采样率时同步增加点数以覆盖 1.2 ms。40–128 GSa/s 自动抗混叠降采样后送入 RV 链路，保留原始波形绘图。
-- 触发默认 `dsoTriggerSource='CHAN2'`、`dsoTriggerSlope='NEG'`、`dsoTriggerLevelV=0.4`。`dsoTimebasePositionSec` 设置记录起点相对触发沿的偏移，默认 0 秒。
+- 示波器默认 `dsoIp='192.168.1.2'`、`dsoChannel=2`、`dsoSampleRateHz=200e6`、`dsoNumSamples=260000`。采样率也可从 `[1 40 50 64 80 128 160]*1e9` 中选一档，改档时先核对存储深度能否覆盖 1.2 ms。40–160 GSa/s 自动抗混叠降采样后送入 RV 链路，保留原始波形绘图。
+- 触发默认 `dsoTriggerSource='AUX'`、`dsoTriggerSlope='NEG'`、`dsoTriggerLevelV=0.4`。`dsoTimebasePositionSec` 设置记录起点相对触发沿的偏移，默认 0 秒。
 - 默认 `enableSaveCapture=true`，仅实采时按时间戳另存 `.mat`。`figVisible` 取 `'on'`（默认）或 `'off'`。`enableSaveOutputs` 默认 `false`，设为 `true` 导出 3 张 PNG 和 `assess_rv_measurement_p1.csv`。指定会话后默认输出到 `uxr\rv_debug\<时间戳>`，未指定时输出到 `results\rv_debug\<时间戳>`。
 
 **桌面 MATLAB**　打开脚本，将 `sessionDir` 设为本轮会话路径，确认 `captureSource='live'`、`saveDir=''`。按 `Ctrl+Enter` 依次运行第 1–4 节。仅第 2 节的 `'live'` 分支连接示波器。采完后在命令窗口执行 `cfarOverrides = struct('falseAlarmProbability',1e-5);`。每次改值后**只重跑第 3、4 节**，对比同一帧的 `rvAssessTable` 和图形，无需重采。
@@ -212,7 +215,7 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag count) -replace '^SESSION=', ''
 & 'M:\Software\Matlab2026b\bin\matlab.exe' -batch "sessionDir='$s'; captureSource='live'; figVisible='off'; enableSaveOutputs=true; run('$PWD\code\hil_rv_live_debug.m')"
 ```
 
-**SSH 离线回放并导出 PNG/CSV**　默认取指定会话中最新的 `uxr\*_ch3.mat`。要回放刚直采的帧，在 `run` 前将 `captureMatPath` 设为实采时打印的 `.mat` 绝对路径。
+**SSH 离线回放并导出 PNG/CSV**　默认优先查找会话中最新的 `rv_debug_ch2_*.mat` 或 `uxr_*_ch2.mat`，排除 `lo_debug_*`。无 CH2 回波时才回退到历史 `*_ch3.mat`。可在 `run` 前将 `captureMatPath` 设为具体文件的绝对路径。
 
 ```powershell
 & 'M:\Software\Matlab2026b\bin\matlab.exe' -batch "sessionDir='$s'; captureSource='file'; figVisible='off'; enableSaveOutputs=true; run('$PWD\code\hil_rv_live_debug.m')"
@@ -222,13 +225,13 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag count) -replace '^SESSION=', ''
 
 ### 2. 波形产生机箱 `.1`
 
-**默认将 `.1` 合路 12–18 GHz 射频经衰减器接至 UXR CH4，无需拆 CH1 拍频抽头。** 核对衰减量、输入量程和通带。改采其他通道时，在 `lo-eval` 或 `run-preset -Preset selftest_dds` 中传 `-Channel 1..4`（如 `-Channel 1`），同步调整接线。
+**停触发并关闭相关 RF 输出，断开 CH2 的 `.3` RV 中频抽头，临时将 `.1` 合路 12–18 GHz 射频经衰减器接至示波器 CH2。** CH1 保持接拍频抽头。核对衰减量、输入量程和通带。`lo-eval` 和 `run-preset -Preset selftest_dds` 仅接受 `-Channel 1..2`，改用 CH1 时同步调整接线。
 
 **先在 M8195A 面板点 Stop，接好 AWG CH3+ → `.1` B12 并保持连线。** 热插拔 B12 产生的接触抖动沿可能让 `.1` 锁在随机相位。预设提示 `reconnected` 时只需确认连线，切勿拔插。运行前确认 `.1` 已从 SD 启动、AWG 已停止输出、射频接线就绪。
 
 保持 AWG 停止输出，依次运行 `dds` 和 `dds-push`。`dds` 载入 `chassis18_H.mat` 时若遇到旧循环（`busy=1`），会自动停止旧循环，等板卡空闲后清队列并重试一次配置。`dds-push` 只用 UDP 12000 向 `.1` 下发表，模式 A 用 `step2x10`，模式 B 用 `burst`。同一会话不会覆盖已下发的表。
 
-- **已载入 `zxt4`（推荐）**　按下方分步操作，或一键执行 `.\bench\exp.ps1 run-preset -Preset selftest_dds -SkipAwg`。确认 `LO_PUSH_PASS` 后在 M8195A 面板点 **Run**，核对 33.2 ms 帧同步、UXR CH2 负沿 0.4 V 和采集通道，再执行 `lo-eval`。外部 33.2 ms 触发源也可用 `-SkipAwg`，同样在推表成功后才开启。
+- **已载入 `zxt4`（推荐）**　按下方分步操作，或一键执行 `.\bench\exp.ps1 run-preset -Preset selftest_dds -SkipAwg`。确认 `LO_PUSH_PASS` 后在 M8195A 面板点 **Run**，核对 33.2 ms 帧同步、背侧 AUX 负沿 0.4 V 和采集通道，再执行 `lo-eval`。外部 33.2 ms 触发源也可用 `-SkipAwg`，同样在推表成功后才开启。
 - **仍是 `.3` 自测的 1.2 ms 短帧**　执行 `.\bench\exp.ps1 run-preset -Preset selftest_dds`。分步时去掉下方 `preflight` 的 `-SkipAwg`，确认 `LO_PUSH_PASS` 后执行 `.\bench\exp.ps1 awg -Waveform zxt4 -Session $s`。该命令自动启动 33.2 ms 输出，无需再点 Run。
 
 ```powershell
@@ -237,26 +240,26 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag dds) -replace '^SESSION=', ''
 # zxt4 已载入，AWG 为 Stop，B12 保持连接
 .\bench\exp.ps1 dds -Session $s
 .\bench\exp.ps1 dds-push -Session $s
-if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 负沿 0.4 V 和 CH4 就绪后输入 YES') -ne 'YES') { throw '暂停采集' }
-.\bench\exp.ps1 lo-eval -Session $s -SampleRateGSa 64 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson "$s\lo_pushed_table.json"
+if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 背侧 AUX 负沿 0.4 V 和 CH2 本振输入就绪后输入 YES') -ne 'YES') { throw '暂停采集' }
+.\bench\exp.ps1 lo-eval -Session $s -SampleRateGSa 40 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson "$s\lo_pushed_table.json"
 ```
 
-**采样窗口**　UXR CH4 会将 40 GSa/s 请求量化为 64 GSa/s，4000 万点只覆盖 0.625 ms，会截断后半段目标。示波器左边界置于触发后 1.2 ms，默认按 **64 GSa/s 采集 6400 万点**，覆盖 PRI 0 的完整 1.0 ms。
+**采样窗口**　`lo-eval` 默认跳过 1.2 ms 静默窗，在 CH2 以 **40 GSa/s** 采满 PRI 0 的 1.0 ms，共 40 Mpts，低于双通道每路 50 Mpts。40 GSa/s 是原生档位（160/4），高于 12–18 GHz 本振所需的 36 GSa/s，且是 200 MSa/s 的 200 倍。请求 64 GSa/s 可能被量化到 80 GSa/s，导致记录截断。改档时按实际采样率和可用存储深度核对时长。
 
 **验收**　表内 `lo_result=0`，默认 10 个活动槽。`lo_eval_*.json` 中 `matchedCount=expectedCount=10`、`missingCount=extraCount=0`，`maxAbsErrUs≤0.5`、`maxRelErrUs≤0.05`，控制台打印 `LO_EVAL_PASS`。相对误差已去除公共偏置，同时查看 `rmsRelErrUs`。
 
-`-PushedTableJson` 优先使用活动槽的量化起点，已含偏置。省略时按初距、交替频偏与调频斜率推算。`-CaptureMat` 读取离线波形，首点时间为 0 的离线记录按已截到 PRI 0 处理。无静默窗需另开模式 B 会话，使用 `dds -CycleMode single`、`dds-push`、稀疏外触发及 `lo-eval -TimebaseDelayMs 0`。`-SampleRateGSa` 可取 40、50、64、80、128。
+`-PushedTableJson` 优先使用活动槽的量化起点，已含偏置。省略时按初距、交替频偏与调频斜率推算。`-CaptureMat` 读取离线波形，首点时间为 0 的离线记录按已截到 PRI 0 处理。无静默窗需另开模式 B 会话，使用 `dds -CycleMode single`、`dds-push`、稀疏外触发及 `lo-eval -TimebaseDelayMs 0`。`-SampleRateGSa` 可取 40、50、64、80、128、160。离线报告优先记录采集文件中的实际通道。
 
 #### MATLAB 手动直采 1 ms 本振与时频/脉压对比
 
 [`code/hil_lo_live_debug.m`](../code/hil_lo_live_debug.m)
 
-手动采集一个 1 ms 射频合路本振周期（PRI 0），也可回放 `.mat` 或复用内存中的同一帧。查看局部时域波形、10–20 GHz 时频图和 8–22 GHz 分段功率谱，直接核对 12.0–14.8 GHz（DAC1 第二奈奎斯特区）与 14.8–18.0 GHz（DAC0 第一奈奎斯特区）的平均功率及差值 `loBandDiffDb`（DAC1 − DAC0）。在全带脉压包络上对照实测峰与理想起始时延，用 `loDelayTable` 逐目标核对绝对误差和扣除公共偏置后的相对误差。
+手动采集一个 1 ms 射频合路本振周期（PRI 0），也可回放 `.mat` 或复用内存中的同一帧。查看局部时域波形、10–20 GHz 时频图和 8–22 GHz 分段功率谱（40 GSa/s 时仅 20 GHz 以内有效），直接核对 12.0–14.8 GHz（DAC1 第二奈奎斯特区）与 14.8–18.0 GHz（DAC0 第一奈奎斯特区）的平均功率及差值 `loBandDiffDb`（DAC1 − DAC0）。在全带脉压包络上对照实测峰与理想起始时延，用 `loDelayTable` 逐目标核对绝对误差和扣除公共偏置后的相对误差。
 
 - `captureSource='live'` 默认直采，`'file'` 回放文件，`'workspace'` 复用工作区中的 `dsoCapture`。`sessionDir` 可填绝对路径或 `results/` 下的短目录名。脚本优先读取会话内的 `lo_pushed_table.json`，没有量化表时自动读取 `targets_truth.json`。
-- 示波器默认 `dsoChannel=4`、`dsoSampleRateHz=64e9`、`dsoCaptureDurationSec=1e-3`（6400 万点）。`dsoTimebasePositionSec=1.2e-3` 跳过静默窗，单次突发无静默窗时设为 `0`。
-- 触发默认 `dsoTriggerSource='CHAN2'`、`dsoTriggerSlope='NEG'`、`dsoTriggerLevelV=0.4`（CH2 负沿，0.4 V）。
-- 6400 万点单精度波形约占 256 MB，默认 `enableSaveCapture=false`。需归档原始 `.mat` 时，在实采前设为 `true`。
+- 示波器默认 `dsoChannel=2`、`dsoSampleRateHz=40e9`、`dsoCaptureDurationSec=1e-3`（4000 万点）。`dsoTimebasePositionSec=1.2e-3` 跳过静默窗，单次突发无静默窗时设为 `0`。
+- 触发默认 `dsoTriggerSource='AUX'`、`dsoTriggerSlope='NEG'`、`dsoTriggerLevelV=0.4`（背侧 AUX 负沿，0.4 V）。
+- 4000 万点单精度波形约占 160 MB，默认 `enableSaveCapture=false`。需归档原始 `.mat` 时，在实采前设为 `true`。
 - 默认 `enableSaveOutputs=false`，设为 `true` 导出 `lo_tf_spectrum.png`、`lo_pulse_compression_eval.png`、`lo_delay_table.csv` 和 `lo_band_power.csv`。指定会话后默认输出到 `uxr\lo_debug\<时间戳>`，重复导出遇到同名文件时另建时间戳子目录，不覆盖历史结果。
 
 **桌面 MATLAB**　打开 `code/hil_lo_live_debug.m`，将 `sessionDir` 设为本轮会话路径，确认 `captureSource='live'`，按 `Ctrl+Enter` 依次运行第 1–4 节完成一帧实采。仅第 2 节的 `'live'` 分支连接示波器。
@@ -269,7 +272,7 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 & 'M:\Software\Matlab2026b\bin\matlab.exe' -batch "sessionDir='$s'; captureSource='live'; figVisible='off'; enableSaveOutputs=true; run('$PWD\code\hil_lo_live_debug.m')"
 ```
 
-**SSH 离线回放已保存的 `.mat`**　将 `captureSource` 改为 `'file'`，默认读取会话内本通道最新的 `.mat`。要回放指定帧，在 `run` 前将 `captureMatPath` 设为该文件的绝对路径。
+**SSH 离线回放已保存的 `.mat`**　设 `captureSource='file'`，脚本优先找 `lo_debug_ch2_*.mat`，只接受实际采样率高于 36 GSa/s 的记录，跳过 200 MSa/s 的 RV 文件。用 `captureMatPath` 指定绝对路径可回放历史 CH4 文件。
 
 ```powershell
 & 'M:\Software\Matlab2026b\bin\matlab.exe' -batch "sessionDir='$s'; captureSource='file'; figVisible='off'; enableSaveOutputs=true; run('$PWD\code\hil_lo_live_debug.m')"
@@ -277,7 +280,7 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 
 ### 3. 匹配滤波机箱 `.2` 与三机箱联调
 
-**从 UXR CH4 拆下 `.1` 合路 RF，接回混频器 LO 口，核对 UXR CH1 仍接拍频 −20 dB 抽头。** 恢复 AWG CH4 功分至 `.3` 和 `.2`，手动确认 COM23 偏压，DDS 配置完成前暂停 B12。此轮用 33.2 ms 的完整 `zxt4`。
+**停触发并关闭相关 RF 输出，将 `.1` 合路 RF 接回混频器 LO 口，将 `.3` RV 中频抽头接回示波器 CH2，核对 CH1 仍接拍频 −20 dB 抽头。** 恢复 AWG CH4 功分至 `.3` 和 `.2`，手动确认 COM23 偏压，DDS 配置完成前暂停 B12。此轮用 33.2 ms 的完整 `zxt4`。
 
 推荐将前两项 `SESSION=` 的目录短名分别填入 [selftest_calibration.json](../bench/profiles/selftest_calibration.json) 的 `countSession`（`.3`）和 `ddsSession`（`.1`）。联调时只需指定这个文件，无需反复输入两个长目录名。
 
@@ -315,7 +318,7 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag hrrp) -replace '^SESSION=', ''
 
 [`code/hil_isar_live_debug.m`](../code/hil_isar_live_debug.m)
 
-闭环中继开始下发表后，用 UXR CH1 观察去斜拍频。默认由 CH2 下降沿 0.4 V 触发，按 **200 MSa/s 采集 33.3 ms**（666 万点），覆盖 1.2 ms 的 RV 段与间隙、32 ms ISAR 和 0.1 ms 余量。
+闭环中继开始下发表后，用示波器 CH1 观察去斜拍频。默认由背侧 AUX 下降沿 0.4 V 触发，按 **200 MSa/s 采集 33.3 ms**（666 万点），覆盖 1.2 ms 的 RV 段与间隙、32 ms ISAR 和 0.1 ms 余量。
 
 - `sessionDir` 填联调会话绝对路径或 `results` 下短名。`captureSource='live'` 实采并默认保存 MAT，`'file'` 读取会话内最新 CH1 MAT（可用 `captureMatPath` 指定），`'workspace'` 复用工作区的 `dsoCapture`。
 - `motionSource='auto'` 依次尝试 `'manifest'`（`frame_manifest.jsonl` 下发值）、`'rv_csv'`（`rv_frames.csv` 实测值）和 `'truth'`（场景真值）。可显式指定来源，用 `motionFrameIndex` 选对应帧，默认 `'last'`。清单已含中继距偏，勿用 `motionRangeOffsetM` 再补一次。
@@ -511,7 +514,7 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag fft) -replace '^SESSION=', ''
 **离线验证已通过，新增在线调参与双机箱流程尚未真机上板实测。** 本节直接用已知目标初距和径向速度，免 `.3` 测速测距。按[完整指南第 12 节](THREE_CHASSIS_END_TO_END_EXPERIMENT_GUIDE.md#第-12-节-双机箱宽带回放)准备回放源、固件和触发，跳过 `boot -Target all`、常规 `arm`、`dds`、`dryrun` 和 `capture start`。
 
 1. **匹配波形。** 6 µs / 10–18 GHz 回波与 4.5 µs / 12–18 GHz 本振的斜率均为 1333.33 MHz/µs。回波扫到 12 GHz 的时刻为到达后 +1.5 µs。推荐 +50 MHz 偏置，实际本振相对起点为 +1.4625 µs，由 Python 自动计算。200 MS/s 下 4096 点 FFT 截取 1024 个 bin，距离窗宽 5.625 m。
-2. **准备 `.1`。** 暂停 B12，沿用 SD 卡固件，无需重编。MATLAB 侧仅把 `compileChassis18` 的脉宽配置为 4.5 µs，再装载波形与标定表。纯 ISAR 单次触发可选 `setBurstMode(true)` 配 `--lo-mode burst`。步进本振用 `step2x10`，若保留 1.2 ms 静默窗，须让 B12 提前相应时间。两种方式的 CH4 都对齐 ISAR 起点。退出 MATLAB 释放 12000。
+2. **准备 `.1`。** 暂停 B12，沿用 SD 卡固件，无需重编。MATLAB 侧仅把 `compileChassis18` 的脉宽配置为 4.5 µs，再装载波形与标定表。纯 ISAR 单次触发可选 `setBurstMode(true)` 配 `--lo-mode burst`。步进本振用 `step2x10`，若保留 1.2 ms 静默窗，须让 B12 提前相应时间。两种方式的 AWG CH4 都对齐 ISAR 起点。退出 MATLAB 释放 12000。
 3. **初始化 `.2`。** 暂停触发，手动调偏，勿向 COM23 发命令。第一行仅冷启动时执行，已按第 3.1 节烧好 `6us_d1` 可跳过。核对 XSCT、COM21 和 `hrrp boot PASS` 后再执行第二行。
 
 ```powershell
@@ -699,7 +702,7 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag gui) -replace '^SESSION=', ''
 .\bench\exp.ps1 capture stop -Service receiver -Session $s
 .\bench\exp.ps1 capture status -Session $s
 .\bench\exp.ps1 ila -TimeoutSec 120 -Session $s
-.\bench\exp.ps1 uxr -Channels CH1,CH3 -Assess -Waveform zxt4 -Session $s
+.\bench\exp.ps1 uxr -Channels CH1,CH2 -Assess -Waveform zxt4 -Session $s
 .\bench\exp.ps1 capture stop -Service all -Session $s
 .\bench\exp.ps1 eval-single -BinIndex last -Waveform zxt4 -PhaseComp auto -Session $s
 ```
@@ -707,7 +710,7 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag gui) -replace '^SESSION=', ''
 | 产物 | 查什么 |
 |---|---|
 | `ila\*_timing.csv` | `processing start to MAC complete` 必须有有效记录。脚本打印的余量为 33.2 ms 减该段用时 |
-| `uxr\*.mat`、`uxr\*.json` | 200 MSa/s 依次采 CH1 全帧 33.2 ms、CH3 RV 1.2 ms。`-Assess` 统计 CH1 的 32 段与 CH3 的 1 整段。`complete` 计 SNR ≥ 25 dB 的段数，同时看 `minSnrDb`、`peakHz` 和 `passed` |
+| `uxr\*.mat`、`uxr\*.json` | 200 MSa/s 依次采 CH1 33.3 ms、CH2 1.3 ms，各含 0.1 ms 余量。`-Assess` 统计 CH1 的 32 个 ISAR 脉冲和 CH2 的 1.2 ms RV 整段。`complete` 计 SNR ≥ 25 dB 的段数，同时看 `minSnrDb`、`peakHz` 和 `passed` |
 | `eval_single` 下 CSV、JSON、PNG | `EVAL_SINGLE_DONE` 后按 `truthId` 对照，`targetId` 为实测零基槽。全检按初距排序匹配，漏检按最近初距，缺描述符按配置顺序。用会话真值生成参考，基础 MATLAB 的 FFT 二维归一化循环互相关（2D NCC）无需图像处理工具箱 |
 | 单帧指标 | `ncc` 为相关峰值，`shiftRgBins`、`shiftAzBins` 为实测相对参考的有符号距离、方位偏移。`alignRgBins`、`alignAzBins` 才是对实测图施加的循环移位 |
 
@@ -747,7 +750,7 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag gui) -replace '^SESSION=', ''
 
 ## 6. 场景二 · 多帧采集与微动识别（P0-3）
 
-**先算段容量。** 64 GSa/s × 33.2 ms = **2.1248 GSa = 2,124,800,000 点/帧**。2 GiSa = 2,147,483,648 点，单段仅容一帧。连续存放 K 帧至少需要 K 倍单帧点数，另计间隙、段对齐等开销。先确认当前 AWG 模式的可用内存和波形长度。当前 2 GiSa 台架推荐按第 6.4 节逐历元独立循环。
+**先算段容量。** AWG 以 64 GSa/s 播放 33.2 ms，每帧 **2,124,800,000 点**。连续存放 K 帧至少需要 K 倍单帧点数，另计间隙、段对齐等开销。`16G` 选件不改变阶段 1 的 ARB 单段和分批限制。核对当前模式的可用段容量后，按第 6.4 节逐历元独立循环。
 
 路径 A / B 区分播放方式，板卡模式见第 1 节。手工采集均从**新会话**开始，先完成第 2–3 节并沿用已确认的校准值。
 
@@ -843,7 +846,7 @@ $s = Read-Host '粘贴本轮预设打印的 SESSION 绝对路径（仅路径）'
 | 选周期 | 默认 `best_cycle` 按可用 CPI 数、有效距速帧数、是否符合预期长度、较新周期依次择优，选一个周期。无完整候选时按物理历元拼接两端并去重。`merge_cycles` 则跨周期逐历元择优 |
 | 核实结果 | 查 `eval_md\eval_md_*.json` 的 `cyclicInfo`。先看 `detected`、`applied`、`numWraps`、`cycleLength`，再看 `firstFrameId`、`lastFrameId`、`numCompleteCycles`、`selectedCycleIndex`。对照 `excludedWrapFrameIds`、`excludedWrapCpis` 与 `selectedCpis`。`force` 下仅有 `applied=true` 不能证明检测到了回卷 |
 
-### 6.2 路径 B · 2 GiSa 分批单次播放
+### 6.2 路径 B · ARB 分批单次播放
 
 > **模式 A 注意**　以下手工和预设路线都用 `-UseSchedule` 跨批单播，中继只启动一次。按计划外推不会重锁 `.1`。长时间停 AWG 重烧后，`.1` 不会随下一次 B12 自动重新对齐。当前实板推荐第 6.4 节每批独立循环、停采重锁。若要稀疏单次触发，须同步改配 `.1` 和 CH3（`isar_frame_sync`）。
 
@@ -914,7 +917,7 @@ Get-Content -LiteralPath "$s\frame_manifest.jsonl" -Tail 1 -Encoding UTF8
 
 **推荐每批独立循环，批内 RV 驱动后续 ISAR。** 每批新建会话，重新 `capture start`，由新中继自动重锁 `.1`。采满后先 `capture stop` 停掉中继，再停 AWG、烧录下一批。各批无需保留上一批的运动参数。
 
-**K = 1 · 当前 2 GiSa M8195A**
+**K = 1 · 阶段 1 单帧 ARB 回放**
 
 1. 依次采集 `0:0.2:2.0 s` 的 11 个物理历元。每批按第 2 节新建会话 `$s`，沿用第 4.4 节校准文件。用 `-EpochSec` 指定本批 RV 段起始历元 `t_k`（秒，默认 `0`），AWG 烧录后连续循环播放这一帧。下例取 `t_k = 0.2 s`，`zxt4` 可换为 `rcs10`。`multiframe` 仍按计划单播。底层 MATLAB 示例见[完整指南](THREE_CHASSIS_END_TO_END_EXPERIMENT_GUIDE.md)第 5.1 节。
 2. 确认 `AWG_TX_DONE` 后启动采集。首帧 `RV(t_k)` 驱动后续稳态 `ISAR(t_k + 0.0012)`，不用 `-CyclicPlayback` 或 `-UseSchedule`。`t_k > 0` 时可加 `-NoRvError`，避免按 `t = 0` 真值误报距速偏差。
@@ -958,7 +961,7 @@ Get-Content -LiteralPath "$s\frame_manifest.jsonl" -Tail 1 -Encoding UTF8
 | UDP 端口被占、会话串用 | 核对 `-Session $s` 与 `procs.json`，查对应会话的 `capture status`。确认归属后停旧服务。**严禁复用 `session_live_fixg5` 或已有正式日志的目录**。保留原数据，重新 `init` |
 | 预检失败、VIO 不就绪或找不到探针 | 核对 `Preferred`、MTU、JTAG SN 和 UART 日志。用 `arm -StatusOnly` 查原始状态，确认 BIT 与 LTX 同模式。恢复链路后再正式 `arm` |
 | DDS 绑定失败、`lo_error` 增长或末脉冲缺失 | 查 12000 占用、`frame_manifest.jsonl`、中继 stderr、`.1` 装表结果及模式组合。核对 CH3/4 都为 `frame_sync`，停采、停 B12 后再配置 |
-| AWG 后台安静、UXR 无触发 | 峰值扫描期间可能无输出。查 `awg` 双流日志和 `AWG_TX_DONE`，进程退出不能证明上传成功。再查 CH3- 到 CH2、NEG 0.4 V 及中继是否仍运行 |
+| AWG 后台安静、UXR 无触发 | 峰值扫描期间可能无输出。查 `awg` 双流日志和 `AWG_TX_DONE`，进程退出不能证明上传成功。再查 AWG CH3- 到背侧 AUX、NEG 0.4 V 及中继是否仍运行 |
 | 自定义目标出现 `burst delay` 或 `burst concurrency conflict` | 核对单位和运动参数。有效 LO 起点须落在 0–900 µs，同一时刻重叠的描述符不得超过 5 个。先用 `dryrun` 检查本次打包 |
 | 无 `RV_ERR_SUMMARY` | `capture stop` 可能直接终止中继。查 `-NoRvError` 和 CSV，停采后用 `rv-error` 补算。`capture status` 只有在会话根目录有 `rv_error_summary.json` 时才显示摘要 |
 | GPU 未启用、图像刷新慢 | receiver 的 stderr 查 `ISAR CPU fallback`。`ISAR_TIMING` 的 `read_ms` 是读盘解码，`compute_ms` 是计算，`plot_ms` 是绘图和存图。约 22 ms 仅供计算耗时对照。无 GUI 且不存图时 `plot_ms` 为 0。Matplotlib 刷新可能慢于帧率 |

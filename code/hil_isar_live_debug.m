@@ -1,13 +1,13 @@
 %% 1. 示波器参数、会话与运动参数来源、工程初始化
 % 首次按 Ctrl+Enter 逐节执行。已有工作区变量优先，可选中赋值语句按 F9 改参。
 % 仅第 2 节 live 连接示波器。同一帧重跑第 3、4 节，单独换观察目标只需跑第 4 节。
-if ~exist('dsoIp','var'),                  dsoIp = '192.168.1.100'; end
-if ~exist('dsoChannel','var'),             dsoChannel = 1; end % 1..4，CH1 为去斜拍频抽头
+if ~exist('dsoIp','var'),                  dsoIp = '192.168.1.2'; end
+if ~exist('dsoChannel','var'),             dsoChannel = 1; end % 1..2，CH1 为去斜拍频抽头
 if ~exist('dsoSampleRateHz','var'),        dsoSampleRateHz = 200e6; end % 200e6 或 1e9
 if ~exist('dsoCaptureDurationSec','var'),  dsoCaptureDurationSec = 33.3e-3; end % RV + ISAR + 0.1 ms
 if ~exist('dsoTimebasePositionSec','var'), dsoTimebasePositionSec = 0; end % 记录左端相对触发沿 (s)
 % 只采 ISAR 时，可设 dsoTimebasePositionSec = 1.2e-3 和 dsoCaptureDurationSec = 32.1e-3。
-if ~exist('dsoTriggerSource','var'),       dsoTriggerSource = 'CHAN2'; end % AUX / EXT / CHAN2 / IMMEDIATE
+if ~exist('dsoTriggerSource','var'),       dsoTriggerSource = 'AUX'; end % AUX / EXT / CHAN2 / IMMEDIATE
 if ~exist('dsoTriggerSlope','var'),        dsoTriggerSlope = 'NEG'; end % POS / NEG / EITH
 if ~exist('dsoTriggerLevelV','var'),       dsoTriggerLevelV = 0.4; end
 if ~exist('dsoUseMock','var'),             dsoUseMock = false; end
@@ -65,7 +65,7 @@ else
 end
 validateattributes(enableSaveCapture,{'logical','numeric'},{'scalar','binary'});
 validateattributes(dsoUseMock,{'logical','numeric'},{'scalar','binary'});
-validateattributes(dsoChannel,{'numeric'},{'scalar','integer','>=',1,'<=',4});
+validateattributes(dsoChannel,{'numeric'},{'scalar','integer','>=',1,'<=',2});
 validateattributes(dsoSampleRateHz,{'numeric'},{'scalar','real','finite'});
 mustBeMember(dsoSampleRateHz,[200e6 1e9]);
 validateattributes(dsoCaptureDurationSec,{'numeric'},{'scalar','real','finite','positive'});
@@ -187,7 +187,8 @@ switch string(captureSource)
             records = records(~[records.isdir]);
             names = lower(string({records.name}));
             tag = "ch"+dsoChannel;
-            records = records(contains("_"+names,"_"+tag+"_") | endsWith("_"+names,"_"+tag+".mat"));
+            isarMatch = contains("_"+names,"_"+tag+"_") | endsWith("_"+names,"_"+tag+".mat");
+            records = records(isarMatch & ~startsWith(names,["lo_debug_","rv_debug_"]));
             assert(~isempty(records),'hil:MissingCapture','会话内没有 CH%d 记录，请指定 captureMatPath。',dsoChannel);
             newest = find([records.datenum] == max([records.datenum]),1,'last');
             inspectMatPath = string(fullfile(records(newest).folder,records(newest).name));

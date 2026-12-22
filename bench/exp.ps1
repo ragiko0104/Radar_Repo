@@ -25,8 +25,8 @@ param(
     [ValidateSet(0,200000,240000)][int]$Samples, [switch]$StatusOnly,
     [string]$ModelFile, [double]$SilenceMs, [ValidateRange(1,32)][int]$Subframes,
     [ValidateSet('motion','burst','single')][string]$CycleMode,
-    [ValidateRange(1,4)][int]$Channel,
-    [ValidateSet(40,50,64,80,128)][int]$SampleRateGSa, [double]$CaptureDurationMs, [double]$TimebaseDelayMs,
+    [ValidateRange(1,2)][int]$Channel,
+    [ValidateSet(40,50,64,80,128,160)][int]$SampleRateGSa, [double]$CaptureDurationMs, [double]$TimebaseDelayMs,
     [ValidateNotNullOrEmpty()][string]$PushedTableJson, [ValidateNotNullOrEmpty()][string]$CaptureMat,
     [ValidateRange(1,2147483647)][int]$MaxFrames = 3, [double]$DtSec = 0,
     [double]$LoOffsetUs, [double]$RangeOffsetM, [switch]$UseSchedule,
@@ -45,7 +45,7 @@ param(
     [ValidateSet('stdout','stderr')][string]$Stream = 'stdout',
     [ValidateRange(1,2147483647)][int]$Tail = 50, [switch]$Follow,
     [ValidateRange(1,2147483647)][int]$TimeoutSec = 120, [switch]$Immediate,
-    [string[]]$Channels = @('CH1','CH3'), [switch]$Assess, [switch]$AllowWithoutRelay,
+    [string[]]$Channels = @('CH1','CH2'), [switch]$Assess, [switch]$AllowWithoutRelay,
     [ValidateSet('none','rv','isar','both')][string]$Process = 'none',
     [ValidateSet('zxt4','rcs10','multiframe','rv_rf')][string]$Waveform = 'zxt4', [switch]$ApplyMicroMotion,
     [double]$EpochSec = 0,
@@ -115,8 +115,9 @@ SSH 可先用 capture start -MaxCpiFrames 1，接收器退出后保留 relay。�
 .\exp.ps1 dds -CycleMode single -Mode B
 @dds-push 独立向 .1 下发真值本振表，保存 lo_pushed_table.json。保持 B12 暂停。
 .\exp.ps1 dds-push [-TargetsJson 路径] [-LoOffsetUs -0.095]
-@lo-eval 默认在 UXR CH4 直采经衰减的本振并脉压测时延。可用 -CaptureMat 离线重算。
-.\exp.ps1 lo-eval [-Channel 1..4] -SampleRateGSa 64 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson 路径 [-NoPlots]
+@lo-eval 默认将衰减后的本振临时接入 UXR CH2（DSOZ592A），40 GSa/s，背侧 AUX 负沿 0.4 V。可用 -CaptureMat 离线重算。
+采样率可选 40、50、64、80、128、160 GSa/s。更改采样率时请核对实际采样率、存储深度和采集时长。
+.\exp.ps1 lo-eval [-Channel 1..2] -SampleRateGSa 40 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson 路径 [-NoPlots]
 @dryrun 接收 RV 数据并验证打包，不向 .1 或 .2 发包。
 .\exp.ps1 dryrun -MaxFrames 3 -DtSec 0 -RangeOffsetM -90 -LoOffsetUs -0.095
 .\exp.ps1 dryrun -TargetsJson .\motion.json -RvMatchGateM 500 -RvErrorInterval 1
@@ -157,9 +158,9 @@ viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu�
 .\exp.ps1 ila -Target count
 @eval-latency 离线汇总板内、主机及到包时延到 latency_summary.json。
 .\exp.ps1 eval-latency -Session 目录
-@uxr 中继运行时按顺序采集示波器通道。独立采集可用 -AllowWithoutRelay。
-.\exp.ps1 uxr -Channels CH1,CH3 -Assess -Waveform zxt4 -Process both
-.\exp.ps1 uxr -Channels CH3 -Process rv -AllowWithoutRelay
+@uxr 默认依次采集 DSOZ592A CH1 ISAR 拍频、CH2 RV 中频，背侧 AUX 负沿 0.4 V。独立采集可用 -AllowWithoutRelay。
+.\exp.ps1 uxr -Channels CH1,CH2 -Assess -Waveform zxt4 -Process both
+.\exp.ps1 uxr -Channels CH2 -Process rv -AllowWithoutRelay
 .\exp.ps1 uxr -Channels CH1 -Process isar -NoPlots
 @eval-single 选最新完整帧或从 1 开始编号的完整帧，可改用 -BinFile 路径。
 .\exp.ps1 eval-single -BinIndex last -Waveform rcs10 -PhaseComp model_ca -NoPlots
@@ -186,8 +187,8 @@ zxt4 / rcs10 用 -EpochSec 指定单帧 RV 起始历元（秒，非负，默认 
 .\exp.ps1 eval-md -TargetIds "0,3,7" -HrrpFrameIds "4..6" -Epochs "0,0.2,0.4" -DryRun
 @run-preset 新建会话，预检并依次配置、采集、评估。仅 -ColdBoot 烧录，-Yes 跳过确认。
 .\exp.ps1 run-preset -Preset selftest_count [-ColdBoot] [-SkipAwg] [-WithIla] -DryRun
-.\exp.ps1 run-preset -Preset selftest_dds [-Channel 1..4] [-SkipAwg] -DryRun
-selftest_dds 默认使用 UXR CH4，推表后用 zxt4 恢复 33.2 ms 帧同步。已有外部 33.2 ms 触发或已播放 zxt4 时可用 -SkipAwg 跳过 AWG 预检与下发。
+.\exp.ps1 run-preset -Preset selftest_dds [-Channel 1..2] [-SkipAwg] -DryRun
+selftest_dds 默认使用 UXR CH2，40 GSa/s，AUX 负沿 0.4 V。推表后用 zxt4 恢复 33.2 ms 帧同步。已有外部 33.2 ms 触发或已播放 zxt4 时可用 -SkipAwg 跳过 AWG 预检与下发。
 .\bench\exp.ps1 run-preset -Preset selftest_hrrp -CalibrationJson .\bench\profiles\selftest_calibration.json -DryRun
 .\exp.ps1 run-preset -Preset selftest_hrrp -CountSelfTestSession 目录 -DdsSelfTestSession 目录 -DryRun
 前置结果缺省时须确认两项自测均已通过，可用 -SkipPrereqCheck 显式跳过。
@@ -839,8 +840,9 @@ function Invoke-Capture {
 
 function Invoke-UxrCapture {
     param([string[]]$Channels, [string]$Process, [bool]$NoPlots)
-    Invoke-MatlabEntry bench_uxr_capture @{channels=$Channels; doAssess=[bool]$Assess; waveform=$Waveform
-        processMode=$Process.ToLowerInvariant(); noPlots=$NoPlots; ipAddress=$p.UxrIp}
+    $options = $dsoOptions + @{channels=$Channels; doAssess=[bool]$Assess; waveform=$Waveform
+        processMode=$Process.ToLowerInvariant(); noPlots=$NoPlots}
+    Invoke-MatlabEntry bench_uxr_capture $options
 }
 
 function Invoke-IlaCapture {
@@ -898,7 +900,7 @@ function Invoke-DdsPush {
 }
 
 function Invoke-LoEval {
-    $options = @{dsoIp=$p.UxrIp; channel=$Channel; sampleRateHz=$SampleRateGSa*1e9; captureDurationSec=$CaptureDurationMs/1000
+    $options = $dsoOptions + @{channel=$Channel; sampleRateHz=$SampleRateGSa*1e9; captureDurationSec=$CaptureDurationMs/1000
                  timebasePositionSec=$TimebaseDelayMs/1000; noPlots=[bool]$NoPlots}
     if ($PushedTableJson) { $options.pushedTableJson = Get-BenchPath $PushedTableJson }
     if ($CaptureMat) { $options.captureMatPath = Get-BenchPath $CaptureMat }
@@ -1087,6 +1089,11 @@ if ([double]::IsNaN($TrackGateM) -or [double]::IsInfinity($TrackGateM) -or $Trac
 }
 if ($CyclicPlayback) { $DtSec = $EpochStepSec }
 $p = Import-BenchProfile $Profile
+if (!$p.ContainsKey('DsoTriggerSource')) { $p.DsoTriggerSource = 'AUX' }
+if (!$p.ContainsKey('DsoTriggerSlope')) { $p.DsoTriggerSlope = 'NEG' }
+if (!$p.ContainsKey('DsoTriggerLevelV')) { $p.DsoTriggerLevelV = 0.4 }
+$dsoOptions = @{dsoIp=$p.UxrIp; triggerSource=$p.DsoTriggerSource
+                triggerSlope=$p.DsoTriggerSlope; triggerLevelV=$p.DsoTriggerLevelV}
 if (!$SessionRoot) { $SessionRoot = "$($p.RvRoot)\results" }
 if ($Command -in 'init','run-preset' -and $Session) { throw 'Use -SessionRoot for a new session' }
 if ($CountSelfTestSession) { $CountSelfTestSession = Resolve-SelfTestSession $CountSelfTestSession }
@@ -1188,9 +1195,9 @@ if (!$PSBoundParameters.ContainsKey('Samples')) { $Samples = $p.Samples }
 if (!$PSBoundParameters.ContainsKey('SilenceMs')) { $SilenceMs = $p.SilenceMs }
 if (!$PSBoundParameters.ContainsKey('Subframes')) { $Subframes = $p.Subframes }
 if ($Command -eq 'lo-eval' -or $Preset -eq 'selftest_dds') {
-    if (!$PSBoundParameters.ContainsKey('Channel')) { $Channel = if ($p.ContainsKey('LoChannel')) { $p.LoChannel } else { 4 } }
+    if (!$PSBoundParameters.ContainsKey('Channel')) { $Channel = if ($p.ContainsKey('LoChannel')) { $p.LoChannel } else { 2 } }
     if (!$PSBoundParameters.ContainsKey('SampleRateGSa')) {
-        $SampleRateGSa = if ($p.ContainsKey('LoSampleRateGSa')) { $p.LoSampleRateGSa } else { 64 }
+        $SampleRateGSa = if ($p.ContainsKey('LoSampleRateGSa')) { $p.LoSampleRateGSa } else { 40 }
     }
     if (!$PSBoundParameters.ContainsKey('CaptureDurationMs')) { $CaptureDurationMs = $p.LoCaptureDurationMs }
     if (!$PSBoundParameters.ContainsKey('TimebaseDelayMs')) { $TimebaseDelayMs = $p.LoTimebaseDelayMs }
@@ -1370,8 +1377,8 @@ switch ($Command) {
     }
     uxr {
         $Channels = @(($Channels -join ',').Split(',') | ForEach-Object { $_.Trim().ToUpperInvariant() })
-        if (($Channels | Where-Object { $_ -notin 'CH1','CH3' } | Measure-Object).Count -or
-            @($Channels | Select-Object -Unique).Count -ne $Channels.Count) { throw 'Use CH1,CH3 without duplicates' }
+        if (($Channels | Where-Object { $_ -notin 'CH1','CH2' } | Measure-Object).Count -or
+            @($Channels | Select-Object -Unique).Count -ne $Channels.Count) { throw 'Use CH1,CH2 without duplicates' }
         if (!$AllowWithoutRelay) {
             Write-Host 'Require running managed relay'
             $running = Get-BenchManagedProcesses $Session relay | Where-Object state -eq 'running'

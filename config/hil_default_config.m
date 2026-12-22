@@ -85,7 +85,7 @@ validateattributes(awg.markerPulseWidthSec, {'double'}, {'scalar','real','finite
 validateattributes(awg.amplitudeVpp, {'double'}, {'vector','numel',3,'real','finite','positive'});
 validateattributes(awg.offsetV, {'double'}, {'vector','numel',3,'real','finite'});
 mustBeMember(hilCfg.dso.interface, ["inst0","hislip0"]);
-mustBeMember(hilCfg.dso.sampleRateHz, [200e6 1e9 40e9 50e9 64e9 80e9 128e9]);
+mustBeMember(hilCfg.dso.sampleRateHz, [200e6 1e9 40e9 50e9 64e9 80e9 128e9 160e9]);
 if ~isempty(hilCfg.dso.timebasePositionSec)
     validateattributes(hilCfg.dso.timebasePositionSec,{'numeric'},{'scalar','real','finite'});
 end

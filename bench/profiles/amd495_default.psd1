@@ -14,8 +14,11 @@
     MatlabResearchLibRoot = 'M:\MatlabProj\lms\FPGA_HRRP_UDP_opticalInjection\matlab_research_lib'
 
     HostIp = '192.168.10.100'
-    AwgIp = '192.168.1.102'
-    UxrIp = '192.168.1.100'
+    AwgIp = '192.168.1.3'
+    UxrIp = '192.168.1.2'
+    DsoTriggerSource = 'AUX'
+    DsoTriggerSlope = 'NEG'
+    DsoTriggerLevelV = 0.4
     Dds = @{
         Ip = '192.168.10.1'; Mac = '02:00:00:00:00:01'; BoardId = 1
         Port = 5000; HostPort = 12000 # SD only
@@ -87,8 +90,8 @@
     LoOffsetUs = -0.095
     LoPriSec = 0.001
     LoAckTimeoutMs = 200
-    LoChannel = 4
-    LoSampleRateGSa = 64
+    LoChannel = 2
+    LoSampleRateGSa = 40
     LoCaptureDurationMs = 1.0
     LoTimebaseDelayMs = 1.2
     DefaultModelFile = 'build\compress_20261207_232359\chassis18_H.mat'

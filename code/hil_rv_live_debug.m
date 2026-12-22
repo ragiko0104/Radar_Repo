@@ -1,11 +1,11 @@
 %% 1. 示波器参数、会话真值与路径初始化
 % 首次用 Ctrl+Enter 顺序执行。已有工作区变量优先，选中赋值语句按 F9 可改值。
 % 仅第 2 节的 live 分支连接仪器。采完后只运行第 3、4 节即可比较同一帧。
-if ~exist('dsoIp','var'),                  dsoIp = '192.168.1.100'; end
-if ~exist('dsoChannel','var'),             dsoChannel = 3; end       % 1..4，CH3 为 .3 RV 中频抽头
-if ~exist('dsoSampleRateHz','var'),        dsoSampleRateHz = 200e6; end % 200e6 或 [1 40 50 64 80 128] 中一档 × 1e9
+if ~exist('dsoIp','var'),                  dsoIp = '192.168.1.2'; end
+if ~exist('dsoChannel','var'),             dsoChannel = 2; end       % 1..2，CH2 为 .3 RV 中频抽头
+if ~exist('dsoSampleRateHz','var'),        dsoSampleRateHz = 200e6; end % 200e6 或 [1 40 50 64 80 128 160] 中一档 × 1e9
 if ~exist('dsoNumSamples','var'),          dsoNumSamples = 260000; end % 200 MSa/s 下 1.2 ms + 0.1 ms 余量
-if ~exist('dsoTriggerSource','var'),       dsoTriggerSource = 'CHAN2'; end % AUX / EXT / CHAN2 / IMMEDIATE
+if ~exist('dsoTriggerSource','var'),       dsoTriggerSource = 'AUX'; end % AUX / EXT / CHAN2 / IMMEDIATE
 if ~exist('dsoTriggerSlope','var'),        dsoTriggerSlope = 'NEG'; end    % POS / NEG / EITH
 if ~exist('dsoTriggerLevelV','var'),       dsoTriggerLevelV = 0.4; end
 if ~exist('dsoTimebasePositionSec','var'), dsoTimebasePositionSec = 0; end % 记录左端相对触发沿的时刻 (s)
@@ -46,7 +46,7 @@ mustBeTextScalar(sessionDir);
 mustBeTextScalar(targetsJson);
 mustBeTextScalar(saveDir);
 validateattributes(enableSaveCapture,{'logical','numeric'},{'scalar','binary'});
-validateattributes(dsoChannel,{'numeric'},{'scalar','integer','>=',1,'<=',4});
+validateattributes(dsoChannel,{'numeric'},{'scalar','integer','>=',1,'<=',2});
 validateattributes(dsoNumSamples,{'numeric'},{'scalar','real','finite','integer','positive','<=',flintmax});
 validateattributes(dsoSampleRateHz,{'numeric'},{'scalar','real','finite','positive'});
 validateattributes(dsoTimebasePositionSec,{'numeric'},{'scalar','real','finite'});
@@ -108,19 +108,28 @@ switch string(captureSource)
         inspectMatPath = string(captureMatPath);
         if inspectMatPath == ""
             assert(inspectSessionDir ~= "",'hil:MissingSession','请指定 captureMatPath 或 sessionDir。');
-            uxrDir = fullfile(inspectSessionDir,'uxr');
-            pattern = "*_ch"+dsoChannel+".mat";
-            records = dir(fullfile(uxrDir,pattern));
+            % 调试原始记录可位于时间戳子目录。CH2 也用于 LO，绝不自动选入本振文件。
+            records = dir(fullfile(inspectSessionDir,'**','*.mat'));
             records = records(~[records.isdir]);
-            assert(~isempty(records),'hil:MissingCapture','%s 下没有 %s。',uxrDir,pattern);
+            rvNames = lower(string({records.name}));
+            rvChannel = dsoChannel;
+            rvSuffix = endsWith(rvNames,"_ch"+rvChannel+".mat") & ~startsWith(rvNames,"lo_debug_");
+            rvMatch = startsWith(rvNames,"rv_debug_ch"+rvChannel+"_") | (startsWith(rvNames,"uxr_") & rvSuffix);
+            if ~any(rvMatch), rvMatch = rvSuffix; end
+            if ~any(rvMatch) && dsoChannel == 2
+                rvChannel = 3;
+                rvMatch = endsWith(rvNames,"_ch3.mat") & ~startsWith(rvNames,"lo_debug_");
+            end
+            records = records(rvMatch);
+            assert(~isempty(records),'hil:MissingCapture','会话内没有 CH%d 的 RV 记录，请指定 captureMatPath。',dsoChannel);
             newest = find([records.datenum] == max([records.datenum]),1,'last');
-            inspectMatPath = fullfile(uxrDir,records(newest).name);
+            inspectMatPath = string(fullfile(records(newest).folder,records(newest).name));
         end
         assert(isfile(inspectMatPath) && endsWith(inspectMatPath,".mat",'IgnoreCase',true), ...
             'hil:MissingCapture','请选择有效的示波器 MAT 文件：%s。',inspectMatPath);
         dsoCapture = hil_load_dso_waveform(inspectMatPath);
         if string(captureMatPath) == "" && isfield(dsoCapture,'channel')
-            assert(isequal(dsoCapture.channel,dsoChannel),'hil:CaptureChannel', ...
+            assert(isequal(dsoCapture.channel,rvChannel),'hil:CaptureChannel', ...
                 '记录通道与文件名不符，请检查 %s。',inspectMatPath);
         end
     case "workspace"
@@ -139,7 +148,7 @@ fprintf('UXR 实际 %d 点，%.9g MSa/s，timeOriginSec = %.12g s，场景共 %d
 % 更高采样率的中频记录只在换帧时抗混叠降采样一次，保留原始记录供绘图。
 inputRateHz = double(dsoCapture.sampleRateHz);
 rvIfCapture = [];
-if any(abs(inputRateHz-[40 50 64 80 128]*1e9) <= 16*eps(inputRateHz))
+if any(abs(inputRateHz-[40 50 64 80 128 160]*1e9) <= 16*eps(inputRateHz))
     rvDecimation = round(inputRateHz/scene.cfgRV.fs);
     rvIfCapture = struct('voltageV',resample(double(dsoCapture.voltageV(:)),1,rvDecimation), ...
         'sampleRateHz',scene.cfgRV.fs,'timeOriginSec',dsoCapture.timeOriginSec);

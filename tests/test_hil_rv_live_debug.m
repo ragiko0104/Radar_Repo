@@ -58,7 +58,9 @@ for folder = {root,fullfile(root,'code')}
     LiveEditorEvaluationHelperRv;
     tc.verifyEqual(inspectRoot,root);
     tc.verifyEqual(project_root,root);
-    tc.verifyEqual(dsoIp,'192.168.1.100');
+    tc.verifyEqual(dsoIp,'192.168.1.2');
+    tc.verifyEqual(dsoChannel,2);
+    tc.verifyEqual(dsoTriggerSource,'AUX');
     tc.verifyEqual(captureSource,'live');
     tc.verifyFalse(dsoUseMock);
     tc.verifyEqual(exist('dsoCapture','var'),0);
@@ -72,7 +74,7 @@ function test_live_mock_capture_and_param_sweep(tc)
 % 输出参数：无，检查 SCPI、原始记录、匹配结果、图窗和文件。
 captureSource = 'live';
 dsoUseMock = true;
-dsoChannel = 3;
+dsoChannel = 2;
 dsoSampleRateHz = 200e6;
 dsoNumSamples = 260000;
 enableSaveCapture = true;
@@ -94,12 +96,12 @@ tc.verifyEqual(dsoCapture.channel,dsoChannel);
 tc.verifyEqual(dsoCapture.sampleRateHz,dsoSampleRateHz);
 tc.verifyNumElements(dsoCapture.voltageV,dsoNumSamples);
 tc.verifyEqual(dsoCapture.timeOriginSec,mockWaveform.xorg,'AbsTol',1e-15);
-commands = [":CHANnel3:DISPlay ON";":ACQuire:SRATe:ANALog 200000000"; ...
+commands = [":CHANnel2:DISPlay ON";":ACQuire:SRATe:ANALog 200000000"; ...
     ":TIMebase:REFerence LEFT";":TIMebase:POSition 0";":ACQuire:POINts:ANALog 260000"; ...
-    ":TRIGger:EDGE:SOURce CHAN2";":TRIGger:EDGE:SLOPe NEG";":TRIGger:LEVel CHAN2,0.4"; ...
-    ":SINGle";":WAVeform:SOURce CHANnel3";":WAVeform:DATA? 1,260000"];
+    ":TRIGger:EDGE:SOURce AUX";":TRIGger:EDGE:SLOPe NEG";":TRIGger:LEVel AUX,0.4"; ...
+    ":SINGle";":WAVeform:SOURce CHANnel2";":WAVeform:DATA? 1,260000"];
 tc.verifyEqual(dsoCapture.scpiLog(ismember(dsoCapture.scpiLog,commands)),commands);
-files = dir(fullfile(saveDir,'rv_debug_ch3_*.mat'));
+files = dir(fullfile(saveDir,'rv_debug_ch2_*.mat'));
 tc.assertNumElements(files,1);
 matPath = fullfile(files.folder,files.name);
 tc.verifyEqual(isfile(inspectMatPath),enableSaveCapture);
@@ -178,12 +180,13 @@ tc.applyFixture(matlab.unittest.fixtures.CurrentFolderFixture(tc.TestData.folder
 tc.assertFalse(isfolder(sessionDir));
 uxrFolder = fullfile(sessionPath,'uxr');
 mkdir(uxrFolder);
-% 较早的本通道文件和较新的其他通道文件均不应选中。
-save(fullfile(uxrFolder,'first_ch3.mat'),'sessionDir');
-cfg = struct('sessionDir',sessionPath,'channels','CH3','noPlots',true);
-cfg.mockWaveforms.CH3 = mock_rv_waveform(fullfile(sessionPath,'targets_truth.json'));
+cfg = struct('sessionDir',sessionPath,'channels','CH2','noPlots',true);
+cfg.mockWaveforms.CH2 = mock_rv_waveform(fullfile(sessionPath,'targets_truth.json'));
 bench = bench_uxr_capture(cfg);
 save(fullfile(uxrFolder,'zzz_ch1.mat'),'sessionDir');
+save(fullfile(uxrFolder,'uxr_newer_ch3.mat'),'sessionDir');
+save(fullfile(uxrFolder,'lo_debug_newer_ch2.mat'),'sessionDir');
+save(fullfile(uxrFolder,'other_ch2.mat'),'sessionDir');
 
 captureSource = 'file';
 dsoUseMock = true;
@@ -198,12 +201,41 @@ tc.verifyEqual(char(figRvRaw.Visible),figVisible);
 tc.verifyEqual(inspectSessionDir,string(sessionPath));
 tc.verifyEqual(inspectMatPath,bench.channels.matPath);
 tc.verifyEqual(dsoCapture.sourcePath,bench.channels.matPath);
-tc.verifyEqual(dsoCapture.channel,3);
+tc.verifyEqual(dsoCapture.channel,2);
 tc.verifyEqual(scene.truth.R0,12050);
 tc.verifyEqual(rvAssessTable.TruthRangeM,12050);
 tc.verifyEqual(rvRes.measurement.matchedCount,1);
 tc.verifyEqual(fileparts(inspectSaveDir),fullfile(string(uxrFolder),'rv_debug'));
 tc.verifyFalse(isfolder(inspectSaveDir));
+end
+
+function test_rv_debug_and_legacy_replay(tc)
+%TEST_RV_DEBUG_AND_LEGACY_REPLAY 检查跨目录回放与历史通道回退。
+% 功能说明：先在仅有 LO 和历史 CH3 的会话回放，再加入 CH2 调试记录。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查实际文件和通道。
+sessionDir = tc.TestData.folder;
+uxrFolder = fullfile(sessionDir,'uxr');
+rvFolder = fullfile(uxrFolder,'rv_debug','frame');
+mkdir(rvFolder);
+wave = mock_rv_waveform(fullfile(sessionDir,'targets_truth.json'));
+capture = struct('voltageV',wave.voltageV,'sampleRateHz',200e6,'timeOriginSec',wave.xorg,'channel',3);
+legacyPath = fullfile(uxrFolder,'uxr_old_ch3.mat');
+save(legacyPath,'capture');
+save(fullfile(uxrFolder,'lo_debug_old_ch2.mat'),'sessionDir');
+captureSource = 'file';
+figVisible = 'off';
+hil_rv_live_debug;
+tc.verifyEqual(inspectMatPath,string(legacyPath));
+tc.verifyEqual(dsoCapture.channel,3);
+tc.verifyEqual(dsoChannel,2);
+capture.channel = 2;
+debugPath = fullfile(rvFolder,'rv_debug_ch2_frame.mat');
+save(debugPath,'capture');
+save(fullfile(uxrFolder,'lo_debug_ch2_newer.mat'),'sessionDir');
+hil_rv_live_debug;
+tc.verifyEqual(inspectMatPath,string(debugPath));
+tc.verifyEqual(dsoCapture.channel,2);
 end
 
 function wave = mock_rv_waveform(truthFile)

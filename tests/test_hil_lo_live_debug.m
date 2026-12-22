@@ -55,9 +55,10 @@ for folder = {root,fullfile(root,'code')}
     tc.verifyEqual(inspectRoot,root);
     tc.verifyEqual(project_root,root);
     tc.verifyEqual(which('bench_apply_targets_config'),fullfile(root,'bench','matlab','bench_apply_targets_config.m'));
-    tc.verifyEqual(dsoIp,'192.168.1.100');
-    tc.verifyEqual(dsoChannel,4);
-    tc.verifyEqual(dsoSampleRateHz,64e9);
+    tc.verifyEqual(dsoIp,'192.168.1.2');
+    tc.verifyEqual(dsoChannel,2);
+    tc.verifyEqual(dsoSampleRateHz,40e9);
+    tc.verifyEqual(dsoTriggerSource,'AUX');
     tc.verifyEqual(dsoCaptureDurationSec,1e-3);
     tc.verifyEqual(dsoTimebasePositionSec,1.2e-3);
     tc.verifyEqual(captureSource,'live');
@@ -98,18 +99,18 @@ tc.verifyEqual(saveOpts.enable,enableSaveOutputs);
 tc.verifyEqual(loTruthPath,string(targetsJson));
 tc.verifyEqual(hilCfg.dso.useMock,dsoUseMock);
 tc.verifyEqual(hilCfg.dso.captureDurationSec,dsoCaptureDurationSec);
-tc.verifyEqual(dsoCapture.channel,4);
+tc.verifyEqual(dsoCapture.channel,2);
 tc.verifyEqual(dsoCapture.sampleRateHz,dsoSampleRateHz,'AbsTol',eps(dsoSampleRateHz));
 tc.verifyClass(dsoCapture.voltageV,'single');
 tc.verifyNumElements(dsoCapture.voltageV,12e6);
 tc.verifyEqual(dsoCapture.timeOriginSec,mockWaveform.xorg,'AbsTol',1e-15);
-commands = [":CHANnel4:DISPlay ON";":ACQuire:SRATe:ANALog 40000000000"; ...
+commands = [":CHANnel2:DISPlay ON";":ACQuire:SRATe:ANALog 40000000000"; ...
     ":TIMebase:REFerence LEFT";":TIMebase:POSition 0.0012";":ACQuire:POINts:ANALog 12000000"; ...
-    ":TRIGger:EDGE:SOURce CHAN2";":TRIGger:EDGE:SLOPe NEG";":TRIGger:LEVel CHAN2,0.4"; ...
-    ":SINGle";":WAVeform:SOURce CHANnel4"];
+    ":TRIGger:EDGE:SOURce AUX";":TRIGger:EDGE:SLOPe NEG";":TRIGger:LEVel AUX,0.4"; ...
+    ":SINGle";":WAVeform:SOURce CHANnel2"];
 tc.verifyEqual(dsoCapture.scpiLog(ismember(dsoCapture.scpiLog,commands)),commands);
 tc.verifyError(@() conn.query('*OPC?'),'hil:DsoClosed');
-tc.verifyNumElements(dir(fullfile(saveDir,'lo_debug_ch4_*.mat')),1);
+tc.verifyNumElements(dir(fullfile(saveDir,'lo_debug_ch2_*.mat')),1);
 original = load(inspectMatPath,'capture');
 tc.verifyEqual(dsoCapture,original.capture);
 tc.verifyEqual(loPrior.biasMode,"none");
@@ -185,9 +186,11 @@ mkdir(uxrFolder);
 save(fullfile(uxrFolder,'first_ch4.mat'),'sessionDir');
 wave = mock_lo_waveform(fullfile(sessionPath,'lo_pushed_table.json'),70,180e-6);
 writelines('{"targets":[{"R0_m":800,"v_radial_mps":10}]}',fullfile(sessionPath,'targets_truth.json'));
-capture = struct('voltageV',wave.voltageV,'sampleRateHz',40e9,'timeOriginSec',0,'channel',4);
-matPath = fullfile(uxrFolder,'lo_debug_ch4_20260101_120000_000.mat');
+capture = struct('voltageV',wave.voltageV,'sampleRateHz',40e9,'timeOriginSec',0,'channel',2);
+matPath = fullfile(uxrFolder,'lo_debug_ch2_20260101_120000_000.mat');
 save(matPath,'capture','-v6');
+capture = struct('voltageV',zeros(1024,1),'sampleRateHz',200e6,'timeOriginSec',0,'channel',2);
+save(fullfile(uxrFolder,'uxr_newer_ch2.mat'),'capture');
 save(fullfile(uxrFolder,'zzz_ch1.mat'),'sessionDir');
 captureSource = 'file';
 dsoIp = "";
@@ -199,7 +202,7 @@ tc.verifyEqual(dsoIp,"");
 tc.verifyEqual(inspectSessionDir,string(sessionPath));
 tc.verifyEqual(inspectMatPath,string(matPath));
 tc.verifyEqual(dsoCapture.sourcePath,string(matPath));
-tc.verifyEqual(dsoCapture.channel,4);
+tc.verifyEqual(dsoCapture.channel,2);
 tc.verifyEqual(loCapture.timeOriginSec,0);
 tc.verifyEqual(loReport.waveformInfo.sampleRateHz,40e9);
 tc.verifyTrue(loReport.passed,loReport.summaryReason);
@@ -210,6 +213,38 @@ tc.verifyEqual(loWindowUs,[50 180],'AbsTol',1e-8);
 tc.verifyEqual(char(figLoTfSpec.Visible),figVisible);
 tc.verifyEqual(fileparts(inspectSaveDir),fullfile(string(uxrFolder),'lo_debug'));
 tc.verifyFalse(isfolder(inspectSaveDir));
+end
+
+function test_file_rate_filter_and_legacy_path(tc)
+%TEST_FILE_RATE_FILTER_AND_LEGACY_PATH 排除 RV 记录并验证显式历史 CH4。
+% 功能说明：先仅放入低采样率文件，再验证通用高速记录和显式历史路径。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查错误标识、采样率和实际通道。
+sessionDir = tc.TestData.folder;
+captureSource = 'file';
+figVisible = 'off';
+loPulseWidthSec = 32e-9;
+capture = struct('voltageV',zeros(8192,1,'single'),'sampleRateHz',200e6,'channel',2);
+save(fullfile(sessionDir,'uxr_rv_ch2.mat'),'capture');
+errorId = '';
+try
+    hil_lo_live_debug;
+catch err
+    errorId = err.identifier;
+end
+tc.assertEqual(errorId,'hil:MissingCapture');
+capture.sampleRateHz = 40e9;
+rfPath = fullfile(sessionDir,'rf_ch2.mat');
+save(rfPath,'capture');
+hil_lo_live_debug;
+tc.verifyEqual(inspectMatPath,string(rfPath));
+tc.verifyEqual(dsoCapture.sampleRateHz,40e9);
+capture.channel = 4;
+captureMatPath = fullfile(sessionDir,'lo_debug_ch4_legacy.mat');
+save(captureMatPath,'capture');
+hil_lo_live_debug;
+tc.verifyEqual(dsoCapture.channel,4);
+tc.verifyEqual(inspectMatPath,string(captureMatPath));
 end
 
 function test_short_workspace_record(tc)

@@ -110,6 +110,7 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             out = bench_awg_tx(file);
             tc.verifyEqual(out.epochSec,0);
             tc.verifyEqual(out.targetCount,1);
+            tc.verifyEqual(out.awg.ipAddress,"192.168.1.3");
             tc.verifyEqual(out.awg.amplitudeVpp,[0.5 0.8 1]);
             tc.verifyEqual(out.awg.offsetV,[0 0.4 0.5]);
             tc.verifyEqual([out.awg.ch3MarkerType,out.awg.ch4MarkerType],["frame_sync","frame_sync"]);
@@ -378,25 +379,37 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             wave = struct('voltageV',values,'xinc',1e-6);
             rv = struct('voltageV',[pulse;zeros(200,1)],'xinc',1e-6);
             cfg = struct('sessionDir',tc.folder,'doAssess',true, ...
-                'mockWaveforms',struct('CH1',wave,'CH3',rv));
+                'mockWaveforms',struct('CH1',wave,'CH2',rv));
             jsonPath = fullfile(tc.folder,'cfg.json');
             write_text(jsonPath,jsonencode(cfg));
             first = bench_uxr_capture(jsonPath);
             tc.verifyEqual(first.processMode,"none");
             tc.verifyEmpty(fieldnames(first.processing));
-            tc.verifyEqual([first.channels.channel],["CH1","CH3"]);
+            tc.verifyEqual([first.channels.channel],["CH1","CH2"]);
+            tc.verifyTrue(endsWith(first.channels(1).matPath,"_ch1.mat"));
+            tc.verifyTrue(endsWith(first.channels(2).matPath,"_ch2.mat"));
+            tc.verifyEqual(first.channels(2).assessment.expected,1);
             tc.verifyEqual(first.channels(1).assessment.complete,32);
             tc.verifyGreaterThan(first.channels(1).assessment.minSnrDb,25);
             tc.verifyEqual([first.channels.durationSec],[0.0332 0.0012],'AbsTol',1e-12);
             data = load(first.channels(1).matPath,'capture');
             tc.verifyTrue(any(data.capture.scpiLog == ":TIMebase:RANGe 0.0333"));
+            tc.verifyTrue(any(data.capture.scpiLog == ":ACQuire:POINts:ANALog 6660000"));
             rvData = load(first.channels(2).matPath,'capture');
             tc.verifyTrue(any(rvData.capture.scpiLog == ":TIMebase:RANGe 0.0013"));
-            tc.verifyEqual(string(data.capture.triggerSource),"CHAN2");
+            tc.verifyTrue(any(rvData.capture.scpiLog == ":ACQuire:POINts:ANALog 260000"));
+            tc.verifyEqual(rvData.capture.channel,2);
+            tc.verifyEqual(string(data.capture.triggerSource),"AUX");
             tc.verifyTrue(any(contains(data.capture.scpiLog,'SLOPe NEG')));
-            tc.verifyTrue(any(contains(data.capture.scpiLog,'LEVel CHAN2,0.4')));
+            tc.verifyTrue(any(contains(data.capture.scpiLog,'LEVel AUX,0.4')));
             cfg.mockWaveforms.CH1.voltageV(1201:2200) = 0;
+            cfg.triggerSource = "CHAN2";
+            cfg.triggerSlope = "POS";
+            cfg.triggerLevelV = 0.25;
             second = bench_uxr_capture(cfg);
+            other = load(second.channels(1).matPath,'capture');
+            tc.verifyTrue(all(ismember([":TRIGger:EDGE:SOURce CHAN2",":TRIGger:EDGE:SLOPe POS", ...
+                ":TRIGger:LEVel CHAN2,0.25"],other.capture.scpiLog)));
             tc.verifyEqual(second.channels(1).assessment.complete,31);
             tc.verifyNotEqual(first.jsonPath,second.jsonPath);
             tc.verifyEqual(numel(dir(fullfile(tc.folder,'uxr','*.mat'))),4);
@@ -410,8 +423,8 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             wf = rvpath_derive_waveform(scene.cfgRV);
             [~,bb] = rvpath_generate_echo(scene.targets,scene.radarState,wf,scene.constants.c);
             volts = real(bb(:));
-            mock.CH3 = struct('voltageV',volts,'yinc',max(abs(volts))/30000);
-            cfg = struct('sessionDir',tc.folder,'channels','CH3','processMode','rv', ...
+            mock.CH2 = struct('voltageV',volts,'yinc',max(abs(volts))/30000);
+            cfg = struct('sessionDir',tc.folder,'channels','CH2','processMode','rv', ...
                 'waveform','rv_rf','mockWaveforms',mock);
             out = bench_uxr_capture(cfg);
             rv = out.processing.rv;
@@ -436,7 +449,7 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             t = (0:199999)'/200e6;
             beat = single(0.2*sin(2*pi*20e6*t) + 0.1*sin(2*pi*45e6*t));
             mock.CH1 = [zeros(240000,1,'single');repmat(beat,32,1)];
-            mock.CH3 = zeros(240000,1,'single');
+            mock.CH2 = zeros(240000,1,'single');
             cfg = struct('sessionDir',tc.folder,'channels','CH1','processMode','isar', ...
                 'targetsJson',file,'mockWaveforms',mock,'noPlots',true);
             out = bench_uxr_capture(cfg);
@@ -451,7 +464,7 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyFalse(isfield(out.processing,'rv'));
             cfg.mode = 'B';
             cfg.processMode = 'both';
-            cfg.channels = ["CH3","CH1"];
+            cfg.channels = ["CH2","CH1"];
             cfg.noPlots = false;
             both = bench_uxr_capture(cfg);
             saved = jsondecode(fileread(both.jsonPath));
@@ -478,10 +491,10 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             % 按旧记录长度模拟 200 MSa/s 单点偏移，保证首尾夹紧逻辑都被执行。
             tone = single([0;0.1;0;-0.1]);
             ch1 = [zeros(240000,1,'single');repmat(tone,32*50000,1)];
-            ch3 = repmat(tone,60000,1);
+            ch2 = repmat(tone,60000,1);
             for originSec = [-5e-9 5e-9]
                 mock.CH1 = struct('voltageV',ch1,'xinc',5e-9,'xorg',originSec);
-                mock.CH3 = struct('voltageV',ch3,'xinc',5e-9,'xorg',originSec);
+                mock.CH2 = struct('voltageV',ch2,'xinc',5e-9,'xorg',originSec);
                 out = bench_uxr_capture(struct('sessionDir',tc.folder,'doAssess',true,'mockWaveforms',mock));
                 a = [out.channels.assessment];
                 tc.verifyEqual([a.expected],[32 1]);
@@ -498,8 +511,8 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
                 limit = min(64,width/100);
                 tone = repmat([0;0.1;0;-0.1],width/4,1);
                 for missing = [limit limit+1]
-                    mock.CH3 = struct('voltageV',tone(1:end-missing),'xinc',1/fs);
-                    out = bench_uxr_capture(struct('sessionDir',tc.folder,'channels','CH3', ...
+                    mock.CH2 = struct('voltageV',tone(1:end-missing),'xinc',1/fs);
+                    out = bench_uxr_capture(struct('sessionDir',tc.folder,'channels','CH2', ...
                         'doAssess',true,'mockWaveforms',mock));
                     a = out.channels.assessment;
                     tc.verifyEqual(a.passed,missing == limit);
@@ -512,6 +525,10 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             cfg = struct('sessionDir',tc.folder,'channels','CH1', ...
                 'mockWaveforms',struct('CH1',[]));
             tc.verifyError(@() bench_uxr_capture(cfg),'bench:Mock');
+            for channels = ["CH3","CH4","CH2,ch2"]
+                cfg.channels = channels;
+                tc.verifyError(@() bench_uxr_capture(cfg),'bench:Channels');
+            end
         end
 
         function test_single_custom_targets(tc)

@@ -88,30 +88,33 @@ tc.verifyEqual(inspectSessionDir,string(sessionPath));
 tc.verifyEqual(uxrDir,fullfile(string(sessionPath),'uxr'));
 end
 
-function test_ch3_auto_selection(tc)
-%TEST_CH3_AUTO_SELECTION 检查 CH3 自动选取和六段 CFAR 标记。
+function test_ch2_auto_selection(tc)
+%TEST_CH2_AUTO_SELECTION 检查 CH2 自动选取和六段 CFAR 标记。
 % 功能说明：以相同回波在台架入口的距速误差为参考，校验脚本和 PNG。
 % 输入参数：tc - 1×1 matlab.unittest.TestCase。
 % 输出参数：无，检查结果由 tc 记录。
 sessionDir = tc.TestData.folder;
-cfg = struct('sessionDir',sessionDir,'channels','CH3','processMode','rv', ...
+cfg = struct('sessionDir',sessionDir,'channels','CH2','processMode','rv', ...
     'targetsJson',tc.TestData.truthPath,'noPlots',true);
 sim = bench_apply_targets_config(rv_isar_default_config(),cfg);
 refScene = rv_isar_build_scene(sim);
 wf = rvpath_derive_waveform(refScene.cfgRV);
 [~,bb] = rvpath_generate_echo(refScene.targets,refScene.radarState,wf,refScene.constants.c);
 v = real(bb(:));
-cfg.mockWaveforms.CH3 = struct('voltageV',[zeros(20000,1);v], ...
+cfg.mockWaveforms.CH2 = struct('voltageV',[zeros(20000,1);v], ...
     'yinc',max(abs(v))/30000,'xorg',-1e-4);
 bench = bench_uxr_capture(cfg);
 original = read_bytes(bench.channels.matPath);
+save(fullfile(sessionDir,'uxr','lo_debug_newer_ch2.mat'),'sessionDir');
+save(fullfile(sessionDir,'uxr','uxr_newer_ch3.mat'),'sessionDir');
 
 figVisible = 'off';
 enableSave = true;
 hil_inspect_uxr_capture;
 
 tc.verifyEqual(inspectMatPath,bench.channels.matPath);
-tc.verifyEqual(dsoCapture.channel,3);
+tc.verifyEqual(dsoCapture.channel,2);
+tc.verifySubstring(figRvPc.Name,'CH2');
 tc.verifyEqual(hilCfg.tx.waveformType,"composite_rf");
 tc.verifyEqual(result.sliceMode,"rv_only");
 tc.verifyEqual(scene.truth.R0,12050);
@@ -133,6 +136,22 @@ tc.verifyNumElements(findall(figRvPc,'Type','axes'),6);
 tc.verifyNumElements(findall(figRvPc,'Type','line','Marker','o'),6);
 tc.verifyTrue(enableSave);
 verify_exports(tc,sessionDir,[figRaw figRvPc],figVisible,bench.channels.matPath,original);
+
+% 旧会话中只有本振占用 CH2 文件名，RV 应回退到实际记录为 CH3 的文件。
+sessionDir = fullfile(tc.TestData.folder,'legacy');
+mkdir(fullfile(sessionDir,'uxr'));
+copyfile(tc.TestData.truthPath,fullfile(sessionDir,'targets_truth.json'));
+capture = dsoCapture;
+capture.channel = 3;
+legacyPath = fullfile(sessionDir,'uxr','uxr_old_ch3.mat');
+save(legacyPath,'capture');
+save(fullfile(sessionDir,'uxr','lo_debug_newer_ch2.mat'),'sessionDir');
+enableSave = false;
+hil_inspect_uxr_capture;
+tc.verifyEqual(inspectMatPath,string(legacyPath));
+tc.verifyEqual(dsoCapture.channel,3);
+tc.verifySubstring(figRvPc.Name,'CH3');
+tc.verifyEqual(result.sliceMode,"rv_only");
 end
 
 function test_ch1_explicit_capture(tc)

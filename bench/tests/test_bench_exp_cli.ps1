@@ -46,12 +46,13 @@ function Assert-PresetOrder {
 
 function Test-SelfTestPreviews {
     foreach ($cmd in 'dds-push','eval-latency') { Assert-Preview help $cmd @{} @($cmd) }
-    Assert-Preview help lo-eval @{} @('lo-eval','UXR CH4','-Channel 1..4','-SampleRateGSa 64')
+    Assert-Preview help lo-eval @{} @('lo-eval','UXR CH2','AUX','40 GSa/s','160 GSa/s','-Channel 1..2','-SampleRateGSa 40')
+    Assert-Preview help uxr @{} @('DSOZ592A','CH1,CH2','AUX','-Channels CH2 -Process rv')
     Assert-Preview help preflight @{} @('selftest_dds [-SkipAwg]')
-    Assert-Preview help run-preset @{} @('selftest_count','selftest_dds [-Channel 1..4] [-SkipAwg]',
-        'UXR CH4','zxt4','33.2 ms','selftest_hrrp','SkipPrereqCheck')
-    Assert-Preview preflight '' @{Preset='selftest_dds'} @('Test-Connection 192.168.1.102','Test-Connection 192.168.1.100')
-    Assert-Preview preflight '' @{Preset='selftest_dds'; SkipAwg=$true} @('Test-Connection 192.168.1.100') @('192.168.1.102')
+    Assert-Preview help run-preset @{} @('selftest_count','selftest_dds [-Channel 1..2] [-SkipAwg]',
+        'UXR CH2','AUX','40 GSa/s','zxt4','33.2 ms','selftest_hrrp','SkipPrereqCheck')
+    Assert-Preview preflight '' @{Preset='selftest_dds'} @('Test-Connection 192.168.1.3','Test-Connection 192.168.1.2')
+    Assert-Preview preflight '' @{Preset='selftest_dds'; SkipAwg=$true} @('Test-Connection 192.168.1.2') @('192.168.1.3')
     Assert-Preview awg '' @{Waveform='rv_rf'; ApplyMicroMotion=$true} @('"waveform":"rv_rf"','"applyMicroMotion":true') @('"epochSec"')
     Assert-Preview dds '' @{Mode='B'; CycleMode='single'} @('"cycleMode":"single"','"silenceMs":0') @('setBurstCycle')
     Assert-Preview dds-push '' @{} @('--push-lo-truth default10','--lo-push-out','lo_pushed_table.json',
@@ -59,11 +60,14 @@ function Test-SelfTestPreviews {
         '--lo-mode step2x10 --lo-pri-sec 0.001 --lo-offset-us -0.095','--lo-sync-status --lo-relock-first --lo-ack-timeout-ms 200'
     ) @('--rv-','--hrrp-','--dry-run')
     Assert-Preview dds-push '' @{Mode='B'; LoOffsetUs=0} @('--lo-mode burst','--lo-offset-us 0')
-    Assert-Preview lo-eval '' @{} @('bench_lo_eval','"channel":4','"sampleRateHz":64000000000')
+    $scopeDefaults = @('"dsoIp":"192.168.1.2"','"triggerSource":"AUX"','"triggerSlope":"NEG"','"triggerLevelV":0.4')
+    Assert-Preview lo-eval '' @{} ($scopeDefaults + @('bench_lo_eval','"channel":2','"sampleRateHz":40000000000'))
+    Assert-Preview lo-eval '' @{SampleRateGSa=160; CaptureDurationMs=0.25} @('"sampleRateHz":160000000000','"captureDurationSec":0.00025')
     Assert-Preview lo-eval '' @{Channel=1; SampleRateGSa=128; CaptureDurationMs=1.25; TimebaseDelayMs=0; NoPlots=$true
         CaptureMat='input data.mat'; PushedTableJson='table.json'} @('bench_lo_eval','"channel":1','"sampleRateHz":128000000000',
         '"captureDurationSec":0.00125','"timebasePositionSec":0','"captureMatPath"','input data.mat','"pushedTableJson"','"noPlots":true')
-    Assert-Preview uxr '' @{Process='both'; NoPlots=$true} @('"processMode":"both"','"noPlots":true','Require running managed relay')
+    Assert-Preview uxr '' @{Process='both'; NoPlots=$true} ($scopeDefaults + @('"channels":["CH1","CH2"]',
+        '"processMode":"both"','"noPlots":true','Require running managed relay'))
     Assert-Preview ila '' @{Target='count'; Immediate=$true; TimeoutSec=7} @('47DRCOUNT001A','count_ila_export.tcl',
         "-ltx $($p.CountRoot)\myrftest_udp_vio_v1.ltx",
         '-timeout_ms 7000 -immediate','count_stage_timing.py','--clock-mhz 200.0 --out','--json-out','count_ila_timing.json'
@@ -71,7 +75,7 @@ function Test-SelfTestPreviews {
     Assert-Preview eval-latency '' @{} @('latency_summary.json') @('Start-Process','vivado.bat')
     Assert-Rejected { & $cli ila -Target all -DryRun } 'Target'
     Assert-Rejected { & $cli lo-eval -Channel 0 -DryRun } 'Channel'
-    Assert-Rejected { & $cli lo-eval -Channel 5 -DryRun } 'Channel'
+    Assert-Rejected { & $cli lo-eval -Channel 4 -DryRun } 'Channel'
     Assert-Rejected { & $cli lo-eval -Channels CH1 -DryRun } 'Invalid option'
     Assert-Rejected { & $cli uxr -Channel 1 -DryRun } 'Invalid option'
     Assert-Rejected { & $cli lo-eval -SampleRateGSa 32 -DryRun } 'SampleRateGSa'
@@ -84,23 +88,23 @@ function Test-SelfTestPreviews {
     Assert-Rejected { & $cli run-preset -Preset selftest_count -NoRvError -DryRun } 'Invalid option'
     $null = Assert-PresetOrder @{Preset='selftest_count'; ColdBoot=$true; WithIla=$true} @(
         'init','preflight','boot','arm','awg','uxr','dryrun','ila') @('47DRCOUNT001A','"waveform":"rv_rf"',
-        '"applyMicroMotion":false','"channels":["CH3"]','"processMode":"rv"','-AllowWithoutRelay',
+        '"applyMicroMotion":false','RV IF tap on UXR CH2','"channels":["CH2"]','"processMode":"rv"','-AllowWithoutRelay',
         '--max-frames 10','count_stage_timing.py','selftest_count_result.json') @('47DRHRRP','STEP dds','Require running managed relay')
     $null = Assert-PresetOrder @{Preset='selftest_count'; SkipAwg=$true} @(
-        'init','preflight','arm','uxr','dryrun') @('targets_truth.json') @('192.168.1.102','STEP awg','STEP boot','STEP ila')
+        'init','preflight','arm','uxr','dryrun') @('targets_truth.json') @('192.168.1.3','STEP awg','STEP boot','STEP ila')
     $trace = Assert-PresetOrder @{Preset='selftest_dds'} @('init','preflight','dds','dds-push','awg','lo-eval') @(
-        'Test-Connection 192.168.1.102','Test-Connection 192.168.1.100','"waveform":"zxt4"','"channel":4',
-        'chassis18_H.mat','--push-lo-truth','targets_truth.json','"sampleRateHz":64000000000',
+        'Test-Connection 192.168.1.3','Test-Connection 192.168.1.2','"waveform":"zxt4"','"channel":2',
+        'chassis18_H.mat','--push-lo-truth','targets_truth.json','"sampleRateHz":40000000000',
         '"captureDurationSec":0.001','"timebasePositionSec":0.0012','"pushedTableJson"','selftest_dds_result.json'
     ) @('xsct.bat','COM23','STEP arm','--rv-port','--hrrp-host')
-    Assert-Result ($trace -match '(?s)CONFIRM \.1 SD .*B12.*paused.*attenuator.*UXR CH4.*STEP dds ') 'DDS wiring before configuration'
-    Assert-Result ($trace -match '(?s)STEP awg .*CONFIRM LO_PUSH_PASS.*AWG CH3\+.*33\.2 ms.*B12.*UXR CH2 negative edge at 0\.4 V.*UXR CH4.*STEP lo-eval') 'DDS trigger before capture'
+    Assert-Result ($trace -match '(?s)CONFIRM \.1 SD .*B12.*paused.*attenuator.*UXR CH2.*STEP dds ') 'DDS wiring before configuration'
+    Assert-Result ($trace -match '(?s)STEP awg .*CONFIRM LO_PUSH_PASS.*AWG CH3\+.*33\.2 ms.*B12.*UXR AUX negative edge at 0\.4 V.*UXR CH2.*STEP lo-eval') 'DDS trigger before capture'
     $null = Assert-PresetOrder @{Preset='selftest_dds'; SkipAwg=$true; Channel=1} @(
-        'init','preflight','dds','dds-push','lo-eval') @('Test-Connection 192.168.1.100','attenuator to UXR CH1',
-        'CONFIRM LO_PUSH_PASS','33.2 ms','UXR CH1 ready','"channel":1') @('STEP awg','192.168.1.102','UXR CH4')
+        'init','preflight','dds','dds-push','lo-eval') @('Test-Connection 192.168.1.2','attenuator to UXR CH1',
+        'CONFIRM LO_PUSH_PASS','33.2 ms','UXR CH1 ready','"channel":1') @('STEP awg','192.168.1.3','UXR CH2 ready')
     $steps = @('init','preflight','boot','arm','dds','awg','dryrun','capture start','uxr','ila','capture stop','eval-single','eval-latency')
     $trace = Assert-PresetOrder @{Preset='selftest_hrrp'; ColdBoot=$true; Mode='B'} $steps @(
-        'CONFIRM selftest_count','CONFIRM selftest_dds','"waveform":"zxt4"','"channels":["CH1"]','"processMode":"isar"',
+        '.1 LO restored to mixer','.3 RV IF restored to UXR CH2','CONFIRM selftest_count','CONFIRM selftest_dds','"waveform":"zxt4"','"channels":["CH1"]','"processMode":"isar"',
         'hrrp_stage_timing.py','selftest_hrrp_result.json','--lo-mode burst','--no-gui') @('-rcmc_radius')
     Assert-Result ($trace -match '(?s)CONFIRM selftest_dds.*STEP init.*WAIT complete_cpi >= 20.*STEP uxr .*?"targetsJson".*?targets_truth.json') 'HRRP wait and truth'
     $null = Assert-PresetOrder @{Preset='selftest_hrrp'; ColdBoot=$true; SkipPrereqCheck=$true} $steps @(
@@ -249,7 +253,7 @@ function Test-SelfTestOffline {
     $sessionRoot = $root; $tag = ''; $targetIndices = '1'; $targetsJson = ''
     $dryRun = $false; $yes = $true; $coldBoot = $false; $skipAwg = $false; $withIla = $false; $noPlots = $true
     $rvMatchGateM = 500; $loOffsetUs = -0.095; $rangeOffsetM = -90; $delayUs = 1200; $rcmcRadius = 250
-    $channel = 4; $sampleRateGSa = 64; $captureDurationMs = 1; $timebaseDelayMs = 1.2
+    $channel = 2; $sampleRateGSa = 40; $captureDurationMs = 1; $timebaseDelayMs = 1.2
     $waitTimeoutSec = 1; $maxCpiFrames = 1; $skipPrereqCheck = $false; $receiver = 'viewer'
     $autoCalibrate = $false; $showGui = $false
     $state = @{stopped=$false; loOk=$true; failIla=$false; full=10}
@@ -543,11 +547,21 @@ function Test-PushAndIlaOffline {
     $dir = New-BenchSession $root -TargetIndices '1'
     $fake = "$root\offline_tools.cmd"
     $stubProfile = "$root\mock_push.psd1"
-    Write-BenchText $stubProfile ($profileText.Replace('LoChannel = 4','').Replace('LoSampleRateGSa = 64',''))
-    Assert-Preview lo-eval '' @{Profile=$stubProfile} @('"channel":4','"sampleRateHz":64000000000')
-    Write-BenchText $stubProfile ($profileText.Replace('LoChannel = 4','LoChannel = 3').Replace('LoSampleRateGSa = 64','LoSampleRateGSa = 50'))
-    Assert-Preview lo-eval '' @{Profile=$stubProfile} @('"channel":3','"sampleRateHz":50000000000')
-    Assert-Preview lo-eval '' @{Profile=$stubProfile; Channel=1; SampleRateGSa=40} @('"channel":1','"sampleRateHz":40000000000')
+    $legacy = $profileText -replace '(?m)^ +(?:LoChannel|LoSampleRateGSa|DsoTriggerSource|DsoTriggerSlope|DsoTriggerLevelV) = .*$', ''
+    Write-BenchText $stubProfile $legacy
+    $defaults = @('"triggerSource":"AUX"','"triggerSlope":"NEG"','"triggerLevelV":0.4')
+    Assert-Preview lo-eval '' @{Profile=$stubProfile} ($defaults + @('"channel":2','"sampleRateHz":40000000000'))
+    Assert-Preview uxr '' @{Profile=$stubProfile} $defaults
+    $custom = $profileText.Replace('LoChannel = 2','LoChannel = 1').Replace('LoSampleRateGSa = 40','LoSampleRateGSa = 50')
+    $custom = $custom.Replace("'AUX'","'CHAN2'").Replace("'NEG'","'POS'").Replace('DsoTriggerLevelV = 0.4','DsoTriggerLevelV = 0.25')
+    Write-BenchText $stubProfile $custom
+    $trigger = @('"triggerSource":"CHAN2"','"triggerSlope":"POS"','"triggerLevelV":0.25')
+    Assert-Preview uxr '' @{Profile=$stubProfile} $trigger
+    Assert-Preview lo-eval '' @{Profile=$stubProfile} ($trigger + @('"channel":1','"sampleRateHz":50000000000'))
+    Assert-Preview lo-eval '' @{Profile=$stubProfile; Channel=2; SampleRateGSa=40} @('"channel":2','"sampleRateHz":40000000000')
+    Assert-Preview run-preset '' @{Profile=$stubProfile; Preset='selftest_dds'} @('UXR CHAN2 positive edge at 0.25 V, UXR CH1 ready')
+    Write-BenchText $stubProfile ($profileText.Replace('LoChannel = 2','LoChannel = 3'))
+    Assert-Rejected { & $cli lo-eval -Profile $stubProfile -DryRun } 'Channel'
     Write-BenchText $stubProfile ($profileText.Replace($p.Python,$fake).Replace($p.Vivado,$fake).Replace($p.Matlab,$fake))
     # No traffic. The stubs write to the output arguments supplied by the real CLI.
     $cmd = @('@echo off','if "%1"=="-mode" exit /b 0','if "%1"=="-batch" (echo LO_EVAL_FAIL & exit /b 0)',
@@ -910,6 +924,9 @@ try {
     Test-SelfTestPreviews
     Test-CalibrationPreviews
     Assert-Result ($p.DefaultMode -eq 'A' -and $p.Dds.HostPort -eq 12000 -and $p.ForbiddenBiasCom -eq 'COM23') 'profile'
+    Assert-Result ($p.AwgIp -eq '192.168.1.3' -and $p.UxrIp -eq '192.168.1.2' -and
+        $p.LoChannel -eq 2 -and $p.LoSampleRateGSa -eq 40 -and $p.DsoTriggerSource -eq 'AUX' -and
+        $p.DsoTriggerSlope -eq 'NEG' -and $p.DsoTriggerLevelV -eq 0.4) 'DSOZ592A and M8195A profile'
     foreach ($name in 'A','B') {
         $cfg = Resolve-BenchModeConfig $p $name
         if ($name -eq 'A') {
@@ -955,7 +972,7 @@ try {
     # A new powershell.exe -File binds script parameter defaults before PSScriptRoot is set.
     $external = & "$PSHOME\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $cli capture start -SessionRoot $preview -Mode B -RangeOffsetM -90 -LoOffsetUs -0.095 -DryRun
     Assert-Result ($LASTEXITCODE -eq 0 -and ($external -join ' ') -match '--lo-mode burst.*--range-offset-m -90 --lo-offset-us -0.095') 'standalone -File'
-    Assert-Preview preflight '' @{} @('10 Gbps','9000','47DRHRRP0002A','47DRCOUNT001A','192.168.1.102','192.168.1.100','tipGateSearchBoundsM',
+    Assert-Preview preflight '' @{} @('10 Gbps','9000','47DRHRRP0002A','47DRCOUNT001A','192.168.1.3','192.168.1.2','tipGateSearchBoundsM',
         'Read-only [IO.Ports.SerialPort]::GetPortNames() COM11 COM13 COM21 COM23','connect; puts [jtag targets]; exit')
     Assert-Preview preflight '' @{SkipJtag=$true; SkipInstruments=$true} @('12000,12001,12002') @('xsct.bat','Test-Connection')
     Assert-Preview boot '' @{Target='count'; SkipUartCheck=$true} @('count_rvudp_vio_init.elf') @('47DRHRRP','UART COM11')
@@ -973,13 +990,13 @@ try {
     Assert-Preview capture status @{} @('Get-BenchCaptureStats')
     Assert-Preview capture logs @{Service='relay'; Stream='stderr'; Follow=$true} @('stderr.log','-Tail 50','Wait=True')
     Assert-Preview capture stop @{Service='receiver'} @('Stop-BenchManagedProcess','receiver')
-    Assert-Preview uxr '' @{Channels='CH3,CH1'; Assess=$true; AllowWithoutRelay=$true} @('bench_uxr_capture','["CH3","CH1"]','"doAssess":true')
+    Assert-Preview uxr '' @{Channels='CH2,CH1'; Assess=$true; AllowWithoutRelay=$true} @('bench_uxr_capture','["CH2","CH1"]','"doAssess":true')
     Assert-Preview dds '' @{} @('bench_config_dds') @('startup_project.m','MATLAB_RESEARCH_LIB_ROOT')
     Assert-Preview eval-single '' @{} @('RV_ISAR_Path\startup_project.m','repo\script') @('MD_ZT\startup_project.m')
     Assert-Preview uxr '' @{} @('RV_ISAR_Path\startup_project.m','MATLAB_RESEARCH_LIB_ROOT')
     foreach ($wave in 'zxt4','rcs10') {
         Assert-Preview awg '' @{Waveform=$wave} @('bench_awg_tx','RV_ISAR_Path\startup_project.m','result_awg_',
-            ('"waveform":"'+$wave+'"'),'192.168.1.102','isfolder(','isempty(getenv(') @('MD_ZT\startup_project.m','Start-Process awg')
+            ('"waveform":"'+$wave+'"'),'192.168.1.3','isfolder(','isempty(getenv(') @('MD_ZT\startup_project.m','Start-Process awg')
         $text = & $cli awg -Waveform $wave -SessionRoot $preview -DryRun 6>&1 | Out-String -Width 8192
         Assert-Result ($text -match '"epochSec":0(?:\.0+)?[,}]') "Default epoch for $wave"
     }
@@ -1111,7 +1128,9 @@ try {
     Assert-Rejected { & $cli arm -RcmcRadius 1025 -DryRun } 'RcmcRadius'
     Assert-Rejected { & $cli arm -Samples 1 -DryRun } 'Samples'
     Assert-Rejected { & $cli dds -SilenceMs 0 -DryRun } 'SilenceMs'
-    Assert-Rejected { & $cli uxr -Channels CH2 -DryRun } 'CH1'
+    Assert-Preview uxr '' @{Channels='CH2'} @('"channels":["CH2"]')
+    Assert-Rejected { & $cli uxr -Channels CH3 -DryRun } 'CH1,CH2'
+    Assert-Rejected { & $cli uxr -Channels 'CH2,ch2' -DryRun } 'duplicates'
     Assert-Rejected { & $cli capture start -UseSchedule -DtSec 0 -DryRun } 'conflicts'
     Assert-Rejected { & $cli capture start -Receiver udp -SavePng -DryRun } 'viewer'
     Assert-Rejected { & $cli dryrun -DtSec -1 -DryRun } 'DtSec'

@@ -13,6 +13,17 @@
 - 默认配置为 [amd495_default.psd1](profiles/amd495_default.psd1)。替换路径时传 `-Profile`。非 DDS 封装先运行 RV 的 `startup_project.m`，`eval-md` 再运行 MD_ZT 的同名脚本。各工程的 `local_config.m` 优先。
 - `init` 和 `run-preset` 每次都新建会话并打印 `SESSION=...`。默认根目录为 RV 工程的 `results`。可指定 `-SessionRoot`。后续单条命令默认读取该根目录的 `.current_session`，多窗口操作请用 `-Session` 固定绝对路径。切换模式要新建会话。
 
+## 阶段 1 台架接线
+
+| 仪器 | LAN 地址 | 配置与接线 |
+|---|---|---|
+| Keysight DSOZ592A | `192.168.1.2` | 59 GHz，最高 160 GSa/s，单通道 100 Mpts、双通道每路 50 Mpts。CH1 接 ISAR 拍频，CH2 接 RV 中频或临时接衰减后的 LO。背侧 AUX 接 AWG CH3−，NEG 0.4 V |
+| Keysight M8195A（M9502A 机箱） | `192.168.1.3` | 选件 `004,16G,SEQ`，64 GSa/s，`MARK` / `EXT` / `DIV1`。CH3+ 接 `.1` B12，CH4 功分至 `.2`、`.3`。沿用 ARB 和分批上传，硬件 Sequence 上传留到阶段 2 |
+
+`uxr`、`UxrIp` 和 `uxr/` 沿用原名。`uxr` 与 `lo-eval` 共用配置项 `DsoTriggerSource`、`DsoTriggerSlope`、`DsoTriggerLevelV`，默认分别为 `AUX`、`NEG`、`0.4`。本振自测默认 `LoChannel = 2`、`LoSampleRateGSa = 40`。
+
+> **换机后重新标定**　先重跑 `.3` 的 `selftest_count` 和 `.1` 的 `selftest_dds`。核实两次实测结果后，将新会话分别填入 `bench/profiles/selftest_calibration.json` 的 `countSession` 和 `ddsSession`，再用 `-CalibrationJson` 联调。旧会话仅供历史复核。
+
 | 模式 | .2 导出 | DDS / 中继 | 评估窗与 RCMC 半径 |
 |---|---|---|---|
 | A（默认） | fixg5_d2 | setMotionCycle / step2x10 | 固定窗，默认 250 bin，arm 可写 0–1024 |
@@ -116,7 +127,7 @@
 ## 操作前核对
 
 1. .1 只用 SD 卡 BOOT.BIN。确认 .2 的 COM23 已手动调偏。脚本只允许在 COM13 控制 .3 偏压。`-ColdBoot` 才会在预设内烧录 .3、.2。`-Yes` 跳过确认，仍须事先完成手工步骤。
-2. 配置 DDS 前暂停 AWG B12 触发。CH1 固定 0.5 Vpp / 0 V，CH3、CH4 均为 `frame_sync`，分别固定 0.8 Vpp / +0.4 V、1.0 Vpp / +0.5 V。请勿改写电平。
+2. 配置 DDS 前暂停 AWG B12 触发。AWG CH1 固定 0.5 Vpp / 0 V，CH3、CH4 均为 `frame_sync`，分别固定 0.8 Vpp / +0.4 V、1.0 Vpp / +0.5 V。请勿改写电平。
 3. 检查 12000–12002 端口与旧进程。禁止向 `session_live_fixg5` 或已有采集日志的目录复采。查看未使能状态可在新会话执行 `.\bench\exp.ps1 arm -StatusOnly`，原始 VIO 日志在 `logs`。
 
 ## 在线调节 FFT 缩放
@@ -195,7 +206,7 @@ $s = (.\bench\exp.ps1 init -Mode A -Tag fft) -replace '^SESSION=', ''
 6 µs / 10–18 GHz 回波扫到 12 GHz 需 1.5 µs。`.1` 用 4.5 µs / 12–18 GHz 本振保持同斜率 1333.33 MHz/µs，推荐 +50 MHz 偏置，实际相对起点 +1.4625 µs 由脚本计算。200 MS/s 下 4096 点 FFT 截 1024 个 bin，距离窗宽 5.625 m。
 
 1. `.1` 沿用 SD 卡固件，无需重编。暂停 B12，在 MATLAB `compileChassis18` 中把脉宽设为 4.5 µs，重新装载波形和标定表。
-2. `.2` 手动调偏，CH4 对齐 ISAR 起点。保持触发暂停，`$s` 设为本轮会话绝对路径。第一行只在冷启动时执行。确认 `hrrp boot PASS` 后再执行第二行。
+2. `.2` 手动调偏，AWG CH4 对齐 ISAR 起点。保持触发暂停，`$s` 设为本轮会话绝对路径。第一行只在冷启动时执行。确认 `hrrp boot PASS` 后再执行第二行。
 
 ```powershell
 .\bench\exp.ps1 boot -Target hrrp -Image 6us_d1 -Session $s
@@ -221,13 +232,13 @@ $plan = ".\results\plan_6us_$(Get-Date -Format 'yyyyMMdd_HHmmss_fff')"
 
 ## 三机箱分步自测流程
 
-按 **1. 运动参数测量机箱 `selftest_count` → 2. 波形产生机箱 `selftest_dds` → 3. 匹配滤波机箱 `selftest_hrrp`** 逐项执行。每次换线先停触发和相关 RF 输出。三项均用 10 MHz 共参考，AWG CH3− 接 UXR CH2，下降沿 0.4 V 触发。
+按 **1. 运动参数测量机箱 `selftest_count` → 2. 波形产生机箱 `selftest_dds` → 3. 匹配滤波机箱 `selftest_hrrp`** 逐项执行。每次换线先停触发和相关 RF 输出。三项均用 10 MHz 共参考，AWG CH3− 接示波器背侧 AUX，下降沿 0.4 V 触发。
 
 | 步骤 | 接线与触发差异 | 默认 10 目标的验收判据 |
 |---|---|---|
-| 1 · `.3` | RV 中频抽头接 UXR CH3，AWG CH4 经功分至 `.3`。隔离 B12，连续播放 1.2 ms 短帧 | CH3 检出并匹配 10/10。UDP 连收 10 帧全部全检、无跳号，有 9 个帧间隔、10 个处理时延。选抓 ILA 时还须 `COUNT_ILA_TIMING_PASS` |
-| 2 · `.1` | **默认将 `.1` 合路 12–18 GHz 射频经衰减器接至 UXR CH4**，无需拆 CH1 拍频抽头。核对衰减量与输入量程。SD 启动后保持 B12 暂停，推表后用 `zxt4` 恢复 33.2 ms 帧同步 | `LO_PUSH_PASS` 和 `LO_EVAL_PASS`，10 峰全匹配，无多峰，最大绝对误差 ≤ 0.5 µs、去公共偏置后最大相对误差 ≤ 0.05 µs |
-| 3 · `.2` 联调 | 从 UXR CH4 拆下 `.1` 合路 RF，接回混频器 LO 口，核对 UXR CH1 仍接拍频 −20 dB 抽头。AWG CH4 功分至两块接收板。手动核对 COM23，DDS 配置前停 B12 | 默认 ≥ 20 个完整 CPI，无 LO 错误。CH1 有效成像与逐目标 2D NCC 均齐全。RV、主机、HRRP 到达和 `.2` ILA 均有测时，处理至 MAC 最大值 ≤ 33.2 ms |
+| 1 · `.3` | RV 中频抽头接示波器 CH2，AWG CH4 经功分至 `.3`。隔离 B12，连续播放 1.2 ms 短帧 | CH2 检出并匹配 10/10。UDP 连收 10 帧全部全检、无跳号，有 9 个帧间隔、10 个处理时延。选抓 ILA 时还须 `COUNT_ILA_TIMING_PASS` |
+| 2 · `.1` | **断开 CH2 的 RV 抽头，将 `.1` 合路 12–18 GHz 射频经衰减器临时接至示波器 CH2**，无需拆 CH1 拍频抽头。核对衰减量与输入量程。SD 启动后保持 B12 暂停，推表后用 `zxt4` 恢复 33.2 ms 帧同步 | `LO_PUSH_PASS` 和 `LO_EVAL_PASS`，10 峰全匹配，无多峰，最大绝对误差 ≤ 0.5 µs、去公共偏置后最大相对误差 ≤ 0.05 µs |
+| 3 · `.2` 联调 | 将 `.1` 合路 RF 接回混频器 LO 口，`.3` RV 中频抽头接回 CH2，核对 CH1 仍接拍频 −20 dB 抽头。AWG CH4 功分至两块接收板。手动核对 COM23，DDS 配置前停 B12 | 默认 ≥ 20 个完整 CPI，无 LO 错误。CH1 有效成像与逐目标 2D NCC 均齐全。RV、主机、HRRP 到达和 `.2` ILA 均有测时，处理至 MAC 最大值 ≤ 33.2 ms |
 
 ### 一键自测
 
@@ -250,7 +261,7 @@ $plan = ".\results\plan_6us_$(Get-Date -Format 'yyyyMMdd_HHmmss_fff')"
 .\bench\exp.ps1 preflight -Preset selftest_count -WithIla
 .\bench\exp.ps1 arm -Target count
 .\bench\exp.ps1 awg -Waveform rv_rf
-.\bench\exp.ps1 uxr -Channels CH3 -Process rv -AllowWithoutRelay
+.\bench\exp.ps1 uxr -Channels CH2 -Process rv -AllowWithoutRelay
 .\bench\exp.ps1 dryrun -MaxFrames 10
 .\bench\exp.ps1 ila -Target count
 ```
@@ -261,16 +272,16 @@ $plan = ".\results\plan_6us_$(Get-Date -Format 'yyyyMMdd_HHmmss_fff')"
 
 若 AWG 仍是 `.3` 自测的 1.2 ms 短帧，使用默认 `selftest_dds` 预设。分步时去掉下方 `preflight` 的 `-SkipAwg`，确认 `LO_PUSH_PASS` 后执行 `.\bench\exp.ps1 awg -Waveform zxt4 -Session $s`。该命令自动启动 33.2 ms 输出，无需再点 Run。
 
-UXR CH4 会将 40 GSa/s 请求量化为 64 GSa/s，4000 万点只覆盖 0.625 ms，会截断后半段目标。`lo-eval` 默认按 **64 GSa/s 采集 6400 万点**，覆盖完整的 1.0 ms PRI。
+`lo-eval` 默认跳过 1.2 ms 静默窗，在 CH2 以 **40 GSa/s** 采满 PRI 0 的 1.0 ms，共 40 Mpts，低于双通道每路 50 Mpts。40 GSa/s 是原生档位（160/4），高于 12–18 GHz 本振所需的 36 GSa/s，且是 200 MSa/s 的 200 倍。请求 64 GSa/s 可能被量化到 80 GSa/s，导致记录截断。改档时按实际采样率和可用存储深度核对时长。
 
 ```powershell
 $s = (.\bench\exp.ps1 init -Tag dds) -replace '^SESSION=', ''
 .\bench\exp.ps1 preflight -Preset selftest_dds -SkipAwg
-# 确认 .1 SD 启动完成，zxt4 已载入，AWG 为 Stop，B12 保持连接，衰减后的合路射频已接至 UXR CH4
+# 确认 .1 SD 启动完成，zxt4 已载入，AWG 为 Stop，B12 保持连接，衰减后的合路射频已接至 示波器 CH2
 .\bench\exp.ps1 dds -Session $s
 .\bench\exp.ps1 dds-push -Session $s
-if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 负沿 0.4 V 和 CH4 就绪后输入 YES') -ne 'YES') { throw '暂停采集' }
-.\bench\exp.ps1 lo-eval -Session $s -SampleRateGSa 64 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson "$s\lo_pushed_table.json"
+if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 背侧 AUX 负沿 0.4 V 和 CH2 本振输入就绪后输入 YES') -ne 'YES') { throw '暂停采集' }
+.\bench\exp.ps1 lo-eval -Session $s -SampleRateGSa 40 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson "$s\lo_pushed_table.json"
 ```
 
 ```powershell
@@ -292,7 +303,9 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 
 满帧后，中继保持运行，`-WithUxr` 先采集 CH1 并做 ISAR 处理（可加 `-NoPlots`），`-WithIla` 再导出 `.2` ILA。`-AutoStop` 在成功或失败后停止本会话所有受管进程，包括后台 AWG 进程。也可用 `capture status` 查看进度、`capture stop` 手动停采。
 
-`uxr -Process none` 保留原采集速度，`rv` 处理 CH3，`isar` 处理 CH1，`both` 处理所选通道。`uxr\uxr_*.json` 记录 `processing.rv`、`processing.isar`。逐目标查看图像质量和 NCC，脚本不设统一 NCC 分值门槛。
+`uxr -Process none` 保留原采集速度，`rv` 处理 CH2，`isar` 处理 CH1，`both` 处理所选通道。`uxr\uxr_*.json` 记录 `processing.rv`、`processing.isar`。逐目标查看图像质量和 NCC，脚本不设统一 NCC 分值门槛。
+
+离线复核 RV 时，`hil_inspect_uxr_capture` 优先读取 `*_ch2.mat`，`hil_rv_live_debug` 还会查找 `rv_debug_ch2_*.mat`。两者均排除 `lo_debug_*`，无 CH2 回波时回退到历史 `*_ch3.mat`。`hil_lo_live_debug` 优先读取 `lo_debug_ch2_*.mat`，只接受高于 36 GSa/s 的射频记录，历史 CH4 用 `captureMatPath` 指定。
 
 **手动复核拍频与成像**　打开 [`code/hil_isar_live_debug.m`](../code/hil_isar_live_debug.m)，设置 `sessionDir`。默认 CH1 以 200 MSa/s 实采 33.3 ms，覆盖 32 ms 拍频。可用 `captureSource='file'` 回放 MAT 或 `'workspace'` 复用 `dsoCapture`。`motionSource='auto'` 依次尝试 `manifest`、`rv_csv`、`truth`。改 `rcmcRadiusBins`、`phaseCompMode`、`motionRangeOffsetM` 后只重跑第 3、4 节，比较同帧结果。
 
@@ -300,17 +313,17 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 
 **评估上位机 HRRP-UDP 矩阵**　[`code/hil_hrrp_udp_eval.m`](../code/hil_hrrp_udp_eval.m) 默认读取 `sessionDir` 下最新完整的 `cpi_*.bin`，也可用 `binFile` 指定文件。默认以 `phaseCompMode='VARIANCE_UNIT'` 做特显点补偿和 ISAR 成像，可改为 `'NONE'` 对比。桌面按 `Ctrl+Enter` 逐节运行，SSH `-batch` 设 `figVisible='off'`、`enableSaveOutputs=true`，将两张 PNG 和逐目标 CSV 导出到会话的 `hrrp_eval\<时间戳>`。
 
-`lo-eval` 默认使用 **UXR CH4**。改采其他通道时，在 `lo-eval` 或 `run-preset -Preset selftest_dds` 中传 `-Channel 1..4`（如 `-Channel 1`），同步调整接线。`lo_eval_*.json` 的 `channel` 记录所选通道。
+`lo-eval` 默认使用 **DSOZ592A CH2 @ 40 GSa/s**。改采其他通道时，在 `lo-eval` 或 `run-preset -Preset selftest_dds` 中传 `-Channel 1..2`（如 `-Channel 1`），同步调整接线。`lo_eval_*.json` 的 `channel` 优先记录采集文件中的实际通道。
 
-`lo-eval` 支持 40、50、64、80、128 GSa/s。`-CaptureMat` 离线读取，`-NoPlots` 关闭预览。无静默窗的单次突发可在模式 B 用 `dds -CycleMode single`，配合稀疏触发和 `lo-eval -TimebaseDelayMs 0`。`eval-latency` 输出 `latency_summary.json`，详见[分步流程与时延口径](../docs/THREE_CHASSIS_SCRIPTED_EXPERIMENT_WORKFLOW.md#三机箱分步自测流程)。
+`lo-eval` 支持 40、50、64、80、128、160 GSa/s。`-CaptureMat` 离线读取，`-NoPlots` 关闭预览。无静默窗的单次突发可在模式 B 用 `dds -CycleMode single`，配合稀疏触发和 `lo-eval -TimebaseDelayMs 0`。`eval-latency` 输出 `latency_summary.json`，详见[分步流程与时延口径](../docs/THREE_CHASSIS_SCRIPTED_EXPERIMENT_WORKFLOW.md#三机箱分步自测流程)。
 
-## P0-1 · UXR
+## P0-1 · 示波器采集（`uxr`）
 
 ```powershell
 .\bench\exp.ps1 run-preset -Preset single_zxt4 -Mode A -Tag p01 -MaxCpiFrames 20 -WithIla -WithUxr -DryRun
 ```
 
-预设依次新建会话、预检、等待人工确认、配置板卡与 DDS、上传单帧、收 3 帧 RV 验包，然后先启接收器再启中继。采满 20 个完整 CPI 后，中继继续运行到 ILA 和 UXR 完成。检查 `uxr` 下 CH1 的 32 个拍频脉冲和 CH3 的 RV 记录，核对 `complete`、`minSnrDb` 和 `peakHz`。停止采集后自动评估最后一个完整帧。只做采集可加 `-NoEval`。
+预设依次新建会话、预检、等待人工确认、配置板卡与 DDS、上传单帧、收 3 帧 RV 验包，然后先启接收器再启中继。采满 20 个完整 CPI 后，中继继续运行到 ILA 和示波器采集 完成。检查 `uxr` 下 CH1 的 32 个拍频脉冲和 CH2 的 RV 记录，核对 `complete`、`minSnrDb` 和 `peakHz`。停止采集后自动评估最后一个完整帧。只做采集可加 `-NoEval`。
 
 ## P0-2 · 拍频居中
 
@@ -319,7 +332,7 @@ if ((Read-Host '确认 LO_PUSH_PASS 后启动 33.2 ms 输出，核对 UXR CH2 �
 .\bench\exp.ps1 run-preset -Preset single_zxt4 -Tag lo070 -LoOffsetUs -0.070 -RangeOffsetM -90 -WithUxr -DryRun
 ```
 
-每轮只改一个变量。比较各会话 `eval_single` 中同一目标的 `shiftRgBins`、`ncc` 和 UXR 峰频，按偏移是否减小决定下一步方向。可用 `eval-single -BinIndex 1 -Waveform zxt4 -NoPlots` 重新评估第一帧。若复用已确认的连续波形，传 `-SkipAwg` 并在 DDS 配置后恢复触发。
+每轮只改一个变量。比较各会话 `eval_single` 中同一目标的 `shiftRgBins`、`ncc` 和示波器峰频，按偏移是否减小决定下一步方向。可用 `eval-single -BinIndex 1 -Waveform zxt4 -NoPlots` 重新评估第一帧。若复用已确认的连续波形，传 `-SkipAwg` 并在 DDS 配置后恢复触发。
 
 ## P0-3 · RCS 与多历元
 
@@ -357,7 +370,7 @@ $plan = @{ Waveform='multiframe'; TargetModel='zxt4'; Epochs='0:0.2:2.0'; FirstF
 
 **推荐每批独立循环**　每批新建会话，重新 `capture start` 自动重锁 `.1`。采满后先 `capture stop`，再停 AWG 烧下一批，无需跨批保留运动参数。
 
-- **K = 1（当前 2 GiSa M8195A）**　用 `.\bench\exp.ps1 awg -Waveform zxt4 -EpochSec <t_k> -Session $s` 烧录并连续循环播放单帧。`$s` 为本批新会话，`<t_k>` 依次替换为 `0:0.2:2.0 s` 中的单个 RV 起始历元（默认 `0`，也支持 `rcs10`），见[完整指南](../docs/THREE_CHASSIS_END_TO_END_EXPERIMENT_GUIDE.md)第 5.1 节。每批用 `capture start -DtSec 0.0012 -MaxCpiFrames 10 -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s`，不用 `-CyclicPlayback` 或 `-UseSchedule`。首帧 `RV(t_k)` 驱动后续稳态 `ISAR(t_k + 0.0012)`。`t_k > 0` 时可加 `-NoRvError`，避免按 `t = 0` 真值误报距速偏差。采齐后用下例第一行。
+- **K = 1（阶段 1 单帧 ARB 回放）**　用 `.\bench\exp.ps1 awg -Waveform zxt4 -EpochSec <t_k> -Session $s` 烧录并连续循环播放单帧。`$s` 为本批新会话，`<t_k>` 依次替换为 `0:0.2:2.0 s` 中的单个 RV 起始历元（默认 `0`，也支持 `rcs10`），见[完整指南](../docs/THREE_CHASSIS_END_TO_END_EXPERIMENT_GUIDE.md)第 5.1 节。每批用 `capture start -DtSec 0.0012 -MaxCpiFrames 10 -CalibrationJson .\bench\profiles\selftest_calibration.json -Session $s`，不用 `-CyclicPlayback` 或 `-UseSchedule`。首帧 `RV(t_k)` 驱动后续稳态 `ISAR(t_k + 0.0012)`。`t_k > 0` 时可加 `-NoRvError`，避免按 `t = 0` 真值误报距速偏差。采齐后用下例第一行。
 - **K ≥ 2（大内存多帧源）**　相邻批首尾重叠 1 帧，每批循环采 `M ≥ 2K + 1` 个完整 CPI。批 1 播 `[e_0 .. e_{K-1}]`，以 `e_0` 提供初始 RV，解卷保留 `e_1 .. e_{K-1}`。批 2 播 `[e_{K-1} .. e_{2K-2}]`，由本批的 `e_{K-1}` 驱动 `e_K`，保留 `e_K .. e_{2K-2}`，批界不丢历元。`eval-md -Sessions` 直接合并原始会话，须先逐批解卷、去重并整理有效帧，或扩展合并脚本。
 
 **多批次独立会话联合评估**　按历元顺序给出绝对路径或 `-SessionRoot` 下的短名（下例 `e00` 至 `e20` 须换成实际目录名）。`-BatchFrameSelection last` 默认每批选 CPI 最大的完整帧，`all` 选全部完整帧，只用于已按历元排序且无重复、无错配的数据。`-EpochStepSec` 填**相邻选中帧的真实物理间隔**，不加 `0.0012 s`。`bench_eval_md_zt.m` 从 0 起按该步长生成 ISAR 首脉冲相对时刻，按 `rv_time = isar_time - 0.0012` 还原 RV 时刻，与单帧采集的帧内偏置一致。非等间隔或需保留绝对起点时，用 `-Epochs` 给出与选中帧等长、严格递增的 ISAR 首脉冲绝对时刻。

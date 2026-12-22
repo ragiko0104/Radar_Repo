@@ -14,7 +14,7 @@ function result = bench_awg_tx(cfg)
 %         (uint32 范围)，framesPerBatch、batchIndex 默认 1，maxBatchSamplesAwg
 %         默认 2e9 点，scheduleOnly 默认 false。targetIndices 默认 []（全部
 %         10 个目标），非空为一基索引。也可用 targetsJson 路径或
-%         customTargets 结构数组指定 1..10 个目标。ipAddress 默认 192.168.1.102。
+%         customTargets 结构数组指定 1..10 个目标。ipAddress 默认 192.168.1.3。
 %         useMock 默认 false，true 时使用模拟连接并将复合帧缩短为一个 ISAR 脉冲。
 %         resultJsonPath 为可选摘要路径。
 %
@@ -31,7 +31,7 @@ defaults = struct('waveform',"zxt4",'targetModel',"zxt4",'sessionDir',"", ...
     'epochSec',0,'frameEpochsSec',0:0.2:2,'firstFrameId',0,'framesPerBatch',1,'batchIndex',1, ...
     'maxBatchSamplesAwg',2e9,'scheduleOnly',false,'useMock',false,'applyMicroMotion',false, ...
     'targetIndices',[],'targetsJson',"",'customTargets',[], ...
-    'ipAddress',"192.168.1.102",'resultJsonPath',"");
+    'ipAddress',"192.168.1.3",'resultJsonPath',"");
 % 仅接收白名单配置，避免隐藏在 awg 或 hilCfg 子树中的电平/驱动覆盖。
 extra = setdiff(fieldnames(cfg),[fieldnames(defaults);{'mode'}]);
 assert(isempty(extra),'bench:AwgConfig','不允许覆盖台架设置或传入未知字段 %s。',strjoin(extra,', '));

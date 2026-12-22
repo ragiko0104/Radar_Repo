@@ -230,6 +230,21 @@ function test_scope_200m(tc)
 verify_scope(tc,200e6,"CHAN2","hislip0");
 end
 
+function test_scope_160g_channel4(tc)
+%TEST_SCOPE_160G_CHANNEL4 验证通用 HIL 仍支持四通道仪器。
+% 功能说明：使用模拟波形验证 160 GSa/s 请求和 AUX 触发。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无，检查模拟 SCPI 命令和波形头。
+cfg = hil_default_config(struct('dso',struct('useMock',true,'channel',4,'sampleRateHz',160e9, ...
+    'captureDurationSec',1e-6,'triggerSource',"AUX")));
+conn = hil_dso_connect(cfg,scope_wave(160e9));
+c = hil_dso_capture(conn,cfg);
+tc.verifyEqual(c.channel,4);
+tc.verifyEqual(c.sampleRateHz,160e9,'AbsTol',eps(160e9));
+tc.verifyTrue(all(ismember([":WAVeform:SOURce CHANnel4",":ACQuire:SRATe:ANALog 160000000000", ...
+    ":TRIGger:EDGE:SOURce AUX"],c.scpiLog)));
+end
+
 function test_scope_timebase_position(tc)
 cfg = tc.TestData.cfg;
 tc.verifyEmpty(cfg.dso.timebasePositionSec);
@@ -277,7 +292,7 @@ opts = struct('sessionDir',tmp.Folder,'pushedTableJson',file,'noPlots',true,'sam
     'useMock',true,'mockWaveform',wave,'targetsJson',fullfile(tmp.Folder,'unused.json'));
 log = evalc('r = bench_lo_eval(opts);');
 tc.verifySubstring(log,'LO_EVAL_PASS');
-tc.verifyEqual(r.channel,4);
+tc.verifyEqual(r.channel,2);
 tc.verifyEqual(r.sampleRateHz,fs,'AbsTol',eps(fs));
 tc.verifyTrue(r.passed);
 tc.verifyEqual([r.expectedCount r.matchedCount r.missingCount r.extraCount],[10 10 0 0]);
@@ -289,7 +304,7 @@ tc.verifyEqual(r.samples,40e6);
 tc.verifyEqual(r.pngPath,"");
 saved = jsondecode(fileread(r.jsonPath));
 tc.verifyTrue(saved.passed);
-tc.verifyEqual(saved.channel,4);
+tc.verifyEqual(saved.channel,2);
 tc.verifyEqual(saved.matchedCount,10);
 end
 
@@ -298,13 +313,15 @@ tmp = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
 cfg = struct('sessionDir',tmp.Folder,'useMock',true,'noPlots',true);
 log = evalc('[r,scpiLog] = bench_lo_eval(cfg);');
 tc.verifySubstring(log,'LO_EVAL_FAIL');
-tc.verifyEqual(r.channel,4);
+tc.verifyEqual(r.channel,2);
 % 只用默认的 1024 点零波形，按 SCPI 命令核对完整 PRI 的请求点数。
 tc.verifyEqual(r.samples,1024);
-tc.verifyEqual(r.sampleRateHz,64e9,'AbsTol',eps(64e9));
-tc.verifyTrue(any(scpiLog == ":ACQuire:SRATe:ANALog 64000000000"));
-tc.verifyTrue(any(scpiLog == ":ACQuire:POINts:ANALog 64000000"));
-tc.verifyEqual(scpiLog(startsWith(scpiLog,":WAVeform:SOURce")),":WAVeform:SOURce CHANnel4");
+tc.verifyEqual(r.sampleRateHz,40e9,'AbsTol',eps(40e9));
+tc.verifyTrue(any(scpiLog == ":ACQuire:SRATe:ANALog 40000000000"));
+tc.verifyTrue(any(scpiLog == ":ACQuire:POINts:ANALog 40000000"));
+tc.verifyTrue(all(ismember([":TRIGger:EDGE:SOURce AUX",":TRIGger:EDGE:SLOPe NEG", ...
+    ":TRIGger:LEVel AUX,0.4"],scpiLog)));
+tc.verifyEqual(scpiLog(startsWith(scpiLog,":WAVeform:SOURce")),":WAVeform:SOURce CHANnel2");
 tc.verifyEqual([r.expectedCount r.matchedCount r.missingCount r.extraCount],[10 0 10 0]);
 tc.verifyEqual(r.expectedDelaysUs(1:2),[67-1/3;401/3-0.75],'AbsTol',1e-9);
 tc.verifyFalse(r.passed);
@@ -315,9 +332,14 @@ end
 
 function test_lo_eval_channel_override(tc)
 tmp = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
-cfg = struct('sessionDir',tmp.Folder,'channel',1,'useMock',true,'noPlots',true);
+cfg = struct('sessionDir',tmp.Folder,'channel',1,'useMock',true,'noPlots',true, ...
+    'sampleRateHz',160e9,'captureDurationSec',0.25e-3, ...
+    'triggerSource',"CHAN2",'triggerSlope',"POS",'triggerLevelV',0.25);
 evalc('[r,scpiLog] = bench_lo_eval(cfg);');
 tc.verifyEqual(r.channel,1);
+tc.verifyEqual(r.sampleRateHz,160e9,'AbsTol',eps(160e9));
+tc.verifyTrue(all(ismember([":TRIGger:EDGE:SOURce CHAN2",":TRIGger:EDGE:SLOPe POS", ...
+    ":TRIGger:LEVel CHAN2,0.25"],scpiLog)));
 tc.verifyEqual(scpiLog(startsWith(scpiLog,":WAVeform:SOURce")),":WAVeform:SOURce CHANnel1");
 saved = jsondecode(fileread(r.jsonPath));
 tc.verifyEqual(saved.channel,1);
@@ -332,6 +354,12 @@ cfg.channel = 5;
 tc.verifyError(@() bench_lo_eval(cfg),'MATLAB:notLessEqual');
 cfg.channel = 1.5;
 tc.verifyError(@() bench_lo_eval(cfg),'MATLAB:expectedInteger');
+cfg.captureMatPath = "";
+cfg.useMock = true;
+for channel = [3 4]
+    cfg.channel = channel;
+    tc.verifyError(@() bench_lo_eval(cfg),'MATLAB:notLessEqual');
+end
 end
 
 function test_lo_eval_offline_priors_and_verdict(tc)
@@ -339,7 +367,7 @@ tmp = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
 fs = 40e9;
 pulse = single(signal.LFM_wave(12e9,18e9,100e-6,0,fs));
 capture = struct('voltageV',[zeros(200000,1,'single');pulse;zeros(200000,1,'single')], ...
-    'sampleRateHz',fs,'timeOriginSec',0);
+    'sampleRateHz',fs,'timeOriginSec',0,'channel',4);
 matFile = fullfile(tmp.Folder,'scope.mat');
 save(matFile,'capture','-v6');
 truth = fullfile(tmp.Folder,'targets_truth.json');
@@ -350,6 +378,9 @@ path = fullfile(tmp.Folder,'input.json');
 writelines(jsonencode(cfg),path);
 [r,scpiLog] = bench_lo_eval(path);
 tc.verifyEmpty(scpiLog);
+tc.verifyEqual(r.channel,4);
+saved = jsondecode(fileread(r.jsonPath));
+tc.verifyEqual(saved.channel,4);
 tc.verifyTrue(r.passed);
 tc.verifyEqual(r.expectedDelaysUs,5,'AbsTol',1e-10);
 tc.verifyTrue(isfile(r.pngPath));
