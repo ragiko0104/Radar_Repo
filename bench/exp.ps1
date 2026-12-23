@@ -65,7 +65,7 @@ param(
     [double]$MaxBatchSamples = 2e9,
     [string]$TargetIds = 'auto', [string]$TipGateBounds = '-0.85,-0.36', [double]$TipGateOffset = 0,
     [ValidateSet('prior','peak')][string]$TipGateRef, [double]$TipLeverM, [switch]$UseFittedVelocity,
-    [double]$AdcDelayUs, [ValidateNotNullOrEmpty()][string]$HrrpFrameIds,
+    [double]$AdcDelayUs, [double]$DopplerCarrierGHz, [ValidateNotNullOrEmpty()][string]$HrrpFrameIds,
     [ValidateSet('single_zxt4','single_rcs10','multiframe','selftest_count','selftest_dds','selftest_hrrp')][string]$Preset,
     [ValidateNotNullOrEmpty()][string]$CalibrationJson,
     [ValidateNotNullOrEmpty()][string]$CountSelfTestSession, [ValidateNotNullOrEmpty()][string]$DdsSelfTestSession,
@@ -107,7 +107,7 @@ selftest_dds 默认检查 AWG 和 UXR，-SkipAwg 仅检查 UXR。
 -Image fixg5_d2|dly_d3|6us_d1 只覆盖 .2 镜像。dly_d3 省略 -RcmcRadius。
 6us_d1 默认延时 0、偏频 50000 kHz、半径 80。-BiasKhz 接受 1 个或 16 个逗号分隔的整数（1..100000）。
 .\exp.ps1 arm -Target hrrp -Image 6us_d1 -RangeFftScale 0xaaa -RcmcFftScale 0 -RcmcIfftScale 0x2aa -ClearOverflow
-.\exp.ps1 arm -DelayUs 1200 -Samples 240000 -RcmcRadius 250
+.\exp.ps1 arm -DelayUs 1200 -Samples 240000 -RcmcRadius 600
 .\exp.ps1 arm -Target hrrp -StatusOnly
 @fft-scale 在线查看或调整 .2 的三路 FFT 缩放。请选与已烧录位流一致的 -Image，默认沿用会话模式。
 .\exp.ps1 fft-scale [-Interactive] [-Image fixg5_d2|dly_d3|6us_d1]
@@ -141,13 +141,14 @@ SSH 可先用 capture start -MaxCpiFrames 1，接收器退出后保留 relay。�
 .\exp.ps1 rv-error -RangeOffsetM -90 -LoOffsetUs -0.095 -DryRun
 真值缺省取会话或 default10。按 t=0 比较，距离和本振两种校准建议不要同时应用。
 @capture 先启动接收器，随后启动中继。单帧用 -DtSec 0，多帧可改用 -UseSchedule。
+实采中继自动追加 --drop-stale-backlog --high-priority，验包子命令 dryrun 不追加。
 .\exp.ps1 capture start -Receiver viewer -SavePng -MaxCpiFrames 10 -MaxRvFrames 0
 .\exp.ps1 capture wait -WithUxr -WithIla -AutoStop
 wait 默认读取本会话 logs\capture_meta.json 的帧数，可用 -MaxCpiFrames 覆盖。-WaitTimeoutSec 默认 180 秒。
 满帧后依次按需采集 CH1 ISAR（-WithUxr，可加 -NoPlots）和 .2 ILA（-WithIla）。-AutoStop 在成功或失败时停止本会话所有受管进程。
 方案 2 推荐一步完成全周期 RV + ISAR 留存。满帧后先用示波器归档 CH1、CH2 原码，再由 -AutoStop 停中继。
 .\bench\exp.ps1 capture wait -WithUxr -CycleEcho -CycleFrames 20 -AutoStop -Session $s
--CycleEcho 须配合 -WithUxr，固定双通道且关闭处理。-CycleFrames 指定示波器采集帧数（1..100，默认 20）。
+-CycleEcho 须配合 -WithUxr，按单通道模式依次归档 CH1 和 CH2，关闭处理。-CycleFrames 默认 20，受 CH1 连续窗 1 s 上限约束，最多 29 帧。
 .\bench\exp.ps1 capture start -CalibrationJson .\bench\profiles\selftest_calibration.json -DryRun
 .\exp.ps1 capture start -ShowGui -NoSaveBin -MaxCpiFrames 0 -AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01
 -ShowGui 须在服务器远程桌面内直接打开的 PowerShell 中运行。VS Code Remote-SSH 受 Windows Session 0 隔离，窗口不可见，SSH 请保留默认 --no-gui。
@@ -175,7 +176,8 @@ viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu�
 .\exp.ps1 uxr -Channels CH1,CH2 -Assess -Waveform zxt4 -Process both
 .\exp.ps1 uxr -Channels CH2 -Process rv -AllowWithoutRelay
 .\exp.ps1 uxr -Channels CH1 -Process isar -NoPlots
--CycleEcho 归档 CH1 连续拍频和 CH2 分段 RV 原码，不能启用 -Assess 或处理。-CycleFrames 指定采集帧数（1..100，默认 20），CH1 受 102.5 Mpts 限制。
+-CycleEcho 逐通道归档 CH1 连续拍频和 CH2 分段 RV 原码，不能启用 -Assess 或处理。-CycleFrames 指定采集帧数（1..100，默认 20）。
+DSOZ592A (OPT 050) 每路 50 Mpts，CH1 自动选 200/100/50 MSa/s，默认 20 帧用 50 MSa/s。含 CH1 时连续窗最长 1 s。
 方案 2 推荐在停中继前用 capture wait -WithUxr -CycleEcho 一次完成。若 -AutoStop 已停中继，须保持 AWG 播放并加 -AllowWithoutRelay 补采。
 .\bench\exp.ps1 uxr -CycleEcho -CycleFrames 20 -AllowWithoutRelay -Session $s
 @eval-single 选最新完整帧或从 1 开始编号的完整帧，可改用 -BinFile 路径。
@@ -211,14 +213,16 @@ rcs10 请另选目录。微动模式为 spin、coneSpin、swingSpin 或 coneSwin
 默认 -TargetIds auto 按实测目标评估。可用 -TargetsJson 路径覆盖归档真值。
 -TipGateBounds "[]" 关闭距离门。-LoOffsetUs 显式传入本振偏移，默认使用帧清单。
 -AdcDelayUs <us> 扣除 .2 FPGA G2 截窗零点与实板 RF/LO 到达之间的公共硬件时延（有限实数，单位 µs，MD_ZT 默认 0）。实板参考值为 0.50 µs。
+-DopplerCarrierGHz <GHz> 仅用于 eval-md，指定微动识别的软件等效多普勒载频（有限正数），省略时沿用 MD_ZT 默认值。rcs10 锥尖 G6 跟踪用 12 GHz。
 -PhaseComp model_ca|variance_unit|dominant、-TipGateRef prior|peak，首项为默认值。
 连续多帧微动识别用 -PhaseComp model_ca -UseFittedVelocity，距离二次拟合提供加速度和速度先验。
 dominant 和 variance_unit 仅供离线排障对照。
 -TipLeverM 指定锥尖力臂（正数，单位 m），rcs10 用 0.874，省略时沿用配套 MD_ZT 的默认值 1.8 m。
-.\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.1 -ExpectedCycleLength 19 -PhaseComp model_ca -UseFittedVelocity -AdcDelayUs 0.50 -TipGateRef peak -TipGateBounds "-0.15,0.15" -TipLeverM 0.874
+.\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.1 -ExpectedCycleLength 19 -PhaseComp model_ca -UseFittedVelocity -AdcDelayUs 0.50 -TipGateRef peak -TipGateBounds "-0.15,0.15" -TipLeverM 0.874 -DopplerCarrierGHz 12
 -TrackGateM 设置航迹关联距离门（非负，默认 500 m），单会话和多会话均可用。
 .\exp.ps1 eval-md -Session .\batch01 -Epochs "0:0.2:2" -TrackGateM 1000
 -Sessions 按输入顺序合并独立会话，接受绝对路径或 -SessionRoot 下的短名。-Session 可指定新的输出目录。
+多批外层帧号与清单完全错开时自动按全槽 Q5 和收发时间推断偏移。稳态时延超过 70 ms 时报告 bench:FifoLag 并继续评估。
 -BatchFrameSelection 默认 last，每批取 CPI 最大的完整帧，all 取各批全部完整帧。两者需指定 -Epochs、-EpochStepSec 或 -CyclicEpochStepSec（秒）。
 .\exp.ps1 eval-md -Sessions "b1,b2,b3,b4,b5" -BatchFrameSelection cyclic
 cyclic 按各批 awg_cyclic_batch.json 解卷，剔除回卷错配与 LO 报错帧，重叠历元去重后联合识别，无需另传步长。
@@ -228,7 +232,7 @@ cyclic 按各批 awg_cyclic_batch.json 解卷，剔除回卷错配与 LO 报错�
 .\exp.ps1 eval-md -Sessions batch01,batch02,batch03 -Epochs "0,0.2,0.4"
 .\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.2 -CyclicStrategy best_cycle -ExpectedCycleLength 11
 -CyclicMode off|auto|force 默认 off，-CyclicStrategy best_cycle|merge_cycles 默认 best_cycle。
-.\exp.ps1 eval-md -TargetIds "0..9" -PhaseComp model_ca -UseFittedVelocity -TipGateRef peak -TipGateBounds "-0.95,-0.30" -RcmcRadius 450 -NoPlots
+.\exp.ps1 eval-md -TargetIds "0..9" -PhaseComp model_ca -UseFittedVelocity -TipGateRef peak -TipGateBounds "-0.95,-0.30" -RcmcRadius 600 -NoPlots
 .\exp.ps1 eval-md -TargetIds "0,3,7" -HrrpFrameIds "4..6" -Epochs "0,0.2,0.4" -DryRun
 @run-preset 新建会话，预检并依次配置、采集、评估。仅 -ColdBoot 烧录，-Yes 跳过确认。
 .\exp.ps1 run-preset -Preset selftest_count [-ColdBoot] [-SkipAwg] [-WithIla] -DryRun
@@ -242,7 +246,7 @@ selftest_hrrp、single_zxt4、single_rcs10、multiframe 用 -CalibrationJson 自
 上述预设默认 --no-gui。-ShowGui 仅限服务器远程桌面 PowerShell 中的 viewer，与 -NoIsarRender 互斥。
 .\exp.ps1 run-preset -Preset single_zxt4 -Mode A -Tag uxr -WithIla -WithUxr -MaxCpiFrames 20 -DryRun
 .\exp.ps1 run-preset -Preset single_rcs10 -LoOffsetUs -0.095 -RangeOffsetM -90 -SkipAwg -NoEval -DryRun
-.\exp.ps1 run-preset -Preset multiframe -Epochs "0:0.2:2.0" -TargetModel zxt4 -RcmcRadius 250 -DelayUs 1200 -WaitTimeoutSec 180 -DryRun
+.\exp.ps1 run-preset -Preset multiframe -Epochs "0:0.2:2.0" -TargetModel zxt4 -RcmcRadius 600 -DelayUs 1200 -WaitTimeoutSec 180 -DryRun
 .\exp.ps1 run-preset -Preset multiframe -CyclicPlayback -EpochStepSec 0.2 -MaxCpiFrames 25 -ExpectedCycleLength 11 -CyclicStrategy best_cycle -TargetIndices "1..4" -DryRun
 循环模式由外部 AWG 回放，默认采集 25 帧，-NoEval 跳过识别。可改用 -CyclicStrategy merge_cycles。
 可选 -CompensateRvDelay 补偿中继的 1.2 ms RV 延时，自动评估仍使用真实历元步长。
@@ -250,7 +254,7 @@ selftest_hrrp、single_zxt4、single_rcs10、multiframe 用 -CalibrationJson 自
 普通采集预设支持 -Receiver、-NoIsarRender、-SavePng、-ViewerPhaseComp、-ComputeBackend。预设需保存 BIN，不支持 -NoSaveBin。
 #>
 if ($Command -eq 'help') {
-    foreach ($name in 'TipLeverM','AdcDelayUs','EpochSec','Stop','PlaybackMode','CyclicSequence','OverlapFrames','CompensateRvDelay','LibraryDir','FromCacheDir','MicroMotionMode','MaxThreads','Foreground',
+    foreach ($name in 'TipLeverM','AdcDelayUs','DopplerCarrierGHz','EpochSec','Stop','PlaybackMode','CyclicSequence','OverlapFrames','CompensateRvDelay','LibraryDir','FromCacheDir','MicroMotionMode','MaxThreads','Foreground',
         'CompactZeroRuns','SpinHz','PrecessionHz','PrecessionAngleDeg','SwingHz','SwingMinDeg','SwingMaxDeg','CycleEcho','CycleFrames') {
         if ($PSBoundParameters.ContainsKey($name)) { throw "Invalid option -$name for help" }
     }
@@ -1039,7 +1043,7 @@ $allowed = @{
     awg='Waveform Background TargetsJson PlaybackMode'
     'awg-cache start'='LibraryDir TargetModel MicroMotionMode TargetsJson TargetIndices Epochs MaxThreads Foreground CompactZeroRuns SpinHz PrecessionHz PrecessionAngleDeg SwingHz SwingMinDeg SwingMaxDeg'
     'awg-cache status'='LibraryDir'; 'awg-cache stop'='LibraryDir'; 'awg-cache logs'='LibraryDir Tail Follow Stream'
-    'eval-md'='Sessions BatchFrameSelection TrackGateM EpochStepSec TargetIds TipGateBounds TipGateOffset PhaseComp TipGateRef TipLeverM UseFittedVelocity HrrpFrameIds Epochs RcmcRadius LoOffsetUs AdcDelayUs NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
+    'eval-md'='Sessions BatchFrameSelection TrackGateM EpochStepSec TargetIds TipGateBounds TipGateOffset PhaseComp TipGateRef TipLeverM UseFittedVelocity HrrpFrameIds Epochs RcmcRadius LoOffsetUs AdcDelayUs DopplerCarrierGHz NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
     'run-preset'="Preset Tag ColdBoot SkipAwg NoEval RcmcRadius DelayUs WaitTimeoutSec Yes TargetIndices $receiverOptions $liveOptions"
 }
 $supportsEpochSec = $Command -eq 'awg' -and $Waveform -in 'zxt4','rcs10'
@@ -1186,6 +1190,10 @@ if ($PSBoundParameters.ContainsKey('TipLeverM') -and
 }
 if ([double]::IsNaN($AdcDelayUs) -or [double]::IsInfinity($AdcDelayUs)) {
     throw 'AdcDelayUs must be finite'
+}
+if ($PSBoundParameters.ContainsKey('DopplerCarrierGHz') -and
+    ($DopplerCarrierGHz -le 0 -or [double]::IsNaN($DopplerCarrierGHz) -or [double]::IsInfinity($DopplerCarrierGHz * 1e9))) {
+    throw 'DopplerCarrierGHz must be finite and positive after conversion to Hz'
 }
 if ($CyclicPlayback) {
     $DtSec = $EpochStepSec
@@ -1500,6 +1508,7 @@ switch ($Command) {
         }
         if ($PSBoundParameters.ContainsKey('LoOffsetUs')) { $options.loOffsetUs = $LoOffsetUs }
         if ($PSBoundParameters.ContainsKey('AdcDelayUs')) { $options.adcDelayUs = $AdcDelayUs }
+        if ($PSBoundParameters.ContainsKey('DopplerCarrierGHz')) { $options.dopplerCarrierHz = $DopplerCarrierGHz * 1e9 }
         if ($PSBoundParameters.ContainsKey('PhaseComp')) { $options.phaseCompensationMode = $PhaseComp.ToUpperInvariant() }
         if ($PSBoundParameters.ContainsKey('TipGateRef')) { $options.tipGateReference = $TipGateRef.ToLowerInvariant() }
         if ($PSBoundParameters.ContainsKey('TipLeverM')) { $options.tipLeverM = $TipLeverM }

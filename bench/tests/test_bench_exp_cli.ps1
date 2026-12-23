@@ -47,7 +47,7 @@ function Assert-PresetOrder {
 function Test-SelfTestPreviews {
     foreach ($cmd in 'dds-push','eval-latency') { Assert-Preview help $cmd @{} @($cmd) }
     Assert-Preview help lo-eval @{} @('lo-eval','UXR CH2','AUX','40 GSa/s','160 GSa/s','-Channel 1..2','-SampleRateGSa 40')
-    Assert-Preview help uxr @{} @('DSOZ592A','CH1,CH2','AUX','-Channels CH2 -Process rv',
+    Assert-Preview help uxr @{} @('DSOZ592A','50 Mpts','50 MSa/s','CH1,CH2','AUX','-Channels CH2 -Process rv',
         'uxr -CycleEcho -CycleFrames 20 -AllowWithoutRelay -Session $s')
     Assert-Preview help capture @{} @('capture wait -WithUxr -CycleEcho -CycleFrames 20 -AutoStop -Session $s')
     Assert-Preview help preflight @{} @('selftest_dds [-SkipAwg]')
@@ -1088,21 +1088,24 @@ try {
             'hrrp_board_arm.tcl',"-ltx $($cfg.Ltx)",'-delay_us 1200 -host_params 1 -mode continuous -clear_sticky 1') @('-program')
         Assert-Preview ila '' @{Mode=$name; Immediate=$true} @($cfg.Ltx,'-timeout_sec 120 -immediate','hrrp_stage_timing.py','--out','33.2')
         Assert-Preview dds '' @{Mode=$name} @('matlab.exe -batch','bench_config_dds','chassis18_H.mat',$cycle,'"silenceMs":1.2','"subframes":32')
-        Assert-Preview dryrun '' @{Mode=$name} @('dryrun_','--max-frames 3','--dt-sec 0','--dry-run',"--lo-mode $lo") @('--lo-sync-status')
+        Assert-Preview dryrun '' @{Mode=$name} @('dryrun_','--max-frames 3','--dt-sec 0','--dry-run',"--lo-mode $lo") @(
+            '--lo-sync-status','--drop-stale-backlog','--high-priority')
         Assert-Preview capture start @{Mode=$name; SavePng=$true; MaxRvFrames=5; MaxCpiFrames=4} @(
             'hrrp_realtime_isar_viewer.py','--no-gui --save-png --max-frames 4','--port 12001',
             '--rv-port 12002','--lo-local-port 12000',"--lo-mode $lo",'--lo-sync-status','--lo-ack-timeout-ms 200',
+            '--drop-stale-backlog','--high-priority',
             '--range-offset-m -90 --lo-offset-us -0.095','--dt-sec 0 --max-frames 5') @('--dry-run','--no-save-bin')
         Assert-Preview eval-single '' @{Mode=$name; NoPlots=$true; Waveform='rcs10'; PhaseComp='model_ca'} @(
             'bench_eval_single_frame',$track,$crop,('"rcmcRadius":'+$radius),'"noPlots":true','"phaseComp":"model_ca"')
     }
     Assert-Preview help '' @{} @('preflight','capture start','eval-single')
-    Assert-Preview help arm @{} @('StatusOnly')
+    Assert-Preview help arm @{} @('StatusOnly','-RcmcRadius 600')
     Assert-Preview help awg @{} @('-ScheduleOnly','-BatchIndex','-Background','[-EpochSec 0.2]',
         '-Stop','-CyclicSequence','-OverlapFrames','-PlaybackMode','8589934592')
-    Assert-Preview help capture @{} @('-CompensateRvDelay','0.0012')
+    Assert-Preview help capture @{} @('-CompensateRvDelay','0.0012','--drop-stale-backlog --high-priority')
     Assert-Preview help eval-md @{} @('-TipGateBounds','-HrrpFrameIds','-Sessions','-BatchFrameSelection cyclic',
-        'awg_cyclic_batch.json','-TrackGateM','-PhaseComp model_ca -UseFittedVelocity','-TipGateRef','-TipLeverM 0.874','-AdcDelayUs 0.50')
+        'awg_cyclic_batch.json','-TrackGateM','-PhaseComp model_ca -UseFittedVelocity','-TipGateRef','-TipLeverM 0.874',
+        '-AdcDelayUs 0.50','-DopplerCarrierGHz 12','bench:FifoLag')
     Assert-Preview help init @{} @('-TargetIndices','-TargetsJson','targets_truth.json')
     Assert-Preview help rv-error @{} @('-RvCsv','-RangeOffsetM','-LoOffsetUs','-JsonOut','-RvMatchGateM')
     $calibrationExample = '-CalibrationJson .\bench\profiles\selftest_calibration.json'
@@ -1185,7 +1188,7 @@ try {
         '"hrrpFrameIds":[10,11,12]','"frameEpochsSec":[0,0.2,0.4]')
     Assert-Preview eval-md '' @{TargetIds='3'; HrrpFrameIds='0'} @('"targetIds":[3]','"hrrpFrameIds":[0]')
     Assert-Preview eval-md '' @{} @('"targetIds":"auto"','"cyclicMode":"off"','"cyclicStrategy":"best_cycle"') @(
-        '"loOffsetUs"','"adcDelayUs"','"associationGateM"','"sessionDirs"','"batchFrameSelection"','"epochStepSec"',
+        '"loOffsetUs"','"adcDelayUs"','"dopplerCarrierHz"','"associationGateM"','"sessionDirs"','"batchFrameSelection"','"epochStepSec"',
         '"phaseCompensationMode"','"tipGateReference"','"useFittedVelocityPrior"','"tipLeverM"')
     Assert-Preview eval-md '' @{PhaseComp='dominant'; TipGateRef='peak'; UseFittedVelocity=$true; TipGateBounds='0.27,0.85'} @(
         '"phaseCompensationMode":"DOMINANT"','"tipGateReference":"peak"','"useFittedVelocityPrior":true','"tipGateSearchBoundsM":[0.27,0.85]')
@@ -1199,8 +1202,8 @@ try {
     Assert-Preview eval-md '' @{TargetIds='auto'; CyclicMode='auto'; CyclicEpochStepSec=0.15
         CyclicStrategy='merge_cycles'; ExpectedCycleLength=12} @('"cyclicMode":"auto"','"cyclicEpochStepSec":0.15',
         '"cyclicStrategy":"merge_cycles"','"expectedCycleLength":12')
-    Assert-Preview eval-md '' @{Sessions='b1,b2,b3'; BatchFrameSelection='cyclic'} @(
-        'bench_eval_md_zt','"sessionDirs":[','b1','b2','b3','"batchFrameSelection":"cyclic"','"cyclicStrategy":"best_cycle"') @(
+    Assert-Preview eval-md '' @{Sessions='b1,b2,b3'; BatchFrameSelection='cyclic'; DopplerCarrierGHz=12.5} @(
+        'bench_eval_md_zt','"dopplerCarrierHz":12500000000','"sessionDirs":[','b1','b2','b3','"batchFrameSelection":"cyclic"','"cyclicStrategy":"best_cycle"') @(
         '"epochStepSec"','"cyclicEpochStepSec"','"frameEpochsSec"','"expectedCycleLength"','"overlapFrames"')
     Assert-Preview eval-md '' @{Sessions='b1,b2,b3'; BatchFrameSelection='cyclic'; CyclicStrategy='merge_cycles'
         ExpectedCycleLength=4; CyclicEpochStepSec=0.125; OverlapFrames=2} @('"batchFrameSelection":"cyclic"',
@@ -1251,6 +1254,11 @@ try {
     }
     Assert-Rejected { & $cli eval-single -AdcDelayUs 0.50 -DryRun } 'Invalid option -AdcDelayUs'
     Assert-Rejected { & $cli help eval-md -AdcDelayUs 0.50 } 'Invalid option -AdcDelayUs'
+    foreach ($carrier in 0,-1,[double]::NaN,[double]::PositiveInfinity,[double]::NegativeInfinity,[double]::MaxValue) {
+        Assert-Rejected { & $cli eval-md -DopplerCarrierGHz $carrier -DryRun } 'DopplerCarrierGHz must be finite and positive'
+    }
+    Assert-Rejected { & $cli eval-single -DopplerCarrierGHz 12 -DryRun } 'Invalid option -DopplerCarrierGHz'
+    Assert-Rejected { & $cli help eval-md -DopplerCarrierGHz 12 } 'Invalid option -DopplerCarrierGHz'
     Assert-Rejected { & $cli eval-single -PhaseComp dominant -DryRun } 'PhaseComp'
     foreach ($gate in -1,[double]::NaN,[double]::PositiveInfinity,[double]::NegativeInfinity) {
         Assert-Rejected { & $cli eval-md -TrackGateM $gate -DryRun } 'TrackGateM'
@@ -1352,9 +1360,9 @@ try {
     $meta = Read-BenchSessionMeta $one
     $meta | Add-Member -NotePropertyName rcmcRadius -NotePropertyValue 450
     Save-BenchSessionMeta $one $meta
-    Assert-Preview eval-md '' @{Session=$one; CyclicMode='force'; CyclicEpochStepSec=0.1; ExpectedCycleLength=19; AdcDelayUs=0.50
+    Assert-Preview eval-md '' @{Session=$one; CyclicMode='force'; CyclicEpochStepSec=0.1; ExpectedCycleLength=19; AdcDelayUs=0.50; DopplerCarrierGHz=12
         PhaseComp='model_ca'; UseFittedVelocity=$true; TipGateRef='peak'; TipGateBounds='-0.15,0.15'; TipLeverM=0.874} @(
-        '"phaseCompensationMode":"MODEL_CA"','"useFittedVelocityPrior":true','"tipGateReference":"peak"','"adcDelayUs":0.5',
+        '"phaseCompensationMode":"MODEL_CA"','"useFittedVelocityPrior":true','"tipGateReference":"peak"','"adcDelayUs":0.5','"dopplerCarrierHz":12000000000',
         '"tipGateSearchBoundsM":[-0.15,0.15]','"tipLeverM":0.874','"rcmcSearchRadiusBins":450','"expectedCycleLength":19')
     $shortName = Split-Path -Leaf $one
     $inputJson = ConvertTo-Json -InputObject @($one,$two) -Compress

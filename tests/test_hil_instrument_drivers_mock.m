@@ -230,6 +230,36 @@ function test_scope_200m(tc)
 verify_scope(tc,200e6,"CHAN2","hislip0");
 end
 
+function test_scope_50m(tc)
+%TEST_SCOPE_50M 验证全周期长窗使用的 50 MSa/s 档位。
+% 功能说明：用模拟 AUX 触发检查采样率、点数命令及波形头定标。
+% 输入参数：tc 为 1×1 matlab.unittest.TestCase。
+% 输出参数：无，通过断言核对采集结果和命令序列。
+verify_scope(tc,50e6,"AUX","inst0");
+end
+
+function test_scope_segmented_auto_points(tc)
+%TEST_SCOPE_SEGMENTED_AUTO_POINTS 验证 CH2 分段采集先解除手动点数锁定。
+% 功能说明：模拟 18 段 RV 采集，检查切换模式前解锁，分段时保持自动点数。
+% 输入参数：tc 为 1×1 matlab.unittest.TestCase。
+% 输出参数：无，核对采集配置命令顺序。
+cfg = tc.TestData.cfg;
+cfg.dso.channel = 2;
+cfg.dso.segmentCount = 18;
+cfg.dso.sampleRateHz = 200e6;
+cfg.dso.captureDurationSec = 1.3e-3;
+cfg.dso.triggerSource = "AUX";
+conn = hil_dso_connect(cfg,struct('voltageV',zeros(2,18)));
+release = onCleanup(@() conn.close());
+c = hil_dso_capture(conn,cfg,struct('rawOutput',true));
+config = startsWith(c.scpiLog,[":ACQuire:POINts",":ACQuire:MODE", ...
+    ":ACQuire:SEGMented:COUNt",":ACQuire:SRATe",":TIMebase:RANGe"]);
+tc.verifyEqual(c.scpiLog(config),[":ACQuire:POINts:ANALog:AUTO ON"; ...
+    ":ACQuire:MODE SEGMented";":ACQuire:SEGMented:COUNt 18"; ...
+    ":ACQuire:SRATe:ANALog:AUTO OFF";":ACQuire:SRATe:ANALog 200000000"; ...
+    ":TIMebase:RANGe 0.0013";":ACQuire:MODE RTIM"]);
+end
+
 function test_scope_single_channel_config(tc)
 %TEST_SCOPE_SINGLE_CHANNEL_CONFIG 验证单通道开关的默认值和输入约束。
 % 功能说明：检查数值开关转换为逻辑标量，并拒绝非二值或非标量输入。

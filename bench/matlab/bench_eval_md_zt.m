@@ -31,6 +31,8 @@ function result = bench_eval_md_zt(cfg)
 %         偏移 (µs)，默认 []，由评估器读取 frame_manifest.jsonl。
 %         adcDelayUs 为 .2 FPGA G2 截窗零点至实板 RF/LO 到达的公共时延
 %         (µs)，须为有限实标量。省略或留空时不传，沿用 MD_ZT 默认值 0。
+%         dopplerCarrierHz 为识别用软件等效多普勒载频 (Hz，有限正实标量)，
+%         省略或留空时沿用 MD_ZT 默认值。
 %         rcmcSearchRadiusBins 为可选板端半径 (bin)。hrrpFrameIds
 %         和 frameEpochsSec 为按 CPI 升序的可选线缆帧号和 ISAR 历元 (s)。
 %         noPlots 默认 false，evalFcn 默认为 @md_zt_eval_measured_session。
@@ -42,11 +44,15 @@ function result = bench_eval_md_zt(cfg)
 %            sessionMeta.tipLeverM 记录显式指定的力臂 (m)，未指定时为 NaN。
 %            sessionMeta.adcDelayUs 优先记录评估器返回的时延 (µs)，
 %            缺失时取传入值，未传时为 0。
+%            sessionMeta 保留评估器返回的 dopplerCarrierHz (Hz) 和 dopplerLambdaM (m)。
 %            diagnosticsCsvPath、isarGalleryPngPaths、workspaceMatPath 分别指向
 %            逐帧表、各目标画廊及含单精度局部幅度图的 MAT 文件。
 %            多会话另含 mergedSessions、batchFrameSelection、mergedFrameCount
 %            和逐批 sourceBatches，含原始编号、历元、LO / RV 回退标记及
-%            实测 RV 行数。循环另含 batchCyclicInfo、去重的重复历元
+%            实测 RV 行数。wireIdAlignmentSource、wireIdOffset 记录每批匹配方式
+%            和对外层帧号施加的偏移量，steadyTxToBinMs 为稳态中位时延 (ms，
+%            无配对时间戳时 NaN)，fifoLagWarning 标记时延是否超过 70 ms。
+%            循环另含 batchCyclicInfo、去重的重复历元
 %            deduplicatedEpochsSec、成像物理历元 mergedEpochsSec、首脉冲
 %            mergedIsarEpochsSec 和 mergedRvEpochsSec (s)。
 %            加速度单位 m/s²，距离拟合 RMS 单位 m。
@@ -121,6 +127,10 @@ opts = struct('targetIds',ids,'cyclicMode',mode,'cyclicStrategy',strategy, ...
 if isfield(cfg,'adcDelayUs') && ~isempty(cfg.adcDelayUs)
     validateattributes(cfg.adcDelayUs,{'numeric'},{'scalar','real','finite'});
     opts.adcDelayUs = double(cfg.adcDelayUs);
+end
+if isfield(cfg,'dopplerCarrierHz') && ~isempty(cfg.dopplerCarrierHz)
+    validateattributes(cfg.dopplerCarrierHz,{'numeric'},{'scalar','real','finite','positive'});
+    opts.dopplerCarrierHz = double(cfg.dopplerCarrierHz);
 end
 if isfield(cfg,'phaseCompensationMode') && ~isempty(cfg.phaseCompensationMode)
     mustBeTextScalar(cfg.phaseCompensationMode);
@@ -260,6 +270,9 @@ result.sessionMeta = struct('wireIdOffset',field_or(session,'wireIdOffset',NaN),
     'tipLeverM',tipLeverM, ...
     'adcDelayUs',field_or(session,'adcDelayUs',field_or(opts,'adcDelayUs',0)), ...
     'useFittedVelocityPrior',field_or(session,'useFittedVelocityPrior',field_or(opts,'useFittedVelocityPrior',false)));
+for name = ["dopplerCarrierHz","dopplerLambdaM"]
+    if isfield(session,name), result.sessionMeta.(name) = session.(name); end
+end
 tracks = field_or(evaluation,'perTarget',struct([]));
 [diagnostics,archive,result.identificationDetails] = collect_targets( ...
     tracks,result.summary,field_or(session,'dopplerHz',[]));
@@ -343,17 +356,23 @@ function [selected,batches,count] = select_bins(dirs,selection)
 %SELECT_BINS 按各批二进制文件头筛选完整帧。
 % 功能说明：按原始 CPI 排序，last 只取末帧，其他模式保留全部完整帧。
 % 输入参数：dirs 为 B×1 string，selection 为选帧模式标量 string。
-% 输出参数：selected 为 B×1 文件列表 cell，batches 为 B×1 溯源结构数组，
+% 输出参数：selected 为 B×1 文件列表 cell，附各文件的全槽 Q5 匹配键，
+%   batches 为 B×1 溯源结构数组，
 %   count 为完整入选帧总数标量 double。
 selected = cell(size(dirs));
 batches = repmat(struct('sessionDir',"",'binFiles',[],'sourceCpis',[],'mergedCpis',[], ...
     'epochSec',[],'hrrpFrameIds',[],'rvFrameIds',[],'loFallback',false, ...
+    'wireIdAlignmentSource',"direct",'wireIdOffset',0,'steadyTxToBinMs',NaN,'fifoLagWarning',false, ...
     'rvFallback',false,'rvMeasurementCount',[]),size(dirs));
 count = 0;
 for b = 1:numel(dirs)
     files = dir(fullfile(dirs(b),'cpi_*.bin'));
     files = files(~[files.isdir]);
-    [cpis,order] = sort(arrayfun(@read_bin,files));
+    cpis = nan(size(files));
+    for j = 1:numel(files)
+        [cpis(j),files(j).q5Key] = read_bin(files(j));
+    end
+    [cpis,order] = sort(cpis);
     keep = find(isfinite(cpis));
     assert(~isempty(keep),'bench:Frames','%s 中没有完整的 cpi_*.bin。',dirs(b));
     if selection=="last", keep = keep(end); end
@@ -387,7 +406,7 @@ for b = 1:numel(dirs)
     indices = batch.mergedCpis+1;
     batch.epochSec = epochs(indices);
     if isfield(opts,'hrrpFrameIds'), batch.hrrpFrameIds = opts.hrrpFrameIds(indices); end
-    [loRows,batch] = match_manifest(batch,selection);
+    [loRows,batch] = match_manifest(batch,selection,[selected{b}.q5Key]);
     csv = read_rv_csv(batch.sessionDir);
     batch.rvMeasurementCount = zeros(size(indices));
     for j = 1:numel(indices)
@@ -528,7 +547,7 @@ function [frames,rv,info,batch] = unwrap_batch(files,batch,plan,opts)
 csv = read_rv_csv(batch.sessionDir);
 assert(~isempty(csv),'bench:RvCsv','%s 缺少有效 rv_frames.csv。',batch.sessionDir);
 ids = unique(csv.frame_id,'stable');
-[loRows,batch] = match_manifest(batch,"cyclic",ids);
+[loRows,batch] = match_manifest(batch,"cyclic",[files.q5Key],ids);
 wire = batch.hrrpFrameIds(:);
 assert(all(isfinite(wire)) && numel(unique(wire))==numel(wire), ...
     'bench:WireIds','%s 无法唯一确定 HRRP 线缆帧号。',batch.sessionDir);
@@ -622,7 +641,7 @@ function frame = load_frame(file,sourceCpi,row,epochSec)
 % 输入参数：file 为 dir 标量结构，sourceCpi 为原始帧号，row 为清单标量
 %   结构或 []，epochSec 为 ISAR 首脉冲时刻标量 double (s)。
 % 输出参数：frame 为尚未重编号的 MD_ZT 帧标量结构。
-[cpi,frame] = read_bin(file);
+[cpi,~,frame] = read_bin(file);
 assert(cpi==sourceCpi,'bench:Frames','选帧后 BIN 已发生变化。');
 frame.epochSec = epochSec;
 if isempty(row), return; end
@@ -633,14 +652,16 @@ for name = names(fields).'
 end
 end
 
-function [cpi,frame] = read_bin(file)
+function [cpi,q5Key,frame] = read_bin(file)
 %READ_BIN 检查完整 HRRP 文件，按需解包板端距离像。
-% 功能说明：单输出只读小端头、描述符和补零，按文件大小检查载荷；
-%   双输出再读取交织 int32 I/Q 和带符号 Q5 速度。
+% 功能说明：选帧时只读小端头、描述符和补零，按文件大小检查载荷；
+%   请求第三个输出时再读取交织 int32 I/Q。
 % 输入参数：file 为 dir 返回的标量文件结构。
-% 输出参数：cpi 为 double 帧号（不完整时 NaN），frame 为含 32×1024×N
+% 输出参数：cpi 为 double 帧号（不完整时 NaN），q5Key 为按槽序串接的
+%   距离、带符号速度 Q5 标量 string，frame 为含 32×1024×N
 %   complex double、零基槽号、距离 (m) 和速度 (m/s) 的标量结构。
 cpi = NaN;
+q5Key = "";
 frame = [];
 if file.bytes<16, return; end
 path = fullfile(file.folder,file.name);
@@ -661,26 +682,33 @@ d = fread(fid,[3 n],'*uint32');
 padding = fread(fid,header-16-12*n,'*uint8');
 if ftell(fid)~=header || any(padding) || ~isequal(double(d(1,:)),0:n-1), return; end
 cpi = id;
-if nargout<2, return; end
+rangeQ5 = double(d(2,:));
+velocityQ5 = double(typecast(d(3,:),'int32'));
+q5Key = string(sprintf('%d,%d;',[rangeQ5;velocityQ5]));
+if nargout<3, return; end
 words = fread(fid,[2 bytes/8],'int32');
 assert(numel(words)==bytes/4 && isempty(fread(fid,1,'*uint8')), ...
     'bench:BinSize','HRRP 载荷长度异常 %s。',path);
 iq = permute(reshape(complex(words(1,:),words(2,:)),1024,32,n),[2 1 3]);
-frame = struct('iq',iq,'targetId',double(d(1,:)),'rangeM',double(d(2,:))/32, ...
-    'velocityMps',double(typecast(d(3,:),'int32'))/32);
+frame = struct('iq',iq,'targetId',double(d(1,:)),'rangeM',rangeQ5/32, ...
+    'velocityMps',velocityQ5/32);
 end
 
-function [loRows,batch] = match_manifest(batch,selection,loggedIds)
+function [loRows,batch] = match_manifest(batch,selection,binKeys,loggedIds)
 %MATCH_MANIFEST 由原始 CPI 关联本批 viewer、relay 和 RV 记录。
-% 功能说明：优先按线缆号精确匹配。只在 last 缺少匹配时回退到末条有效
-%   本振记录，避免把同一张步进表套用到 all 的多个 CPI。
+% 功能说明：优先使用显式帧号或直接命中。外层编号完全错开时按 Q5 和
+%   收发时间推断固定偏移。仅用匹配帧统计时延，last 另允许回退到末条有效 LO。
 % 输入参数：batch 为单批溯源结构，selection 为选帧模式标量 string，
+%   binKeys 为与原始 CPI 一一对应的 1×K 全槽 Q5 字符串，
 %   loggedIds 为循环采集顺序的 RV 帧号列向量（可选，默认 []）。
-% 输出参数：loRows 为 1×K 清单 cell，batch 补充原始线缆和 RV 帧号，缺失为 NaN。
-if nargin<3, loggedIds = []; end
+% 输出参数：loRows 为 1×K 清单 cell，batch 补充对齐后的线缆和 RV 帧号、
+%   偏移依据以及稳态时延 (ms) 和 FIFO 告警标志。
+if nargin<4, loggedIds = []; end
 wire = batch.hrrpFrameIds;
 rvIds = nan(size(batch.sourceCpis));
-if isempty(wire)
+if ~isempty(wire)
+    batch.wireIdAlignmentSource = "explicit";
+else
     wire = nan(size(rvIds));
     viewer = read_json_rows(fullfile(batch.sessionDir,'hrrp_frames.jsonl'));
     logged = cellfun(@(r) frame_id(r,"cpi"),viewer);
@@ -690,17 +718,33 @@ if isempty(wire)
         wire(j) = frame_id(row,["frame_id","frame"]);
         rvIds(j) = frame_id(row,"rv_frame_id");
     end
-    % UDP 接收器没有 viewer 日志时，标准文件名仍可给出外层帧号。
-    for j = reshape(find(isnan(wire)),1,[])
-        ids = regexpi(char(batch.binFiles(j)), ...
-            '^cpi_([0-9a-f]{8})_frame_([0-9a-f]{8})_\d+\.bin$','tokens','once');
-        if ~isempty(ids) && hex2dec(ids{1})==batch.sourceCpis(j)
-            wire(j) = hex2dec(ids{2});
-        end
+end
+% 即使已有帧号，也要从文件名保留接收时间的全部纳秒位。
+rxNs = -ones(numel(wire),1,'int64');
+for j = 1:numel(wire)
+    name = char(batch.binFiles(j));
+    ids = regexpi(name, ...
+        '^cpi_([0-9a-f]{8})_frame_([0-9a-f]{8})_(\d+)\.bin$','tokens','once');
+    if ~isempty(ids)
+        if hex2dec(ids{1})~=batch.sourceCpis(j), continue; end
+        if isnan(wire(j)), wire(j) = hex2dec(ids{2}); end
+        rxNs(j) = parse_unix_ns(ids{3});
+    elseif isfinite(wire(j))
+        % 已有 viewer 或显式帧号时，兼容只保留 CPI 和时间戳的文件名。
+        stamp = regexpi(name,'^cpi_[0-9a-f]+_(\d+)\.bin$','tokens','once');
+        if ~isempty(stamp), rxNs(j) = parse_unix_ns(stamp{1}); end
     end
 end
-manifest = read_json_rows(fullfile(batch.sessionDir,'frame_manifest.jsonl'));
+[manifest,txNs] = read_json_rows(fullfile(batch.sessionDir,'frame_manifest.jsonl'));
 dest = cellfun(@(r) frame_id(r,"hrrp_frame_id"),manifest);
+if isempty(batch.hrrpFrameIds) && any(isfinite(wire)) && ~isempty(dest) && ~any(ismember(wire,dest))
+    delta = manifest_wire_offset(wire,binKeys,rxNs,manifest,dest,txNs);
+    if delta~=0
+        wire = wire+delta;
+        batch.wireIdOffset = delta;
+        batch.wireIdAlignmentSource = "manifest_q5_offset";
+    end
+end
 if selection=="cyclic" && any(isnan(wire))
     % 旧版纯 CPI 文件名优先按同号匹配。两套独立计数仅在等长且完全分离时按序配对。
     missing = isnan(wire);
@@ -713,6 +757,9 @@ if selection=="cyclic" && any(isnan(wire))
     end
 end
 [hit,pos] = ismember(wire,dest);
+if any(hit)
+    batch = diagnose_fifo_lag(batch,rxNs(hit),txNs(pos(hit)));
+end
 if selection=="last" && ~hit
     fallback = find(cellfun(@valid_lo,manifest),1,'last');
     if ~isempty(fallback)
@@ -732,15 +779,81 @@ batch.hrrpFrameIds = wire;
 batch.rvFrameIds = rvIds;
 end
 
-function rows = read_json_rows(path)
+function delta = manifest_wire_offset(wire,binKeys,rxNs,manifest,dest,txNs)
+%MANIFEST_WIRE_OFFSET 用锁存的全槽 Q5 描述符估计外层帧号到目的帧号的偏移。
+% 功能说明：和 MD_ZT 一致，收发时间齐全时只接受 [0,500) ms 的时延。
+%   每个 BIN 对同一偏移最多投一票，多帧至少两票，平票不推断。
+% 输入参数：wire、binKeys 为 1×K 外层帧号和 Q5 字符串，manifest、dest
+%   为 N×1 清单 cell 和目的帧号。rxNs、txNs 分别为 K×1、N×1 int64
+%   收发时间戳 (ns，-1 表示缺失)。
+% 输出参数：delta 为标量 double 帧数，无唯一占优且合法的偏移时为 0。
+delta = 0;
+keys = strings(size(dest));
+for k = 1:numel(manifest)
+    q = field_or(manifest{k},'targets_q5',[]);
+    if isfinite(dest(k)) && isnumeric(q) && ismatrix(q) && ~isempty(q) && ...
+            (size(q,2)==2 || numel(q)==2) && all(isfinite(q) & q==fix(q),'all')
+        keys(k) = sprintf('%d,%d;',q.');
+    end
+end
+votes = cell(numel(wire),1);
+for j = reshape(find(isfinite(wire)),1,[])
+    rows = find(keys==binKeys(j));
+    if rxNs(j)>=0
+        tx = txNs(rows);
+        rows = rows(tx<0 | (rxNs(j)>=tx & rxNs(j)-tx<500000000));
+    end
+    votes{j} = unique(dest(rows))-wire(j);
+end
+offsets = vertcat(votes{:});
+if isempty(offsets), return; end
+[best,count,leaders] = mode(offsets);
+aligned = wire(isfinite(wire))+best;
+if isscalar(leaders{1}) && (count>=2 || isscalar(wire)) && all(aligned>=0 & aligned<2^32)
+    delta = best;
+end
+end
+
+function batch = diagnose_fifo_lag(batch,rxNs,txNs)
+%DIAGNOSE_FIFO_LAG 记录命中帧的稳态发送至落盘时延并告警。
+% 功能说明：按 CPI 顺序保留有效时间对，超过 10 对时舍弃启动阶段前 5 对。
+% 输入参数：batch 为单批溯源结构，rxNs、txNs 为等长 int64 列向量 (ns)，
+%   -1 表示缺失时间戳。
+% 输出参数：batch 为含中位时延 steadyTxToBinMs (ms) 和逻辑告警标志的结构。
+valid = txNs>=0 & rxNs>=txNs;
+delayNs = rxNs(valid)-txNs(valid);
+if isempty(delayNs), return; end
+if numel(delayNs)>10, delayNs = delayNs(6:end); end
+batch.steadyTxToBinMs = median(double(delayNs))/1e6;
+batch.fifoLagWarning = batch.steadyTxToBinMs>70;
+if batch.fifoLagWarning
+    warning('bench:FifoLag', ...
+        ['批次 %s 的 HRRP 发送至 BIN 落盘稳态中位时延 %.3f ms 超过 70 ms（正常约 52 ms）。' ...
+         '疑似 .2 参数 FIFO 至少滞后 1 帧，请核查中继积压及帧号对应关系。评估继续。'], ...
+        batch.sessionDir,batch.steadyTxToBinMs);
+end
+end
+
+function ns = parse_unix_ns(digits)
+%PARSE_UNIX_NS 读取十进制 Unix 纳秒时间戳。
+% 功能说明：直接解析为 int64，避免 double 舍入影响差值及 70 ms 阈值判断。
+% 输入参数：digits 为非空十进制数字字符向量。
+% 输出参数：ns 为 int64 标量 (ns)。
+value = textscan(digits,'%d64',1);
+ns = value{1};
+end
+
+function [rows,txNs] = read_json_rows(path)
 %READ_JSON_ROWS 读取可选的逐帧 JSONL 日志。
-% 功能说明：跳过空行和未写完的日志记录，保留原顺序及异构字段。
+% 功能说明：跳过空行和未写完的日志记录，按需从原文解析发送时间戳。
 % 输入参数：path 为标量文件路径。
-% 输出参数：rows 为 N×1 标量结构 cell。
+% 输出参数：rows 为 N×1 标量结构 cell，txNs 为逐行 int64 时间戳 (ns)，缺失为 -1。
 rows = cell(0,1);
+txNs = zeros(0,1,'int64');
 if ~isfile(path), return; end
 lines = strip(readlines(path,'Encoding','UTF-8'));
 rows = cell(size(lines));
+if nargout>1, txNs = -ones(size(lines),'int64'); end
 for k = 1:numel(lines)
     if lines(k)=="", continue; end
     try
@@ -750,8 +863,14 @@ for k = 1:numel(lines)
         continue
     end
     if isstruct(row) && isscalar(row), rows{k} = row; end
+    if nargout>1
+        stamp = regexp(char(lines(k)),'"hrrp_tx_unix_ns"\s*:\s*"?(\d+)"?\s*[,}]','tokens','once');
+        if ~isempty(stamp), txNs(k) = parse_unix_ns(stamp{1}); end
+    end
 end
-rows = rows(~cellfun(@isempty,rows));
+keep = ~cellfun(@isempty,rows);
+rows = rows(keep);
+if nargout>1, txNs = txNs(keep); end
 end
 
 function id = frame_id(row,names)

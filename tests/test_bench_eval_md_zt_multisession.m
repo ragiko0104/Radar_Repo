@@ -106,6 +106,97 @@ classdef test_bench_eval_md_zt_multisession < matlab.unittest.TestCase
             end
         end
 
+        function test_cyclic_wire_offset_and_fifo_lag(tc)
+            %TEST_CYCLIC_WIRE_OFFSET_AND_FIFO_LAG 验证两批外层帧号归零后的自动合并。
+            % 功能说明：第一批读 viewer，第二批仅有标准文件名。两批均有重复
+            %   描述符和逆序清单，CPI 与外层帧号独立。第二批舍弃前五帧后超限。
+            % 输入参数：tc 为 1×1 测试实例。
+            % 输出参数：无，核对告警及评估继续生成的 JSON 溯源信息。
+            dirs = fullfile(tc.folder,"reset_"+(1:2));
+            delaysMs = {[34 34 34 34 34 70 70 70 70 70], ...
+                [52 52 52 52 52 67 68 69 85 86 87 88]};
+            for b = 1:2
+                mkdir(dirs(b));
+                write_cyclic_batch(dirs(b),(0:2)*0.2+(b-1)*0.4,numel(delaysMs{b}), ...
+                    [],b==2,b,delaysMs{b}*1e6);
+            end
+            cfg = struct('sessionDirs',dirs,'sessionDir',fullfile(tc.folder,'merged'), ...
+                'batchFrameSelection','cyclic','expectedCycleLength',3,'cyclicEpochStepSec',0.2, ...
+                'targetIds',0,'noPlots',true,'dopplerCarrierHz',12e9);
+            tc.verifyWarning(@() bench_eval_md_zt(cfg),'bench:FifoLag');
+            files = dir(fullfile(cfg.sessionDir,'eval_md','eval_md_*.json'));
+            tc.assertNumElements(files,1);
+            saved = jsondecode(fileread(fullfile(files.folder,files.name),'Encoding','UTF-8'));
+            tc.verifyFalse(isfield(saved.options,'hrrpFrameIds'));
+            tc.verifyEqual(saved.mergedEpochsSec,(1:4).'*0.2,'AbsTol',1e-12);
+            tc.verifyEqual(saved.mergedRvEpochsSec,(0:4).'*0.2,'AbsTol',1e-12);
+            tc.verifyEqual(saved.sessionMeta.dopplerCarrierHz,12e9,'RelTol',1e-12);
+            batches = saved.sourceBatches;
+            tc.verifyEqual([batches.steadyTxToBinMs],[52 85]);
+            tc.verifyEqual([batches.fifoLagWarning],[false true]);
+            for b = 1:2
+                n = numel(delaysMs{b});
+                ids = 143408+(0:n-1).';
+                tc.verifyEqual(batches(b).wireIdAlignmentSource,'manifest_q5_offset');
+                tc.verifyEqual(batches(b).wireIdOffset,143408);
+                tc.verifyEqual(batches(b).sourceCpis,2+8*(0:n-1).');
+                tc.verifyEqual(batches(b).hrrpFrameIds,ids);
+                tc.verifyEqual(batches(b).rvFrameIds,ids);
+                tc.verifyEqual(saved.batchCyclicInfo(b).relayRvFrameIds,ids-1);
+            end
+        end
+
+        function test_manifest_offset_candidates(tc)
+            %TEST_MANIFEST_OFFSET_CANDIDATES 验证单帧全槽匹配、因果边界和显式优先。
+            % 功能说明：伪候选分别错一个 Q5、晚发 1 ns 或早发 500 ms。
+            %   制造平票后不得猜测偏移，显式传帧号时仍计算稳态时延。
+            % 输入参数：tc 为 1×1 测试实例。
+            % 输出参数：无，核对来源、偏移、时延和告警标志。
+            batchDir = fullfile(tc.folder,'candidates');
+            mkdir(batchDir);
+            write_cyclic_batch(batchDir,(0:2)*0.2,1,[],true,2,70e6);
+            path = fullfile(batchDir,'frame_manifest.jsonl');
+            row = jsondecode(fileread(path));
+            stamp = textscan(row.hrrp_tx_unix_ns,'%d64',1);
+            rxNs = stamp{1}+70000000;
+            rows = repmat(row,4,1);
+            for j = 2:4
+                rows(j).hrrp_frame_id = row.hrrp_frame_id+j;
+                rows(j).rv_frame_id = row.rv_frame_id+j;
+            end
+            rows(2).targets_q5(2,2) = rows(2).targets_q5(2,2)+1;
+            rows(3).hrrp_tx_unix_ns = sprintf('%d',rxNs+1);
+            rows(4).hrrp_tx_unix_ns = sprintf('%d',rxNs-500000000);
+            writelines(arrayfun(@(r) string(jsonencode(r)),rows),path);
+            cfg = struct('sessionDirs',batchDir,'batchFrameSelection','all','epochStepSec',0.2, ...
+                'targetIds',0,'noPlots',true);
+            out = bench_eval_md_zt(cfg);
+            tc.verifyEqual(out.sourceBatches.wireIdOffset,143408);
+            tc.verifyEqual(out.sourceBatches.steadyTxToBinMs,70);
+            tc.verifyFalse(out.sourceBatches.fifoLagWarning);
+            rows(3).hrrp_tx_unix_ns = sprintf('%d',rxNs);
+            writelines(arrayfun(@(r) string(jsonencode(r)),rows),path);
+            out = bench_eval_md_zt(cfg);
+            tc.verifyEqual(out.sourceBatches.wireIdAlignmentSource,"direct");
+            tc.verifyEqual(out.sourceBatches.wireIdOffset,0);
+            tc.verifyTrue(isnan(out.sourceBatches.steadyTxToBinMs));
+            cfg.hrrpFrameIds = row.hrrp_frame_id;
+            out = bench_eval_md_zt(cfg);
+            tc.verifyEqual(out.sourceBatches.wireIdAlignmentSource,"explicit");
+            tc.verifyEqual(out.sourceBatches.steadyTxToBinMs,70);
+            tc.verifyFalse(out.sourceBatches.fifoLagWarning);
+            % viewer 已有目的帧号时直接命中，短文件名只提供接收时间。
+            cfg = rmfield(cfg,'hrrpFrameIds');
+            file = dir(fullfile(batchDir,'cpi_*.bin'));
+            movefile(fullfile(batchDir,file.name),fullfile(batchDir,sprintf('cpi_2_%d.bin',rxNs)));
+            viewer = struct('cpi',2,'frame',row.hrrp_frame_id);
+            writelines(string(jsonencode(viewer)),fullfile(batchDir,'hrrp_frames.jsonl'));
+            out = bench_eval_md_zt(cfg);
+            tc.verifyEqual(out.sourceBatches.wireIdAlignmentSource,"direct");
+            tc.verifyEqual(out.sourceBatches.hrrpFrameIds,row.hrrp_frame_id);
+            tc.verifyEqual(out.sourceBatches.steadyTxToBinMs,70);
+        end
+
         function test_cyclic_without_plan(tc)
             %TEST_CYCLIC_WITHOUT_PLAN 验证无 AWG 记录时的步长与重叠回退。
             % 功能说明：分别验证等步长默认推算和显式全局计划恢复短尾批。
@@ -317,15 +408,17 @@ classdef test_bench_eval_md_zt_multisession < matlab.unittest.TestCase
     end
 end
 
-function write_cyclic_batch(folder,times,n,bad,startAtFirst,numTargets)
+function write_cyclic_batch(folder,times,n,bad,startAtFirst,numTargets,delayNs)
 %WRITE_CYCLIC_BATCH 合成循环回放会话，独立编号并逆序写入目的帧清单。
 % 功能说明：首相位锁存上一周期末尾的错误外推，RV 始终对应当前相位。
 %   LO 报错帧破坏回波。首相位起采的批次省略 viewer，使用标准 UDP 文件名。
 % 输入参数：folder 为已有目录，times 为批内 RV 历元向量 (s)，n 为采集帧数，
 %   bad 为 LO 报错的一基下标向量或 []，startAtFirst 为是否从首相位开始的
-%   逻辑量，numTargets 为目标数（默认 1，额外目标仅用于重叠择优）。
+%   逻辑量，numTargets 为目标数（默认 1）。可选 delayNs 为逐帧时延向量
+%   (ns，默认 [])，非空时模拟 .2 从 0 开始计数且 .3 偏移 +143408。
 % 输出参数：无，在临时目录生成 BIN、CSV 与 JSONL。
 if nargin<6 || isempty(numTargets), numTargets = 1; end
+if nargin<7, delayNs = []; end
 k = numel(times);
 viewer = strings(n,1);
 manifest = strings(n,1);
@@ -336,6 +429,14 @@ for j = 1:n
     t = times(phase);
     cpi = 2+8*(j-1);
     wire = 70+j;
+    outer = wire;
+    rxNs = j;
+    if ~isempty(delayNs)
+        outer = j-1;
+        wire = outer+143408;
+        txNs = int64(1700000000000000000)+int64(33200000*j+123);
+        rxNs = txNs+int64(delayNs(j));
+    end
     csv(:,j) = compose("%d,%d,%.5f,-375",wire*ones(numTargets,1), ...
         (0:numTargets-1).',round((12000+offsetsM.'-375*t)*32)/32);
     if phase==1, t = times(end)+0.2; end
@@ -346,17 +447,22 @@ for j = 1:n
     lo.rv_frame_id = wire-1;
     lo.dt_sec = 0.2012;
     lo.status = 'sent';
+    if ~isempty(delayNs)
+        lo.targets_q5 = [round((rangeM+offsetsM.')*32),-375*32*ones(numTargets,1)];
+        lo.hrrp_tx_unix_ns = txNs;
+        if startAtFirst, lo.hrrp_tx_unix_ns = sprintf('%d',txNs); end
+    end
     if ismember(j,bad)
         lo.status = 'lo_error';
         lo.lo_error = 'timeout';
         iq(:) = 0;
     end
     write_bin(folder,cpi,rangeM+offsetsM,-375*ones(1,numTargets),repmat(iq,1,1,numTargets));
-    if startAtFirst
+    if startAtFirst || ~isempty(delayNs)
         movefile(fullfile(folder,"cpi_"+cpi+".bin"), ...
-            fullfile(folder,sprintf('cpi_%08x_frame_%08x_%d.bin',cpi,wire,j)));
+            fullfile(folder,sprintf('cpi_%08x_frame_%08x_%d.bin',cpi,outer,rxNs)));
     end
-    viewer(j) = jsonencode(struct('cpi',cpi,'frame_id',wire));
+    viewer(j) = jsonencode(struct('cpi',cpi,'frame_id',outer));
     manifest(j) = jsonencode(lo);
 end
 if ~startAtFirst, writelines(viewer,fullfile(folder,'hrrp_frames.jsonl')); end

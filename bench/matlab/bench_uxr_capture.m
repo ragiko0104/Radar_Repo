@@ -5,7 +5,9 @@ function result = bench_uxr_capture(cfg)
 %   默认背侧 AUX 负沿 0.4 V 触发，CH1 采 33.3 ms，CH2 采 1.3 ms，均为 200 MSa/s。
 %   两通道各留 0.1 ms 触发余量。单段缺失不超过 64 点且覆盖至少 99% 时按实测段评估。
 %   CH1 从静默窗后逐 PRI 估计谱峰相对噪声底的 SNR，CH2 统计整段 RV。
-%   全周期归档时依次采集各通道，CH1 连续记录，CH2 逐帧触发。仅保存原码。
+%   全周期归档按单通道依次采集，仅保存原码。DSOZ592A (OPT 050) 每路
+%   上限 50 Mpts。CH1 连续记录，自动取可用最高档 200、100 或 50 MSa/s；
+%   CH2 逐帧触发，每段 1.3 ms、200 MSa/s。
 %
 % 输入参数：
 %   cfg - JSON 路径或标量 struct。sessionDir 为会话目录，channels 默认
@@ -14,7 +16,8 @@ function result = bench_uxr_capture(cfg)
 %         mockWaveforms 可按通道名提供电压向量 (V) 或驱动的模拟波形结构。
 %         cycleEcho 为逻辑标量或 0/1，默认 false。cycleFrames 为 1..100
 %         的整数标量，默认 20。cycleIsarDurationSec 为正实数标量 (s)，
-%         默认 [] 按 (cycleFrames+1)×33.2 ms 向上取整至毫秒。
+%         默认 [] 按 (cycleFrames+1)×33.2 ms 向上取整至毫秒，
+%         CH1 最长 1 s（默认 20 帧为 0.698 s、50 MSa/s、34.9 Mpts）。
 %         processMode 默认 none，可选 rv（CH2）、isar（CH1）或 both。
 %         targetsJson 为可选真值路径，默认 10 目标。mode 默认 A，可选 B；
 %         waveform 默认 zxt4，可选 rcs10、rv_rf。noPlots 默认 false。
@@ -80,16 +83,20 @@ if cfg.cycleEcho && any(channels == "CH1")
     if isempty(isarDurationSec)
         isarDurationSec = ceil((cfg.cycleFrames+1)*33.2)/1000;
     end
-    isarRateHz = 200e6;
-    if isarDurationSec > 0.50, isarRateHz = 125e6; end
-    points = ceil(isarDurationSec*isarRateHz);
-    assert(points <= 102.5e6,'bench:DsoMemory', ...
-        'CH1 需 %.0f 点，超过 DSOZ592A 每通道 102.5 Mpts，请缩短采集时间。',points);
+    ratesHz = [200e6 100e6 50e6];
+    points = ceil(isarDurationSec*ratesHz);
+    rateIndex = find(points<=50e6,1);
+    assert(~isempty(rateIndex),'bench:DsoMemory', ...
+        ['CH1 采集 %.9g s 在最低 50 MSa/s 下仍需 %.0f 点，超过 DSOZ592A ' ...
+         '(OPT 050) 每通道 50 Mpts 上限。请将连续采集时间缩短至 1 s 以内。'], ...
+        isarDurationSec,points(end));
+    isarRateHz = ratesHz(rateIndex);
 end
 
 dso = struct('ipAddress',string(cfg.dsoIp),'sampleRateHz',200e6,'timebasePositionSec',0, ...
     'triggerSource',upper(string(cfg.triggerSource)),'triggerSlope',upper(string(cfg.triggerSlope)), ...
-    'triggerLevelV',cfg.triggerLevelV,'useMock',isfield(cfg,'mockWaveforms'));
+    'triggerLevelV',cfg.triggerLevelV,'useMock',isfield(cfg,'mockWaveforms'), ...
+    'singleChannelOnly',logical(cfg.cycleEcho));
 h = hil_default_config(struct('dso',dso));
 h.simCfg = rv_isar_default_config();
 h.simCfg.isar.bodyRotationMode = "coneSpin";

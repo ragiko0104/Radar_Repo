@@ -240,7 +240,7 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             second = bench_eval_md_zt(struct('sessionDir',tc.folder,'evalFcn',@mock_md));
             tc.verifyEqual(second.options.loOffsetUs,[]);
             tc.verifyFalse(any(isfield(second.options, ...
-                {'phaseCompensationMode','tipGateReference','useFittedVelocityPrior','idCfg','rangeFitMethod','adcDelayUs'})));
+                {'phaseCompensationMode','tipGateReference','useFittedVelocityPrior','idCfg','rangeFitMethod','adcDelayUs','dopplerCarrierHz'})));
             tc.verifyTrue(isnan(second.sessionMeta.tipLeverM));
             tc.verifyEqual(second.sessionMeta.adcDelayUs,0);
             tc.verifyEqual(second.sessionMeta.phaseCompensationMode,"MODEL_CA");
@@ -284,6 +284,31 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:invalidType');
         end
 
+        function test_md_doppler_carrier(tc)
+            %TEST_MD_DOPPLER_CARRIER 验证可选等效多普勒载频。
+            % 功能说明：留空时保留上游默认值，非空时须为有限正实标量。
+            % 输入参数：tc 为测试实例，dopplerCarrierHz 单位为 Hz。
+            % 输出参数：无，检查透传字段和非法输入的错误标识。
+            cfg = struct('sessionDir',tc.folder,'evalFcn',@mock_md,'dopplerCarrierHz',[]);
+            out = bench_eval_md_zt(cfg);
+            tc.verifyFalse(isfield(out.options,'dopplerCarrierHz'));
+            tc.verifyFalse(any(isfield(out.sessionMeta,{'dopplerCarrierHz','dopplerLambdaM'})));
+            for hz = [0 -1]
+                cfg.dopplerCarrierHz = hz;
+                tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedPositive');
+            end
+            for hz = [NaN Inf -Inf]
+                cfg.dopplerCarrierHz = hz;
+                tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedFinite');
+            end
+            cfg.dopplerCarrierHz = 1i;
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedReal');
+            cfg.dopplerCarrierHz = [12 13]*1e9;
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedScalar');
+            cfg.dopplerCarrierHz = '12e9';
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:invalidType');
+        end
+
         function test_md_model_ca(tc)
             %TEST_MD_MODEL_CA 检查模型补偿参数与逐帧 RCMC 归档。
             % 功能说明：覆盖跨目标缺列、帧序不同及部分 CPI 缺失的情况。
@@ -291,7 +316,8 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             % 输出参数：无，检查临时会话中的 JSON、CSV 和 MAT。
             cfg = struct('sessionDir',tc.folder,'evalFcn',@mock_md_model_ca,'noPlots',true, ...
                 'phaseCompensationMode','model_ca','useFittedVelocityPrior',true, ...
-                'tipLeverM',0.874,'rangeFitMethod',"robust",'adcDelayUs',single(0.50));
+                'tipLeverM',0.874,'rangeFitMethod',"robust",'adcDelayUs',single(0.50), ...
+                'dopplerCarrierHz',single(12e9));
             out = bench_eval_md_zt(cfg);
             tc.verifyEqual(out.sessionMeta.adcDelayUs,0.45);
             tc.verifyEqual(out.options.idCfg.tipLeverM,0.874);
@@ -299,6 +325,9 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             saved = jsondecode(fileread(out.jsonPath));
             tc.verifyEqual(saved.options.adcDelayUs,0.50);
             tc.verifyEqual(saved.sessionMeta.adcDelayUs,0.45);
+            tc.verifyEqual(saved.options.dopplerCarrierHz,12e9);
+            tc.verifyEqual(saved.sessionMeta.dopplerCarrierHz,12e9);
+            tc.verifyEqual(saved.sessionMeta.dopplerLambdaM,0.025);
             tc.verifyEqual(saved.sessionMeta.tipLeverM,0.874);
             tc.verifyEqual(saved.options.rangeFitMethod,'robust');
             d = readtable(out.diagnosticsCsvPath,'TextType','string');
@@ -309,6 +338,8 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             ws = load(out.workspaceMatPath);
             tc.verifyEqual(ws.options.adcDelayUs,0.50);
             tc.verifyEqual(ws.sessionMeta.adcDelayUs,0.45);
+            tc.verifyEqual(ws.sessionMeta.dopplerCarrierHz,12e9);
+            tc.verifyEqual(ws.sessionMeta.dopplerLambdaM,0.025);
             tc.verifyEqual(ws.sessionMeta.tipLeverM,0.874);
             tc.verifyEqual(ws.options.idCfg.tipLeverM,0.874);
             meta = ws.perTargetArchive(2).frameMetadata;
@@ -630,8 +661,8 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
                 'yinc',1/1024,'yorg',0.125,'yref',-10,'segmentTimestampsSec',tags);
             rv.voltageV(end,:) = [0.5 -0.25 0];
             % 只在块边界和末点写标记，避免构造整条 double 参考波形。
-            markers = [1;4000000;4000001;83000000];
-            isar = struct('voltageV',zeros(83000000,1,'single'),'yinc',1/256);
+            markers = [1;4000000;4000001;33200000];
+            isar = struct('voltageV',zeros(33200000,1,'single'),'yinc',1/256);
             isar.voltageV(markers) = [-1;0.5;0.25;-0.125];
             cfg = struct('sessionDir',tc.folder,'cycleEcho',true,'cycleFrames',3, ...
                 'cycleIsarDurationSec',0.664,'mockWaveforms',struct('CH1',isar,'CH2',rv));
@@ -643,8 +674,8 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             ch = out.channels;
             tc.verifyTrue(endsWith(ch(1).matPath,"_ch1_isar_cycle.mat"));
             tc.verifyTrue(endsWith(ch(2).matPath,"_ch2_rv_cycle.mat"));
-            tc.verifyEqual([ch.sampleRateHz],[125e6 200e6],'AbsTol',1e-5);
-            tc.verifyEqual([ch.samples],[83000000 780000]);
+            tc.verifyEqual([ch.sampleRateHz],[50e6 200e6],'AbsTol',1e-5);
+            tc.verifyEqual([ch.samples],[33200000 780000]);
             tc.verifyEqual([ch.segmentCount],[1 3]);
             tc.verifyEqual([ch.segmentDurationSec],[0.664 0.0013],'AbsTol',1e-12);
             tc.verifyEqual([ch.durationSec],[0.664 0.0039],'AbsTol',1e-12);
@@ -669,11 +700,13 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             c = load(ch(1).matPath,'capture').capture;
             tc.verifyFalse(isfield(c,'voltageV'));
             tc.verifyClass(c.rawWord,'int16');
-            tc.verifySize(c.rawWord,[83000000 1]);
+            tc.verifySize(c.rawWord,[33200000 1]);
             tc.verifyEqual((double(c.rawWord(markers))-c.yref)*c.yinc+c.yorg, ...
                 double(isar.voltageV(markers)));
-            tc.verifyTrue(all(ismember([":ACQuire:MODE RTIM",":ACQuire:SRATe:ANALog 125000000", ...
-                ":TIMebase:RANGe 0.664",":TIMebase:POSition 0",":ACQuire:POINts:ANALog 83000000"],c.scpiLog)));
+            tc.verifyEqual(c.scpiLog(startsWith(c.scpiLog,":CHANnel")), ...
+                [":CHANnel2:DISPlay OFF";":CHANnel1:DISPlay ON"]);
+            tc.verifyTrue(all(ismember([":ACQuire:MODE RTIM",":ACQuire:SRATe:ANALog 50000000", ...
+                ":TIMebase:RANGe 0.664",":TIMebase:POSition 0",":ACQuire:POINts:ANALog 33200000"],c.scpiLog)));
             tc.verifyFalse(any(contains(c.scpiLog,"SEGMented")));
             c = load(ch(2).matPath,'capture').capture;
             tc.verifyFalse(isfield(c,'voltageV'));
@@ -683,7 +716,9 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyEqual((double(c.rawWord)-c.yref)*c.yinc+c.yorg,rv.voltageV);
             tc.verifyEqual(c.segmentCount,3);
             tc.verifyEqual(c.segmentTimestampsSec,tags,'AbsTol',1e-14);
-            seq = [":ACQuire:MODE SEGMented";":ACQuire:SEGMented:COUNt 3"; ...
+            seq = [":CHANnel1:DISPlay OFF";":CHANnel2:DISPlay ON"; ...
+                ":ACQuire:POINts:ANALog:AUTO ON"; ...
+                ":ACQuire:MODE SEGMented";":ACQuire:SEGMented:COUNt 3"; ...
                 ":ACQuire:SRATe:ANALog 200000000";":TIMebase:RANGe 0.0013"; ...
                 ":TIMebase:REFerence LEFT";":TIMebase:POSition 0";":TRIGger:EDGE:SOURce AUX"; ...
                 ":SINGle";"*OPC?";":ADER?";":PDER?";":WAVeform:SEGMented:ALL OFF"];
@@ -707,30 +742,42 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyEqual(out.cycleFrames,20);
             c = load(out.channels.matPath,'capture').capture;
             tc.verifyTrue(any(c.scpiLog == ":TIMebase:RANGe 0.698"));
-            tc.verifyTrue(any(c.scpiLog == ":ACQuire:POINts:ANALog 87250000"));
+            tc.verifyEqual(c.sampleRateHz,50e6,'AbsTol',1e-5);
+            tc.verifyTrue(any(c.scpiLog == ":ACQuire:POINts:ANALog 34900000"));
             cfg.cycleFrames = 19;
             out = bench_uxr_capture(cfg);
             c = load(out.channels.matPath,'capture').capture;
             tc.verifyTrue(any(c.scpiLog == ":TIMebase:RANGe 0.664"));
-            tc.verifyEqual(c.sampleRateHz,125e6,'AbsTol',1e-5);
-            cfg.cycleIsarDurationSec = 0.5;
-            out = bench_uxr_capture(cfg);
-            tc.verifyEqual(out.channels.sampleRateHz,200e6);
-            cfg.cycleIsarDurationSec = 0.82;
-            out = bench_uxr_capture(cfg);
-            c = load(out.channels.matPath,'capture').capture;
-            tc.verifyTrue(any(c.scpiLog == ":ACQuire:POINts:ANALog 102500000"));
+            tc.verifyEqual(c.sampleRateHz,50e6,'AbsTol',1e-5);
+            durationsSec = [0.25 0.250001 0.50 0.500001 1];
+            ratesHz = [200e6 100e6 100e6 50e6 50e6];
+            for j = 1:numel(durationsSec)
+                cfg.cycleIsarDurationSec = durationsSec(j);
+                out = bench_uxr_capture(cfg);
+                c = load(out.channels.matPath,'capture').capture;
+                tc.verifyEqual(c.sampleRateHz,ratesHz(j),'AbsTol',1e-5);
+                points = ceil(durationsSec(j)*ratesHz(j));
+                tc.verifyTrue(any(c.scpiLog == compose(":ACQuire:POINts:ANALog %d",points)));
+            end
             cfg.channels = ["CH2","CH1"];
-            cfg.cycleIsarDurationSec = 0.821;
+            cfg.cycleIsarDurationSec = 1+eps(1);
             tc.verifyError(@() bench_uxr_capture(cfg),'bench:DsoMemory');
             cfg.cycleIsarDurationSec = [];
-            cfg.cycleFrames = 24;
+            cfg.cycleFrames = 30;
             tc.verifyError(@() bench_uxr_capture(cfg),'bench:DsoMemory');
             cfg.doAssess = true;
             tc.verifyError(@() bench_uxr_capture(cfg),'bench:CycleEchoMode');
             cfg.doAssess = false;
             cfg.processMode = "isar";
             tc.verifyError(@() bench_uxr_capture(cfg),'bench:CycleEchoMode');
+            % 只采 CH2 时，30 帧仍按 30 个短段归档，不受 CH1 连续窗限制。
+            cfg.processMode = "none";
+            cfg.channels = "CH2";
+            cfg.mockWaveforms.CH2 = struct('voltageV',zeros(2,30), ...
+                'segmentTimestampsSec',(0:29).'*0.0332);
+            out = bench_uxr_capture(cfg);
+            tc.verifyEqual(out.channels.segmentCount,30);
+            tc.verifyEqual(out.channels.sampleRateHz,200e6,'AbsTol',1e-5);
         end
 
         function test_uxr_segment_driver(tc)
@@ -984,12 +1031,16 @@ end
 function output = mock_md_model_ca(folder,opts)
 %MOCK_MD_MODEL_CA 模拟不同目标提供部分 RCMC 诊断的评估器。
 % 功能说明：返回与传入值不同的时延，验证会话值优先，并模拟乱序和缺行。
-% 输入参数：folder 为会话目录，opts 为含 idCfg.tipLeverM (m) 和 adcDelayUs (µs) 的标量结构。
+% 输入参数：folder 为会话目录，opts 为含 idCfg.tipLeverM (m)、adcDelayUs (µs)
+%           和 dopplerCarrierHz (Hz) 的标量结构。
 % 输出参数：output 为含两个目标摘要和各两帧轨迹的标量结构。
 assert(isfolder(folder) && opts.phaseCompensationMode=="MODEL_CA" && opts.useFittedVelocityPrior);
 assert(isequal(opts.idCfg.tipLeverM,0.874) && ismember(opts.rangeFitMethod,["robust","ols"]));
 assert(isa(opts.adcDelayUs,'double') && opts.adcDelayUs==0.50);
+assert(isa(opts.dopplerCarrierHz,'double') && opts.dopplerCarrierHz==12e9);
 output.sessionInfo.adcDelayUs = 0.45;
+output.sessionInfo.dopplerCarrierHz = opts.dopplerCarrierHz;
+output.sessionInfo.dopplerLambdaM = 0.025;
 output.summaryTable = table([0;3],[2;2],[0;0],[NaN;NaN],["";""],'VariableNames', ...
     {'targetIndex','numFrames','fittedAccelMps2','rangeFitRmsM','selectedMode'});
 output.perTarget = struct('targetIndex',{0,3},'cpi',[31;33],'tFrames',[0;0.2]);

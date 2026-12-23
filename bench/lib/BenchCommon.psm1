@@ -312,7 +312,10 @@ function Get-BenchRelayArguments {
         '--lo-bind',$p.HostIp,'--lo-local-port',$p.Dds.HostPort,
         '--range-offset-m',"$($Options.RangeOffsetM)",'--lo-offset-us',"$($Options.LoOffsetUs)",'--lo-relock-first')
     if ($Options.Smoke) { $cmd += '--dry-run' }
-    else { $cmd += @('--lo-sync-status','--lo-ack-timeout-ms',$p.LoAckTimeoutMs) }
+    else {
+        $cmd += @('--lo-sync-status','--lo-ack-timeout-ms',$p.LoAckTimeoutMs,
+                  '--drop-stale-backlog','--high-priority')
+    }
     if ($Options.UseSchedule) { $cmd += @('--epoch-schedule',"$OutputDir\epoch_schedule.json") }
     else { $cmd += @('--dt-sec',"$($Options.DtSec)") }
     if ($Options.MaxFrames) { $cmd += @('--max-frames',$Options.MaxFrames) }

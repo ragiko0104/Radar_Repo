@@ -207,7 +207,7 @@ function trigger = configure_capture(conn,hilCfg,segmentCount,rawOutput)
 % 输出参数：trigger 为 1×1 string，表示配置的触发源。
 cfg = hilCfg.dso;
 validateattributes(cfg.timeoutSec,{'numeric'},{'scalar','real','positive','finite'});
-mustBeMember(cfg.sampleRateHz,[100e6 125e6 200e6 1e9 40e9 50e9 64e9 80e9 128e9 160e9]);
+mustBeMember(cfg.sampleRateHz,[50e6 100e6 125e6 200e6 1e9 40e9 50e9 64e9 80e9 128e9 160e9]);
 trigger = upper(string(cfg.triggerSource));
 mustBeMember(trigger,["AUX","EXT","CHAN2","IMMEDIATE"]);
 if trigger ~= "IMMEDIATE"
@@ -246,13 +246,13 @@ if isfield(cfg,'singleChannelOnly') && logical(cfg.singleChannelOnly) && cfg.cha
     end
 end
 conn.writeLine(sprintf(':CHANnel%d:DISPlay ON',cfg.channel));
+% 切换模式前解除上次的手动点数，避免 SEGM 将 CH1 长记录点数用于每一段。
+set_points_auto(conn,"ON");
 if segmentCount > 1
     conn.writeLine(':ACQuire:MODE SEGMented');
     conn.writeLine(sprintf(':ACQuire:SEGMented:COUNt %d',segmentCount));
-else
-    if rawOutput, conn.writeLine(':ACQuire:MODE RTIM'); end
-    % 上次锁定的点数可能无法覆盖新采样率下的时基范围。
-    set_points_auto(conn,"ON");
+elseif rawOutput
+    conn.writeLine(':ACQuire:MODE RTIM');
 end
 conn.writeLine(':ACQuire:SRATe:ANALog:AUTO OFF');
 conn.writeLine(sprintf(':ACQuire:SRATe:ANALog %d',cfg.sampleRateHz));
