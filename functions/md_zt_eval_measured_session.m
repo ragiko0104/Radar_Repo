@@ -37,7 +37,8 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     phaseCompensationMode 默认 "MODEL_CA"，可选 "VARIANCE_UNIT"（方差特显点）
 %     或 "DOMINANT"（逐脉冲消除本帧最强距离列的相位）。
 %     useFittedVelocityPrior 默认 false，为 true 且距离二次拟合可辨时，
-%     MODEL_CA 以拟合距离的导数作为首脉冲速度 (m/s)，保留原始锁存记录。
+%     仅用拟合距离的导数替换 MODEL_CA 的首脉冲目标运动学速度 (m/s)。
+%     .2 板的 G2 截窗、G3 色散补偿和 G5 频窗坐标仍使用该帧 .3 原始锁存速度。
 %     rangeFitMethod 默认 "robust"，至少 6 个不同历元、最大残差超过 0.5 m
 %     且残差或留一残差显示明显离群时用 Tukey 双权迭代。可选 "ols" 仅用普通最小二乘。
 %     tipGateSearchBoundsM 为相对参考位置的递增两元素距离窗 (m)，默认 [] 搜全幅。
@@ -971,6 +972,7 @@ for j = 1:n
     s = slots(k);
     hz = bias(mod(wireIds(j),numel(bias))+1);
     prior = isar_cone_processing_prior(latched,j,aHat,hz,w);
+    prior.processingVelocityMps = v(j);
     meta = frames(k).slotMetadata(s,:);
     frameRows{j} = meta;
     % G2 截窗以描述符的未量化参考起点定位；硬件 tick 只描述去斜用的 LO。
@@ -1172,13 +1174,17 @@ function shifts = fixed_crop_shifts(w,prior,pulseTime,p,midSec,radiusBins)
 dt = pulseTime-prior.epochSec;
 beatHz = abs(signed_beat_hz(w,prior,p,dt,midSec));
 if p.dispersionCompensationEnabled
+    procVel = prior.velocityMps;
+    if isfield(prior,'processingVelocityMps') && ~isempty(prior.processingVelocityMps)
+        procVel = prior.processingVelocityMps;
+    end
     startSec = prior.loStartSec;
     if p.timeWindowMode=="MOVING_PULSE"
-        startSec = startSec + 2*prior.velocityMps*dt/w.propagationSpeed;
+        startSec = startSec + 2*procVel*dt/w.propagationSpeed;
     end
     segmentStartSec = round((startSec-p.timeMarginSamples/w.fs_scope)*w.fs_scope)/w.fs_scope;
     localWindowTimeSec = midSec-segmentStartSec;
-    dispersionHz = (2*prior.velocityMps/w.propagationSpeed)*(2*w.kr*localWindowTimeSec+w.fL);
+    dispersionHz = (2*procVel/w.propagationSpeed)*(2*w.kr*localWindowTimeSec+w.fL);
     beatHz = beatHz-dispersionHz;
 end
 bins = round(beatHz/p.frequencyBinSpacingHz);

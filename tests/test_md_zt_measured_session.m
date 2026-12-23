@@ -6,6 +6,7 @@ function test_md_zt_measured_session()
 %   交替交换两个目标的板内槽号，按小端协议写盘。独立浮点图谱作为峰位参考。
 %   同时检查双帧短会话、两个接收器的归档格式及 AWG 计划的 Python 字段。
 %   另用带有已知门内谱线的定点 HRRP 检查整数步进本振、距离门与识别的联合闭环。
+%   用模式 A 单点回波检查测速抖动下拟合速度与板端锁存速度的分离。
 %   用缺失 G6 位移的模式 A 会话验证自动估计、搜索限幅和含离群点的距离拟合。
 %   对同一条进动叠加摆动轨迹验证等效多普勒载频对识别角度的影响。
 %   验证循环移位、多周期择优和自定义负速度目标的 RV 与成像分流。全程使用临时目录。
@@ -172,6 +173,7 @@ check_cyclic_sessions(tmp,board);
 check_wire_offset(tmp,board);
 check_peak_reference(board);
 check_fitted_velocity(board);
+check_processing_velocity(board);
 check_fixed_crop_fit(board);
 check_adc_delay(board);
 fprintf(['PASS test_md_zt_measured_session: legacy 11-frame a=%.12g, absErr=%.3g m/s^2, ', ...
@@ -349,6 +351,7 @@ data.rvMeasurements = struct('epochSec',rvTime,'rangeM',r(rvTime),'velocityMps',
 rec = struct('t',t,'rangeM',r(t),'velocityMps',v,'mode',"measured");
 for k = 1:numel(t)
     prior = isar_cone_processing_prior(rec,k,a,20e6,w);
+    prior.processingVelocityMps = noisy(k);
     ref = isarpath_prior_phase(w,prior,t(k)+local,p,zeros(w.Na,1),"MODEL_CA");
     iq = zeros(w.Na,p.hrrfBins);
     iq(:,513) = exp(2i*pi*37*local).*conj(ref.phaseCorrection);
@@ -360,6 +363,75 @@ assert(result.sessionInfo.useFittedVelocityPrior && tr.accelerationSource=="rang
     all(tr.fitRecord.isCount) && isequal(tr.velocityMps,noisy) && max(abs(tr.tracksHz-37))<0.05);
 assert(all(tr.frameMetadata.cropWindowMode=="MOVING_VELOCITY" & ...
     tr.frameMetadata.rcmcShiftSource=="zero" & tr.frameMetadata.rcmcMaxAbsShiftBins==0));
+end
+
+function check_processing_velocity(board)
+%CHECK_PROCESSING_VELOCITY 验证模式 A 拟合速度先验消除平动后无测速抖动泄漏。
+%
+% 功能说明：
+%   匀速单点的回波按真值生成，量化本振、G2 和 G3 使用逐帧带噪锁存速度。
+%   用实测峰位对齐，评估时由固定 G5 频窗自动估计位移，预期残余多普勒为零。
+% 输入参数：
+%   board - 1×1 struct，板端默认配置，含 ISAR 波形和物理常量。
+% 输出参数：
+%   无。旧耦合对照未产生泄漏、位移或残余多普勒超差时断言失败。
+trueVelocityMps = 3000;
+dvMps = [-60;-45;-30;30;45;60];
+dvMps = dvMps(randperm(RandStream('mt19937ar','Seed',73),numel(dvMps)));
+latchedMps = trueVelocityMps+dvMps;
+t = (0:numel(dvMps)-1).'*0.1;
+board.targets.R0 = 9050;
+board.targets.v_Mach = trueVelocityMps/board.constants.Mach;
+board.targets.a_g = 0;
+board.targets.motionLosAngleDeg = 0;
+board.scatterer.modelTypes = "point";
+board.isar.T = 200e-6;
+board.isar.frequencyBiasHz = 20e6;
+board.isar.priorAccelerationMps2 = 0;
+board.isar.postprocess.timeWindowMode = "MOVING_PULSE";
+board.isar.postprocess.cropWindowMode = "FIXED_FIRST_PULSE";
+board.isar.postprocess.loTrackingMode = "MOVING_QUANTIZED_400MHZ";
+board.isar.postprocess.dispersionCompensationEnabled = true;
+board.isar.postprocess.phaseCompensationMode = "MODEL_CA";
+scene = rv_isar_build_scene(board);
+maxShift = zeros(size(t));
+coupledHz = zeros(size(t));
+for k = 1:numel(t)
+    scene.cfgISAR.startTimeSec = t(k);
+    rangeM = board.targets.R0+trueVelocityMps*t(k);
+    hardware = struct('rangeM',rangeM,'velocityMps',latchedMps(k));
+    s = isarpath_build_scene(scene,hardware);
+    p = s.sharedParameters;
+    beat = isarpath_dechirp(isarpath_generate_echo(s),s);
+    segment = isarpath_window_and_dispersion(beat.total,s.cfg,s.priors,s.pulseTimeSec,p);
+    h = isarpath_form_hrrp(segment,s.cfg,s.priors,s.pulseTimeSec,p);
+    [~,bins] = max(abs(h),[],2);
+    shifts = bins-bins(1);
+    maxShift(k) = max(abs(shifts));
+    iq = isarpath_align_profiles(h,p,shifts);
+    data.hrrpFrames(k) = struct('iq',iq,'epochSec',t(k),'cpi',k,'rangeM',rangeM, ...
+        'velocityMps',latchedMps(k));
+
+    % 旧公式把目标真速也用于 G2/G3。保持本振和位移不变，单独测量此项泄漏。
+    coupled = s.priors;
+    coupled.velocityMps = trueVelocityMps;
+    coupledSignal = isarpath_phase_compensate(iq(:,bins(1)),p,s.cfg,coupled,s.pulseTimeSec,shifts);
+    coupledHz(k) = reference_peak(coupledSignal,s.slowTimeDopplerAxisHz,0);
+end
+opts = struct('phaseCompensationMode',"MODEL_CA",'useFittedVelocityPrior',true, ...
+    'loTrackingMode',p.loTrackingMode,'cropWindowMode',p.cropWindowMode, ...
+    'frequencyBiasHz',board.isar.frequencyBiasHz,'gateHalfWidthBins',0);
+result = md_zt_eval_measured_session(data,opts);
+tr = result.perTarget;
+assert(tr.accelerationSource=="range_quadratic" && isequal(tr.velocityMps,latchedMps));
+assert(all(maxShift>0) && all(tr.frameMetadata.rcmcShiftSource=="model_fixed_crop") && ...
+    isequal(tr.frameMetadata.rcmcMaxAbsShiftBins,maxShift));
+edge = abs(dvMps)==60;
+expectedHz = 2*board.isar.frequencyBiasHz*dvMps/board.constants.c;
+assert(all(abs(coupledHz(edge)-expectedHz(edge))<1),'±60 m/s 的旧耦合对照应泄漏约 ±8 Hz。');
+assert(all(isfinite(tr.tracksHz)),'模式 A 各帧均应恢复出有限的多普勒峰值。');
+maxErrorHz = max(abs(tr.tracksHz));
+assert(maxErrorHz<0.2,'模式 A 测速抖动下最大残余多普勒为 %.4g Hz。',maxErrorHz);
 end
 
 function check_fixed_crop_fit(board)
@@ -392,6 +464,7 @@ tipHz = isar_tip_motion_doppler(t,[1,6,4,1.5,1.2,0],cfg);
 shifts = zeros(w.Na,numel(t));
 for k = 1:numel(t)
     prior = isar_cone_processing_prior(rec,k,a,biasHz,w);
+    prior.processingVelocityMps = noisy(k);
     init = round(prior.loStartSec*clockHz)-38;
     step = round(2*noisy(k)*w.Ta/w.propagationSpeed*clockHz);
     prior.loStartSecPerPulse = (init+m*step)/clockHz;
