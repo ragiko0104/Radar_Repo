@@ -6,6 +6,7 @@ function test_md_zt_measured_session()
 %   交替交换两个目标的板内槽号，按小端协议写盘。独立浮点图谱作为峰位参考。
 %   同时检查双帧短会话、两个接收器的归档格式及 AWG 计划的 Python 字段。
 %   另用带有已知门内谱线的定点 HRRP 检查整数步进本振、距离门与识别的联合闭环。
+%   用缺失 G6 位移的模式 A 会话验证自动估计、搜索限幅和含离群点的距离拟合。
 %   验证循环移位、多周期择优和自定义负速度目标的 RV 与成像分流。全程使用临时目录。
 % 输入参数：
 %   无。无需 FPGA、仪器或已有采集文件。
@@ -170,6 +171,7 @@ check_cyclic_sessions(tmp,board);
 check_wire_offset(tmp,board);
 check_peak_reference(board);
 check_fitted_velocity(board);
+check_fixed_crop_fit(board);
 fprintf(['PASS test_md_zt_measured_session: legacy 11-frame a=%.12g, absErr=%.3g m/s^2, ', ...
     'velocitySlope=%.12g m/s^2, rangeRMS=%.3g m, peakMaxErr=%.3g Hz, mode=%s; ', ...
     'pair a=%.12g m/s^2, status=%s; receiver timestamps %s, %s ns\n'], ...
@@ -354,6 +356,159 @@ result = md_zt_eval_measured_session(data,struct('useFittedVelocityPrior',true))
 tr = result.perTarget;
 assert(result.sessionInfo.useFittedVelocityPrior && tr.accelerationSource=="range_quadratic" && ...
     all(tr.fitRecord.isCount) && isequal(tr.velocityMps,noisy) && max(abs(tr.tracksHz-37))<0.05);
+assert(all(tr.frameMetadata.cropWindowMode=="MOVING_VELOCITY" & ...
+    tr.frameMetadata.rcmcShiftSource=="zero" & tr.frameMetadata.rcmcMaxAbsShiftBins==0));
+end
+
+function check_fixed_crop_fit(board)
+%CHECK_FIXED_CROP_FIT 验证模式 A 缺失 G6 位移及 count 离群时的锥尖闭环。
+% 功能说明：用逐脉冲独立参考门合成已对齐 HRRP，比较自动补偿、显式位移和 OLS。
+% 输入参数：board 为 1×1 struct，含板端 ISAR 波形。
+% 输出参数：无，频率、模式、位移或距离拟合不符时断言失败。
+w = board.isar;
+w.kr = (w.fH-w.fL)/w.Tr;
+w.propagationSpeed = 3e8;
+p = isarpath_settings(w);
+p.timeWindowMode = "MOVING_PULSE";
+p.cropWindowMode = "FIXED_FIRST_PULSE";
+p.loTrackingMode = "MOVING_QUANTIZED_400MHZ";
+clockHz = 400e6;
+biasHz = -18e6;
+m = (0:w.Na-1).';
+local = m*w.Ta;
+t = (0:19).'*0.1;
+rvTime = t-0.025;
+a = 8;
+rangeAt = @(s) 10000-310*s+0.5*a*s.^2;
+v = -310+a*t;
+noisy = v+4*randn(RandStream('mt19937ar','Seed',71),size(t));
+data.rvMeasurements = struct('epochSec',rvTime,'rangeM',rangeAt(rvTime),'velocityMps',noisy);
+rec = struct('t',t,'rangeM',rangeAt(t),'velocityMps',v,'mode',"measured");
+cfg = isar_tip_motion_cfg(struct('lambdaM',2*w.propagationSpeed/(w.fL+w.fH), ...
+    'dwellSec',w.Na*w.Ta,'prfHz',1/w.Ta));
+tipHz = isar_tip_motion_doppler(t,[1,6,4,1.5,1.2,0],cfg);
+shifts = zeros(w.Na,numel(t));
+for k = 1:numel(t)
+    prior = isar_cone_processing_prior(rec,k,a,biasHz,w);
+    init = round(prior.loStartSec*clockHz)-38;
+    step = round(2*noisy(k)*w.Ta/w.propagationSpeed*clockHz);
+    prior.loStartSecPerPulse = (init+m*step)/clockHz;
+    prior.tauRefSec = 95e-9;
+    % 将每个脉冲单独作为首脉冲，以一基 G5 中心 1 直接读出绝对拍频整数门。
+    % 保持原运动历元，避免测试端复写入口的拍频、折叠和色散推导。
+    one = prior;
+    for j = 1:w.Na
+        one.loStartSecPerPulse = prior.loStartSecPerPulse(j);
+        gate = isarpath_prior_phase(w,one,t(k)+local(j),p,0,"MODEL_CA",1);
+        shifts(j,k) = round(gate.fixedGateOffsetHz/p.frequencyBinSpacingHz);
+    end
+    shifts(:,k) = shifts(:,k)-shifts(1,k);
+    ref = isarpath_prior_phase(w,prior,t(k)+local,p,shifts(:,k),"MODEL_CA");
+    base = floor(p.hrrfBins/2)+1+round(ref.fixedGateOffsetHz/p.frequencyBinSpacingHz);
+    iq = zeros(w.Na,p.hrrfBins);
+    iq(:,base) = 8*conj(ref.phaseCorrection);
+    iq(:,base+35) = conj(ref.phaseCorrection).*exp(2i*pi*tipHz(k)*local);
+    data.hrrpFrames(k) = struct('iq',iq,'epochSec',t(k),'cpi',k,'rangeM',rec.rangeM(k), ...
+        'velocityMps',noisy(k),'lo_offset_us',-0.095,'lo_init_ticks_10',[init,zeros(1,9)], ...
+        'lo_step_ticks_10',[step,zeros(1,9)]);
+end
+maxShift = max(abs(shifts),[],1).';
+assert(all(maxShift>20));
+opts = struct('phaseCompensationMode',"MODEL_CA",'useFittedVelocityPrior',true, ...
+    'frequencyBiasHz',biasHz,'tipGateReference',"peak",'tipGateSearchBoundsM',[33,37]*p.rangeBinSpacingM);
+clean = md_zt_eval_measured_session(data,opts);
+tr = clean.perTarget;
+meta = tr.frameMetadata;
+assert(all(meta.loSource=="manifest_step2x10" & meta.cropWindowMode=="FIXED_FIRST_PULSE" & ...
+    meta.rcmcShiftSource=="model_fixed_crop") && isequal(meta.rcmcMaxAbsShiftBins,maxShift));
+errHz = sqrt(mean((tr.tracksHz-tipHz).^2));
+assert(all(meta.tipGateHit & meta.tipRangeBin==meta.basePeakBin+35) && ...
+    isequal(tr.velocityMps,noisy) && errHz<0.1 && tr.identification.model=="H3");
+
+% 用同一小段的显式位移作逐幅对照。即使半径为零，也不得改写显式值。
+short = struct('hrrpFrames',data.hrrpFrames(1:5));
+for radius = [12,0]
+    limited = opts;
+    limited.rcmcSearchRadiusBins = uint32(radius);
+    auto = md_zt_eval_measured_session(short,limited);
+    limited.rcmcSearchRadiusBins = 0;
+    limited.rcmcShifts = max(-radius,min(radius,shifts(:,1:5)));
+    explicit = md_zt_eval_measured_session(short,limited);
+    assert(all(auto.perTarget.frameMetadata.rcmcShiftSource=="model_fixed_crop" & ...
+        auto.perTarget.frameMetadata.rcmcMaxAbsShiftBins==radius));
+    assert(all(explicit.perTarget.frameMetadata.rcmcShiftSource=="explicit" & ...
+        explicit.perTarget.frameMetadata.rcmcMaxAbsShiftBins==radius) && ...
+        isequal(auto.perTarget.isarImages,explicit.perTarget.isarImages));
+    if radius==0
+        assert(sqrt(mean((auto.perTarget.tracksHz-tipHz(1:5)).^2))>100);
+    end
+end
+
+% 特显点补偿仅在先验距离门需要参考时估计 G6，固定标量本振也要支持。
+gateOpts = opts;
+gateOpts.phaseCompensationMode = "DOMINANT";
+peak = md_zt_eval_measured_session(short,gateOpts);
+assert(all(peak.perTarget.frameMetadata.rcmcShiftSource=="zero" & ...
+    peak.perTarget.frameMetadata.rcmcMaxAbsShiftBins==0));
+gateOpts.tipGateReference = "prior";
+gateOpts.tipGateSearchBoundsM = [-3,3]*p.rangeBinSpacingM;
+gateOpts.loTrackingMode = "FIXED_FIRST_PULSE";
+priorOnly = md_zt_eval_measured_session(short,gateOpts);
+assert(all(priorOnly.perTarget.frameMetadata.rcmcShiftSource=="model_fixed_crop" & ...
+    priorOnly.perTarget.frameMetadata.rcmcMaxAbsShiftBins>20));
+
+% count 首帧和中间帧错一个斜率 bin，锁存位置及 IQ 保持原样。
+data.rvMeasurements.rangeM([1,11]) = data.rvMeasurements.rangeM([1,11])+[5;-3];
+robust = md_zt_eval_measured_session(data,opts);
+tr = robust.perTarget;
+robustHz = sqrt(mean((tr.tracksHz-tipHz).^2));
+assert(robust.sessionInfo.rangeFitMethod=="robust" && all(tr.fitRecord.isCount) && ...
+    tr.rangeFitInlierCount==numel(t)-2 && abs(tr.aHat-a)<0.2 && robustHz<0.1 && tr.identification.model=="H3");
+assert(abs(robust.summaryTable.rangeFitRmsM-sqrt(34/numel(t)))<1e-8);
+opts.rangeFitMethod = "ols";
+ols = md_zt_eval_measured_session(data,opts);
+expected = isar_ca_record_acceleration(struct('t',rvTime-mean(rvTime),'rangeM',data.rvMeasurements.rangeM));
+assert(ols.sessionInfo.rangeFitMethod=="ols" && abs(ols.perTarget.aHat-expected)<1e-12 && ...
+    abs(expected-a)>4 && ols.perTarget.rangeFitInlierCount==numel(t));
+fprintf('Mode A G6 max %d bins, RMS %.4g Hz, outliers RMS %.4g Hz, accel errors %.4g / %.4g m/s^2 (robust / OLS)\n', ...
+    max(maxShift),errHz,robustHz,abs(tr.aHat-a),abs(expected-a));
+check_range_fit_guards(data.hrrpFrames(1));
+end
+
+function check_range_fit_guards(frame)
+%CHECK_RANGE_FIT_GUARDS 检查短序列的离群检测、小噪声及病态时间轴回退。
+% 功能说明：只用一幅 HRRP 关联多条 count 记录，比较默认拟合和显式 OLS。
+% 输入参数：frame 为 1×1 struct，单目标实测帧。
+% 输出参数：无，拟合值或门内频率不一致时断言失败。
+data.hrrpFrames = frame;
+opts = struct('useFittedVelocityPrior',true,'frequencyBiasHz',-18e6,'rcmcSearchRadiusBins',0);
+olsOpts = opts;
+olsOpts.rangeFitMethod = 'ols';
+for stepSec = [0.05,2e-4]
+    t = (0:15).'*stepSec;
+    r = frame.rangeM-310*t+4*t.^2+0.02*randn(RandStream('mt19937ar','Seed',31),size(t));
+    if stepSec<1e-3, r(8) = r(8)+3; end
+    data.rvMeasurements = struct('epochSec',t,'rangeM',r,'velocityMps',-310+8*t);
+    result = md_zt_eval_measured_session(data,opts);
+    ols = md_zt_eval_measured_session(data,olsOpts);
+    assert(result.perTarget.rangeFitInlierCount==numel(t) && ...
+        isequaln(result.summaryTable,ols.summaryTable) && isequal(result.perTarget.tracksHz,ols.perTarget.tracksHz));
+end
+% 16 帧时首帧和中间帧的反向离群会抬高残差尺度，普通 3 倍尺度检测漏判。
+t = (0:15).'*0.1;
+r = frame.rangeM-310*t+4*t.^2;
+r([1,9]) = r([1,9])+[5;-3];
+data.rvMeasurements = struct('epochSec',t,'rangeM',r,'velocityMps',-310+8*t);
+result = md_zt_eval_measured_session(data,opts);
+assert(result.perTarget.rangeFitInlierCount==14 && abs(result.perTarget.aHat-8)<0.2);
+opts.rangeFitMethod = "unknown";
+try
+    md_zt_eval_measured_session(data,opts);
+catch ex
+    assert(strcmp(ex.identifier,'MD_ZT:Mode') && contains(ex.message,'rangeFitMethod'));
+    return
+end
+error('Test:MissingError','应拒绝未知的距离拟合方法。');
 end
 
 function check_cycle_boundaries()

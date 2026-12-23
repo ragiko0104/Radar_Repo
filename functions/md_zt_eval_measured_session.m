@@ -22,8 +22,11 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     默认 [20e6 45e6]。frameEpochsSec 可按 CPI 升序指定各 ISAR 首脉冲时刻。
 %     若 CPI 与 relay 独立计数，可按同一顺序给 hrrpFrameIds（uint32 线缆帧号）。
 %     无直接匹配时，缺省按清单中全部锁存 Q5 距速及可用收发时间推断固定帧号差。
-%     rcmcShifts 为已应用的位移 (bin)，默认零，支持 32×1、32×K、32×K×槽，
-%     或按帧给 cell，每项 32×N，K 轴按 CPI 升序。gateHalfWidthBins 取 ca_chain 默认。
+%     rcmcShifts 为板端已应用的位移 (bin)，支持 32×1、32×K、32×K×槽，
+%     或按帧给 cell，每项 32×N，K 轴按 CPI 升序。默认 []，固定首脉冲截窗且
+%     需要相位参考时按逐脉冲拍频整数门相对首脉冲估计，其余情况取零。
+%     rcmcSearchRadiusBins 为板端 VIO 搜索半径 (bin)，仅限幅自动估计值，
+%     默认 [] 不限幅，0 表示关闭 RCMC。gateHalfWidthBins 取 ca_chain 默认。
 %     loClockHz 默认 400e6 Hz。loTrackingMode、cropWindowMode 默认 "AUTO"，
 %     有效 step2x10 槽自动使用移动量化本振、固定首脉冲截窗。也可指定共享模式名。
 %     显式连续模式及缺少有效 tick 的显式移动模式按锁存速度生成逐脉冲起点。
@@ -33,12 +36,12 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     或 "DOMINANT"（逐脉冲消除本帧最强距离列的相位）。
 %     useFittedVelocityPrior 默认 false，为 true 且距离二次拟合可辨时，
 %     MODEL_CA 以拟合距离的导数作为首脉冲速度 (m/s)，保留原始锁存记录。
+%     rangeFitMethod 默认 "robust"，至少 6 个不同历元、最大残差超过 0.5 m
+%     且残差或留一残差显示明显离群时用 Tukey 双权迭代。可选 "ols" 仅用普通最小二乘。
 %     tipGateSearchBoundsM 为相对参考位置的递增两元素距离窗 (m)，默认 [] 搜全幅。
 %     tipGateReference 默认 "prior"（先验中心），"peak" 以幅度均值最大列为原点，
 %     在 peak 模式下正向指向高 bin，负向指向低 bin。
 %     tipGateRangeOffsetM 为加到距离窗两端的物理偏心 (m)，正值向远距，默认 0。
-%     rcmcSearchRadiusBins 为可选的板端 VIO 搜索半径 (bin)，仅记录到 sessionInfo；
-%     默认 [] 表示未提供实板读数。
 %     slowTimeZeroPaddingFactor 默认 8。idCfg 可覆盖识别参数。
 %     enablePlot、includeVarianceImage 默认 false。无计划时，isarDelaySec 默认取
 %     RV 时长，rvRefOffsetSec 默认 0；仅 CSV 时可用显式历元恢复压缩播放的物理时间。
@@ -48,12 +51,14 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     目录输入的 sessionInfo.captureIndex 按 CPI 列出 BIN、UDP 外层帧号、
 %     主机接收时间（十进制纳秒字符串，保留全部有效位）和 viewer 日志匹配标志。
 %     wireIdOffset、wireIdAlignmentSource 记录帧号偏移量及关联依据。
-%     perTarget 中 tracksHz、isarImages 与 tFrames 逐帧对应。rangeFitRmsM 仅在
-%     距离二次拟合可辨时有值；两点用速度斜率，单点按匀速成像并标注来源。
+%     perTarget 中 tracksHz、isarImages 与 tFrames 逐帧对应。距离二次拟合可辨时，
+%     rangeFitRmsM 为全点残差 RMS (m)，perTarget.rangeFitInlierCount 为有效点数。
+%     两点用速度斜率，单点按匀速成像并标注来源。
 %     sessionInfo.hrrpFrames(k).slotMetadata 按描述符列出清单来源、实际相位来源、
 %     两种模式、逐脉冲起点 (cell，每项 Na×1 s 或 []) 和另加的 tauRefSec (s)。
 %     burst 仅归档，自动模式沿用标量。loError 为真时禁用清单步进表。
 %     perTarget.frameMetadata 为本航迹逐帧选中的行，另含 G2 标量起点 (s)、
+%     rcmcShiftSource ("explicit" / "model_fixed_crop" / "zero")、rcmcMaxAbsShiftBins (bin)、
 %     一基闭区间搜索门与积分门、选中 bin 及命中标志。basePeakBin 为主峰列，
 %     hrrpSnrDb 为主峰与幅度中位数之比，tipRelDb 为锥尖相对全图峰值 (dB)。
 %     无有效门内能量时峰值及 tipRelDb 为 NaN。
@@ -80,6 +85,8 @@ p.cropCenterOffsetBinsEffective = 110;
 p.phaseCompensationMode = read_mode(options,'phaseCompensationMode', ...
     ["MODEL_CA","VARIANCE_UNIT","DOMINANT"]);
 options.tipGateReference = lower(read_mode(options,'tipGateReference',["PRIOR","PEAK"]));
+options.rangeFitMethod = lower(read_mode(options,'rangeFitMethod',["ROBUST","OLS"]));
+options.rcmcShifts = opt(options,'rcmcShifts',[]);
 useFitted = opt(options,'useFittedVelocityPrior',false);
 validateattributes(useFitted,{'logical','numeric'},{'scalar','binary'},mfilename,'options.useFittedVelocityPrior');
 options.useFittedVelocityPrior = logical(useFitted);
@@ -121,7 +128,7 @@ cycleApplied = ~isempty(cyclicInfo) && cyclicInfo.applied;
 if cycleApplied
     [~,keep] = ismember(cyclicInfo.selectedCpis,[frames.cpi]);
     assert(~isempty(keep),'MD_ZT:CyclicCpi','所选周期没有可成像的 CPI。');
-    shifts = opt(options,'rcmcShifts',[]);
+    shifts = options.rcmcShifts;
     if iscell(shifts)
         assert(numel(shifts)==numel(frames),'MD_ZT:RcmcShape','位移 cell 需逐帧提供。');
         options.rcmcShifts = shifts(keep);
@@ -143,6 +150,7 @@ end
 info.loClockHz = p.loQuantizationHz;
 info.phaseCompensationMode = p.phaseCompensationMode;
 info.useFittedVelocityPrior = options.useFittedVelocityPrior;
+info.rangeFitMethod = options.rangeFitMethod;
 info.tipGateReference = options.tipGateReference;
 info.tipGateSearchBoundsM = double(gateBounds(:).');
 info.tipGateRangeOffsetM = double(rangeOffset);
@@ -155,6 +163,7 @@ if ~isempty(info.rcmcSearchRadiusBins)
     validateattributes(info.rcmcSearchRadiusBins,{'numeric'}, ...
         {'scalar','real','finite','integer','nonnegative'},mfilename,'options.rcmcSearchRadiusBins');
 end
+options.rcmcSearchRadiusBins = double(info.rcmcSearchRadiusBins);
 [slots, ids] = associate_frames(frames,gateM);
 wanted = opt(options,'targetIds',[]);
 if isempty(wanted) || ((ischar(wanted) || isStringScalar(wanted)) && strcmpi(wanted,'auto'))
@@ -888,17 +897,15 @@ isCount = [true(size(measured,1),1);false(nnz(useLatch),1)];
 isCount = isCount(order);
 fitEpochSec = mean(record(:,1));
 x = record(:,1)-fitEpochSec;
-aVel = NaN; rmsM = NaN;
-if numel(unique(x))>=2
+aVel = NaN; rmsM = NaN; inlierCount = NaN;
+nEpochs = numel(unique(x));
+if nEpochs>=2
     cv = [ones(size(x)),x]\record(:,3);
     aVel = cv(2);
 end
-if numel(unique(x))>=3
-    aHat = isar_ca_record_acceleration(struct('t',x,'rangeM',record(:,2)));
-    linear = [ones(size(x)),x];
-    detrended = record(:,2)-0.5*aHat*x.^2;
-    coeff = linear\detrended;
-    rmsM = sqrt(mean((detrended-linear*coeff).^2));
+if nEpochs>=3
+    [coeff,rmsM,inlierCount] = fit_quadratic_range(x,record(:,2),nEpochs,o.rangeFitMethod);
+    aHat = coeff(3);
     fitSource = "range_quadratic";
 elseif isfinite(aVel)
     aHat = aVel;
@@ -923,6 +930,9 @@ hrrpSnrDb = nan(n,1);
 tipRelDb = nan(n,1);
 frameRows = cell(n,1);
 loStartSec = zeros(n,1);
+rcmcShiftSource = repmat("zero",n,1);
+rcmcMaxAbsShiftBins = zeros(n,1);
+needRef = p.phaseCompensationMode=="MODEL_CA" || (~isempty(gateBounds) && o.tipGateReference=="prior");
 searchBins = repmat([1,p.hrrfBins],n,1);
 integrationBins = nan(n,2);
 for j = 1:n
@@ -939,17 +949,27 @@ for j = 1:n
     pFrame = p;
     pFrame.loTrackingMode = meta.loTrackingMode;
     pFrame.cropWindowMode = meta.cropWindowMode;
-    shifts = frame_shifts(opt(o,'rcmcShifts',[]),k,s,numel(frames),numel(frames(k).targetId),w.Na);
+    shifts = frame_shifts(o.rcmcShifts,k,s,numel(frames),numel(frames(k).targetId),w.Na);
+    if ~isempty(o.rcmcShifts), rcmcShiftSource(j) = "explicit"; end
     H = double(frames(k).iq(:,:,s));
     profile = mean(abs(H),1);
     [peak,pkBin] = max(profile);
     basePeakBin(j) = pkBin;
     hrrpSnrDb(j) = 20*log10(peak/max(median(profile),eps));
     ref = [];
-    if pFrame.phaseCompensationMode=="MODEL_CA" || (~isempty(gateBounds) && o.tipGateReference=="prior")
+    if needRef
         pulseTime = t(j)+(0:w.Na-1).'*w.Ta;
         ref = isarpath_prior_phase(w,prior,pulseTime,pFrame,shifts,"MODEL_CA");
+        if isempty(o.rcmcShifts) && pFrame.cropWindowMode=="FIXED_FIRST_PULSE"
+            % 孔径中点与 G6 无关。复用共享模型的中点，位移非零时再按实际坐标求相位。
+            shifts = fixed_crop_shifts(w,prior,pulseTime,pFrame,ref.apertureMidpointSec,o.rcmcSearchRadiusBins);
+            rcmcShiftSource(j) = "model_fixed_crop";
+            if any(shifts)
+                ref = isarpath_prior_phase(w,prior,pulseTime,pFrame,shifts,"MODEL_CA");
+            end
+        end
     end
+    rcmcMaxAbsShiftBins(j) = max(abs(shifts));
     if ~isempty(gateBounds)
         if o.tipGateReference=="peak"
             raw = round(pkBin + gateBounds/p.rangeBinSpacingM);
@@ -990,6 +1010,8 @@ end
 frameMetadata = vertcat(frameRows{:});
 frameMetadata.cpi = [frames(kList).cpi].';
 frameMetadata.loStartSec = loStartSec;
+frameMetadata.rcmcShiftSource = rcmcShiftSource;
+frameMetadata.rcmcMaxAbsShiftBins = rcmcMaxAbsShiftBins;
 frameMetadata.basePeakBin = basePeakBin;
 frameMetadata.hrrpSnrDb = hrrpSnrDb;
 frameMetadata.tipRelDb = tipRelDb;
@@ -1021,9 +1043,60 @@ out = struct('targetIndex',id,'tFrames',t,'cpi',[frames(kList).cpi].','targetId'
     'rangeM',r,'velocityMps',v,'tracksHz',tracks,'gateCenterBins',gateBins, ...
     'tipRangeBin',gateBins,'frameMetadata',frameMetadata, ...
     'isarImages',{images},'varianceIsarImages',{variance},'identification',identification, ...
-    'aHat',aHat,'accelerationSource',fitSource,'status',status,'fitRecord', ...
+    'aHat',aHat,'accelerationSource',fitSource,'rangeFitInlierCount',inlierCount,'status',status,'fitRecord', ...
     table(record(:,1),record(:,2),record(:,3),isCount, ...
     'VariableNames',{'epochSec','rangeM','velocityMps','isCount'}));
+end
+
+function [coeff,rmsM,inlierCount] = fit_quadratic_range(x,r,nEpochs,method)
+%FIT_QUADRATIC_RANGE 由距离记录估计平均历元处的位置、速度和加速度。
+% 功能说明：保留原 OLS 解，明显离群时尝试 Tukey 双权迭代，任一轮不可靠即回退。
+% 输入参数：x、r 为 N×1 double，分别为居中时间 (s) 和距离 (m)，
+%   nEpochs 为不同历元数 (至少 3)，method 为标量 string，取 "robust" 或 "ols"。
+% 输出参数：coeff 为 3×1 double [距离 (m)；速度 (m/s)；加速度 (m/s²)]，
+%   rmsM 为全点残差 RMS (m)，inlierCount 为权重大于 0.1 的点数，OLS 时为 N。
+aHat = isar_ca_record_acceleration(struct('t',x,'rangeM',r));
+linear = [ones(size(x)),x];
+detrended = r-0.5*aHat*x.^2;
+lineCoeff = linear\detrended;
+coeff = [lineCoeff;aHat];
+rmsM = sqrt(mean((detrended-linear*lineCoeff).^2));
+inlierCount = numel(x);
+if method=="ols" || nEpochs<6, return; end
+
+X = [linear,0.5*x.^2];
+res = r-X*coeff;
+maxResM = max(abs(res));
+if maxResM<=0.5, return; end
+scaleM = 1.4826*median(abs(res));
+if maxResM<=3*scaleM
+    % 短序列首尾点的杠杆值较大，OLS 可能掩盖回卷首帧的跳变。
+    % 以留一残差 res./(1-h) 复核，比较时避免除以接近零的分母。
+    [basis,~] = qr(X,0);
+    leverage = sum(basis.^2,2);
+    if all(abs(res)<=3*scaleM*(1-leverage)), return; end
+end
+
+candidate = coeff;
+minInliers = max(4,ceil(0.5*numel(x)));
+for iteration = 1:15
+    u = res/(4.685*max(scaleM,0.15));
+    weights = max(0,1-u.^2).^2;
+    count = nnz(weights>0.1);
+    if count<minInliers || ~(rcond(X.'*(weights.*X))>1e-12), return; end
+    % 条件数仅作护栏，直接解加权最小二乘以免放大舍入误差。
+    rootW = sqrt(weights);
+    updated = (rootW.*X)\(rootW.*r);
+    if any(~isfinite(updated)), return; end
+    change = max(abs(updated-candidate));
+    candidate = updated;
+    res = r-X*candidate;
+    if change<1e-10, break; end
+    scaleM = 1.4826*median(abs(res));
+end
+coeff = candidate;
+rmsM = sqrt(mean(res.^2));
+inlierCount = count;
 end
 
 function cfg = set_sample_step(cfg,dt)
@@ -1056,6 +1129,54 @@ validateattributes(shifts,{'numeric'},{'real','finite','column','numel',na});
 shifts = double(shifts);
 end
 
+function shifts = fixed_crop_shifts(w,prior,pulseTime,p,midSec,radiusBins)
+%FIXED_CROP_SHIFTS 估计固定 G5 截窗下 G6 相对首脉冲的整数距离位移。
+% 功能说明：同带宽实测链路先折叠正频，再扣色散，逐脉冲取整后减首门。
+% 输入参数：w、prior、p 为波形、运动先验、处理设置标量结构，pulseTime、midSec
+%   为 Na×1 double 绝对慢时间和共享模型的孔径中点快时间 (s)，radiusBins 为
+%   非负整数搜索半径 (bin) 或 []（不限幅）。
+% 输出参数：shifts 为 Na×1 double 位移 (bin)，首元素为零。
+dt = pulseTime-prior.epochSec;
+beatHz = abs(signed_beat_hz(w,prior,p,dt,midSec));
+if p.dispersionCompensationEnabled
+    startSec = prior.loStartSec;
+    if p.timeWindowMode=="MOVING_PULSE"
+        startSec = startSec + 2*prior.velocityMps*dt/w.propagationSpeed;
+    end
+    segmentStartSec = round((startSec-p.timeMarginSamples/w.fs_scope)*w.fs_scope)/w.fs_scope;
+    localWindowTimeSec = midSec-segmentStartSec;
+    dispersionHz = (2*prior.velocityMps/w.propagationSpeed)*(2*w.kr*localWindowTimeSec+w.fL);
+    beatHz = beatHz-dispersionHz;
+end
+bins = round(beatHz/p.frequencyBinSpacingHz);
+shifts = bins-bins(1);
+if ~isempty(radiusBins)
+    shifts = max(-radiusBins,min(radiusBins,shifts));
+end
+end
+
+function signedHz = signed_beat_hz(w,prior,p,dt,midSec)
+%SIGNED_BEAT_HZ 求同带宽 MODEL_CA 先验在有效孔径中点的有符号拍频。
+% 功能说明：按实测本振起点求脉内时变距离和多普勒，保留折叠前的频率符号。
+% 输入参数：w、prior、p 为波形、运动先验、处理设置标量结构，dt、midSec 为
+%   首脉冲或全帧的 N×1 double 相对慢时间及孔径中点快时间 (s)。
+% 输出参数：signedHz 为 N×1 double，色散补偿前的拍频 (Hz)。
+modelTime = dt+midSec;
+rangeM = prior.rangeM+prior.velocityMps*modelTime+0.5*prior.accelerationMps2*modelTime.^2;
+arrivalSec = 2*rangeM/w.propagationSpeed;
+velocityMps = prior.velocityMps+prior.accelerationMps2*modelTime;
+if p.loTrackingMode=="FIXED_FIRST_PULSE"
+    loStartSec = round(prior.loStartSec*w.fs)/w.fs;
+    if p.cropWindowMode=="FIXED_FIRST_PULSE"
+        loStartSec = loStartSec+round(prior.tauRefSec*w.fs)/w.fs;
+    end
+else
+    loStartSec = prior.loStartSecPerPulse(1:numel(dt))+prior.tauRefSec;
+end
+signedHz = w.kr*(arrivalSec-loStartSec) + ...
+    2*velocityMps/w.propagationSpeed.*(w.fL+w.kr*(midSec-arrivalSec));
+end
+
 function bins = tip_search_bins(boundsM,w,prior,p,ref)
 %TIP_SEARCH_BINS 将相对先验中心的距离窗映射到板内已对齐的 HRRP 列。
 % 功能说明：从首脉冲裁剪坐标恢复正频谱距离轴，裁掉 1024 列以外的部分。
@@ -1066,16 +1187,7 @@ function bins = tip_search_bins(boundsM,w,prior,p,ref)
 % fixedGateOffsetHz 已扣除该脉冲的实际裁剪中心、色散及传入的 RCMC 位移。
 centre = floor(p.hrrfBins/2)+1 + ref.fixedGateOffsetHz/p.frequencyBinSpacingHz;
 % 正频支路在零拍频处折叠。用孔径中点的有符号 IF 判定距离轴方向。
-mid = ref.apertureMidpointSec(1);
-arrival = 2*(prior.rangeM + prior.velocityMps*mid + 0.5*prior.accelerationMps2*mid^2)/w.propagationSpeed;
-velocity = prior.velocityMps + prior.accelerationMps2*mid;
-lo = prior.loStartSec;
-if p.loTrackingMode=="FIXED_FIRST_PULSE"
-    lo = round(lo*w.fs)/w.fs;
-elseif ~isempty(prior.loStartSecPerPulse)
-    lo = prior.loStartSecPerPulse(1) + prior.tauRefSec;
-end
-signedHz = w.kr*(arrival-lo) + 2*velocity/w.propagationSpeed*(w.fL+w.kr*(mid-arrival));
+signedHz = signed_beat_hz(w,prior,p,0,ref.apertureMidpointSec(1));
 if p.loTrackingMode=="FIXED_FIRST_PULSE" && p.cropWindowMode=="MOVING_VELOCITY"
     % 旧相位分支保留有符号的中心频率。G5 截取的仍是折叠后的正频谱。
     centre = centre + (abs(signedHz)-signedHz)/p.frequencyBinSpacingHz;
