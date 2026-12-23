@@ -46,6 +46,7 @@ param(
     [ValidateRange(1,2147483647)][int]$Tail = 50, [switch]$Follow,
     [ValidateRange(1,2147483647)][int]$TimeoutSec = 120, [switch]$Immediate,
     [string[]]$Channels = @('CH1','CH2'), [switch]$Assess, [switch]$AllowWithoutRelay,
+    [switch]$CycleEcho, [ValidateRange(1,100)][int]$CycleFrames = 20,
     [ValidateSet('none','rv','isar','both')][string]$Process = 'none',
     [ValidateSet('zxt4','rcs10','multiframe','rv_rf')][string]$Waveform = 'zxt4', [switch]$ApplyMicroMotion,
     [switch]$Stop, [ValidateSet('arb','sequence')][string]$PlaybackMode = 'arb',
@@ -63,7 +64,7 @@ param(
     [ValidateRange(0L,4294967295L)][long]$FirstFrameId = 0,
     [double]$MaxBatchSamples = 2e9,
     [string]$TargetIds = 'auto', [string]$TipGateBounds = '-0.85,-0.36', [double]$TipGateOffset = 0,
-    [ValidateSet('prior','peak')][string]$TipGateRef, [switch]$UseFittedVelocity,
+    [ValidateSet('prior','peak')][string]$TipGateRef, [double]$TipLeverM, [switch]$UseFittedVelocity,
     [ValidateNotNullOrEmpty()][string]$HrrpFrameIds,
     [ValidateSet('single_zxt4','single_rcs10','multiframe','selftest_count','selftest_dds','selftest_hrrp')][string]$Preset,
     [ValidateNotNullOrEmpty()][string]$CalibrationJson,
@@ -144,6 +145,8 @@ SSH 可先用 capture start -MaxCpiFrames 1，接收器退出后保留 relay。�
 .\exp.ps1 capture wait -WithUxr -WithIla -AutoStop
 wait 默认读取本会话 logs\capture_meta.json 的帧数，可用 -MaxCpiFrames 覆盖。-WaitTimeoutSec 默认 180 秒。
 满帧后依次按需采集 CH1 ISAR（-WithUxr，可加 -NoPlots）和 .2 ILA（-WithIla）。-AutoStop 在成功或失败时停止本会话所有受管进程。
+.\exp.ps1 capture wait -WithUxr -CycleEcho -CycleFrames 19 -AutoStop
+-CycleEcho 须配合 -WithUxr，改为归档 CH1、CH2 全周期原码，关闭处理。-CycleFrames 指定周期帧数（1..100，默认 20）。
 .\bench\exp.ps1 capture start -CalibrationJson .\bench\profiles\selftest_calibration.json -DryRun
 .\exp.ps1 capture start -ShowGui -NoSaveBin -MaxCpiFrames 0 -AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01
 -ShowGui 须在服务器远程桌面内直接打开的 PowerShell 中运行。VS Code Remote-SSH 受 Windows Session 0 隔离，窗口不可见，SSH 请保留默认 --no-gui。
@@ -171,6 +174,8 @@ viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu�
 .\exp.ps1 uxr -Channels CH1,CH2 -Assess -Waveform zxt4 -Process both
 .\exp.ps1 uxr -Channels CH2 -Process rv -AllowWithoutRelay
 .\exp.ps1 uxr -Channels CH1 -Process isar -NoPlots
+.\exp.ps1 uxr -CycleEcho -CycleFrames 19 -Channels CH1,CH2
+-CycleEcho 归档 CH1 连续拍频和 CH2 分段 RV 原码，不能启用 -Assess 或处理。-CycleFrames 指定周期帧数（1..100，默认 20），CH1 受 102.5 Mpts 限制。
 @eval-single 选最新完整帧或从 1 开始编号的完整帧，可改用 -BinFile 路径。
 .\exp.ps1 eval-single -BinIndex last -Waveform rcs10 -PhaseComp model_ca -NoPlots
 默认从会话加载目标，-TargetsJson 路径可覆盖本次参考场景。
@@ -185,16 +190,16 @@ zxt4 / rcs10 用 -EpochSec 指定单帧 RV 起始历元（秒，非负，默认 
 计划确认后用 -BatchIndex 1 替换 -ScheduleOnly，按批次递增。
 .\exp.ps1 awg -Waveform multiframe -TargetModel zxt4 -Epochs "0:0.2:2.0" -CyclicSequence -FramesPerBatch 3 -OverlapFrames 1 -ScheduleOnly
 循环分批支持 zxt4 和 rcs10，默认 sequence、3 帧、重叠 1 帧、上限 8000000000 点。可用 -PlaybackMode arb 连续播放单段。
-4 帧需显式指定 -FramesPerBatch 4 -MaxBatchSamples 8589934592。每批使用独立会话，-BatchIndex 可与 -ScheduleOnly 一起预览该批。
+实板 MARK 单批须小于 2^32 点。默认上限和 4 帧用的 8589934592 均超出该边界，普通库 3、4 帧仅供计划预览。
 .\exp.ps1 awg -FromCacheDir 目录 [-EpochSec 0.2] -Session $s
 .\exp.ps1 awg -FromCacheDir 目录 -CyclicSequence -BatchIndex 1 -Session $b1 [-Epochs "0:0.2:2"] [-ScheduleOnly]
 普通缓存单帧用 ARB，循环默认取全库，可选子集和 -PlaybackMode sequence|arb。不可覆盖库内模型、目标或微动。
-.\exp.ps1 awg -FromCacheDir 目录 -CyclicSequence -FramesPerBatch 21 -OverlapFrames 0 -Session $b1 -ScheduleOnly
+.\exp.ps1 awg -FromCacheDir 目录 -CyclicSequence -Epochs '0:0.1:1.8' -FramesPerBatch 19 -OverlapFrames 0 -MaxBatchSamples 4290000000L -Session $b1 -ScheduleOnly
 紧凑库单帧自动用 Sequence，循环也只支持 Sequence。每批至少 3 帧，重叠量从 0 到每批帧数减 1，容量按共享零段和有效段核算。
 @awg-cache 离线生成波形库，独立于采集会话；默认后台 BelowNormal、半数逻辑核，-Foreground 前台等待。
 .\exp.ps1 awg-cache start -LibraryDir 目录 -TargetModel zxt4 -MicroMotionMode coneSwingSpin -TargetsJson .\profiles\targets_h3_varvel10.json [-Epochs "0:0.2:2"] [-MaxThreads 8]
 rcs10 请另选目录。微动模式为 spin、coneSpin、swingSpin 或 coneSwingSpin（默认）。
-.\exp.ps1 awg-cache start -LibraryDir 目录 -TargetIndices 5 -Epochs "0:0.1:2.0" -CompactZeroRuns -SpinHz 1 -PrecessionHz 1.5 -PrecessionAngleDeg 8 -SwingHz 2.5 -SwingMinDeg -6 -SwingMaxDeg 6
+.\exp.ps1 awg-cache start -LibraryDir 目录 -TargetIndices 5 -Epochs "0:0.1:1.8" -CompactZeroRuns -SpinHz 1 -PrecessionHz 1.5 -PrecessionAngleDeg 8 -SwingHz 2.5 -SwingMinDeg -6 -SwingMaxDeg 6
 六个微动数值均可省略，默认沿用工程配置。自旋频率和进动半角非负，进动与摆动频率为正，摆动上限须大于等于下限。紧凑库复用全零段，保留双标记。
 .\exp.ps1 awg-cache status -LibraryDir 目录
 .\exp.ps1 awg-cache logs -LibraryDir 目录 [-Stream stderr] [-Tail 30] [-Follow]
@@ -204,7 +209,10 @@ rcs10 请另选目录。微动模式为 spin、coneSpin、swingSpin 或 coneSwin
 默认 -TargetIds auto 按实测目标评估。可用 -TargetsJson 路径覆盖归档真值。
 -TipGateBounds "[]" 关闭距离门。-LoOffsetUs 显式传入本振偏移，默认使用帧清单。
 -PhaseComp model_ca|variance_unit|dominant、-TipGateRef prior|peak，首项为默认值。
--UseFittedVelocity 仅在 model_ca 且距离二次拟合可用时启用拟合速度先验。
+连续多帧微动识别用 -PhaseComp model_ca -UseFittedVelocity，距离二次拟合提供加速度和速度先验。
+dominant 和 variance_unit 仅供离线排障对照。
+-TipLeverM 指定锥尖力臂（正数，单位 m），rcs10 用 0.874，省略时沿用配套 MD_ZT 的默认值 1.8 m。
+.\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.1 -ExpectedCycleLength 19 -PhaseComp model_ca -UseFittedVelocity -TipGateRef peak -TipGateBounds "-0.15,0.15" -TipLeverM 0.874
 -TrackGateM 设置航迹关联距离门（非负，默认 500 m），单会话和多会话均可用。
 .\exp.ps1 eval-md -Session .\batch01 -Epochs "0:0.2:2" -TrackGateM 1000
 -Sessions 按输入顺序合并独立会话，接受绝对路径或 -SessionRoot 下的短名。-Session 可指定新的输出目录。
@@ -217,7 +225,7 @@ cyclic 按各批 awg_cyclic_batch.json 解卷，剔除回卷错配与 LO 报错�
 .\exp.ps1 eval-md -Sessions batch01,batch02,batch03 -Epochs "0,0.2,0.4"
 .\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.2 -CyclicStrategy best_cycle -ExpectedCycleLength 11
 -CyclicMode off|auto|force 默认 off，-CyclicStrategy best_cycle|merge_cycles 默认 best_cycle。
-.\exp.ps1 eval-md -TargetIds "0..9" -TipGateBounds "-0.85,-0.36" -TipGateOffset 0 -RcmcRadius 250 -NoPlots
+.\exp.ps1 eval-md -TargetIds "0..9" -PhaseComp model_ca -UseFittedVelocity -TipGateRef peak -TipGateBounds "-0.95,-0.30" -RcmcRadius 450 -NoPlots
 .\exp.ps1 eval-md -TargetIds "0,3,7" -HrrpFrameIds "4..6" -Epochs "0,0.2,0.4" -DryRun
 @run-preset 新建会话，预检并依次配置、采集、评估。仅 -ColdBoot 烧录，-Yes 跳过确认。
 .\exp.ps1 run-preset -Preset selftest_count [-ColdBoot] [-SkipAwg] [-WithIla] -DryRun
@@ -239,8 +247,8 @@ selftest_hrrp、single_zxt4、single_rcs10、multiframe 用 -CalibrationJson 自
 普通采集预设支持 -Receiver、-NoIsarRender、-SavePng、-ViewerPhaseComp、-ComputeBackend。预设需保存 BIN，不支持 -NoSaveBin。
 #>
 if ($Command -eq 'help') {
-    foreach ($name in 'EpochSec','Stop','PlaybackMode','CyclicSequence','OverlapFrames','CompensateRvDelay','LibraryDir','FromCacheDir','MicroMotionMode','MaxThreads','Foreground',
-        'CompactZeroRuns','SpinHz','PrecessionHz','PrecessionAngleDeg','SwingHz','SwingMinDeg','SwingMaxDeg') {
+    foreach ($name in 'TipLeverM','EpochSec','Stop','PlaybackMode','CyclicSequence','OverlapFrames','CompensateRvDelay','LibraryDir','FromCacheDir','MicroMotionMode','MaxThreads','Foreground',
+        'CompactZeroRuns','SpinHz','PrecessionHz','PrecessionAngleDeg','SwingHz','SwingMinDeg','SwingMaxDeg','CycleEcho','CycleFrames') {
         if ($PSBoundParameters.ContainsKey($name)) { throw "Invalid option -$name for help" }
     }
     $docs = ([IO.File]::ReadAllText($PSCommandPath,[Text.Encoding]::UTF8) -split '<#',2)[1].Split('#')[0]
@@ -826,7 +834,13 @@ function Wait-Capture {
         } else {
             Wait-CompleteCpi $targetCpi
         }
-        if ($WithUxr) { Invoke-UxrCapture -Channels @('CH1') -Process isar -NoPlots ([bool]$NoPlots) }
+        if ($WithUxr) {
+            if ($CycleEcho) {
+                Invoke-UxrCapture -Channels @('CH1','CH2') -Process none -NoPlots ([bool]$NoPlots)
+            } else {
+                Invoke-UxrCapture -Channels @('CH1') -Process isar -NoPlots ([bool]$NoPlots)
+            }
+        }
         if ($WithIla) {
             if ($WithUxr -and !$DryRun -and !(Get-BenchManagedProcesses $Session relay | Where-Object state -eq 'running')) {
                 throw "Relay exited before ILA. Check $logs"
@@ -880,6 +894,10 @@ function Invoke-UxrCapture {
     param([string[]]$Channels, [string]$Process, [bool]$NoPlots)
     $options = $dsoOptions + @{channels=$Channels; doAssess=[bool]$Assess; waveform=$Waveform
         processMode=$Process.ToLowerInvariant(); noPlots=$NoPlots}
+    if ($CycleEcho) {
+        $options.cycleEcho = $true
+        $options.cycleFrames = $CycleFrames
+    }
     Invoke-MatlabEntry bench_uxr_capture $options
 }
 
@@ -1011,14 +1029,14 @@ $allowed = @{
     dryrun="MaxFrames DtSec $liveOptions"
     'rv-error'="RvCsv JsonOut $rvOptions"
     'capture start'="$receiverOptions NoSaveBin $liveOptions DtSec UseSchedule MaxCpiFrames MaxRvFrames CyclicPlayback EpochStepSec"
-    'capture wait'='MaxCpiFrames WaitTimeoutSec WithUxr WithIla AutoStop NoPlots'
+    'capture wait'='MaxCpiFrames WaitTimeoutSec WithUxr WithIla AutoStop NoPlots CycleEcho CycleFrames'
     'capture status'=''; 'capture logs'='Service Stream Tail Follow'; 'capture stop'='Service'
-    ila='Target Image TimeoutSec Immediate'; uxr='Channels Assess Waveform AllowWithoutRelay Process TargetsJson NoPlots'
+    ila='Target Image TimeoutSec Immediate'; uxr='Channels Assess Waveform AllowWithoutRelay Process TargetsJson NoPlots CycleEcho CycleFrames'
     'eval-single'='BinIndex BinFile Waveform RcmcRadius PhaseComp NoPlots TargetsJson'
     awg='Waveform Background TargetsJson PlaybackMode'
     'awg-cache start'='LibraryDir TargetModel MicroMotionMode TargetsJson TargetIndices Epochs MaxThreads Foreground CompactZeroRuns SpinHz PrecessionHz PrecessionAngleDeg SwingHz SwingMinDeg SwingMaxDeg'
     'awg-cache status'='LibraryDir'; 'awg-cache stop'='LibraryDir'; 'awg-cache logs'='LibraryDir Tail Follow Stream'
-    'eval-md'='Sessions BatchFrameSelection TrackGateM EpochStepSec TargetIds TipGateBounds TipGateOffset PhaseComp TipGateRef UseFittedVelocity HrrpFrameIds Epochs RcmcRadius LoOffsetUs NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
+    'eval-md'='Sessions BatchFrameSelection TrackGateM EpochStepSec TargetIds TipGateBounds TipGateOffset PhaseComp TipGateRef TipLeverM UseFittedVelocity HrrpFrameIds Epochs RcmcRadius LoOffsetUs NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
     'run-preset'="Preset Tag ColdBoot SkipAwg NoEval RcmcRadius DelayUs WaitTimeoutSec Yes TargetIndices $receiverOptions $liveOptions"
 }
 $supportsEpochSec = $Command -eq 'awg' -and $Waveform -in 'zxt4','rcs10'
@@ -1084,6 +1102,12 @@ $valid = ('Command SubCommand Profile SessionRoot Session Mode DryRun Verbose De
 if ($Command -eq 'awg-cache') { $valid = $valid | Where-Object { $_ -notin 'Session','Mode' } }
 foreach ($option in $PSBoundParameters.Keys) {
     if ($option -notin $valid) { throw "Invalid option -$option for $key" }
+}
+if ($CycleEcho -and $key -eq 'capture wait' -and !$WithUxr) {
+    throw 'capture wait -CycleEcho requires -WithUxr'
+}
+if ($CycleEcho -and ($Assess -or $Process -ne 'none')) {
+    throw '-CycleEcho archives raw data only. Omit -Assess and use -Process none.'
 }
 # PhaseComp is shared with eval-single, where auto remains the default.
 if ($PSBoundParameters.ContainsKey('PhaseComp')) {
@@ -1152,6 +1176,10 @@ if (!$CyclicPlayback -and !$mergeMd -and $PSBoundParameters.ContainsKey('EpochSt
 }
 if ([double]::IsNaN($TrackGateM) -or [double]::IsInfinity($TrackGateM) -or $TrackGateM -lt 0) {
     throw 'TrackGateM must be finite and nonnegative'
+}
+if ($PSBoundParameters.ContainsKey('TipLeverM') -and
+    ([double]::IsNaN($TipLeverM) -or [double]::IsInfinity($TipLeverM) -or $TipLeverM -le 0)) {
+    throw 'TipLeverM must be finite and positive'
 }
 if ($CyclicPlayback) {
     $DtSec = $EpochStepSec
@@ -1235,7 +1263,7 @@ if ($standaloneFft) {
         if ($Mode -ne $meta.mode) { throw 'Mode conflicts with session. Use init for a new mode.' }
     }
     if (($key -eq 'awg' -and !$Stop -and !$FromCacheDir) -or $key -in 'dryrun','rv-error','capture start','eval-single','eval-md','dds-push','lo-eval' -or
-        ($key -eq 'uxr' -and ($Process -ne 'none' -or $TargetsJson)) -or ($key -eq 'capture wait' -and $WithUxr)) {
+        ($key -eq 'uxr' -and ($Process -ne 'none' -or $TargetsJson)) -or ($key -eq 'capture wait' -and $WithUxr -and !$CycleEcho)) {
         $archived = "$Session\targets_truth.json"
         if ($TargetsJson) { $TargetsJson = Get-BenchPath $TargetsJson }
         elseif ([IO.File]::Exists($archived) -or ($meta -and $meta.PSObject.Properties['targets_truth'])) {
@@ -1467,6 +1495,7 @@ switch ($Command) {
         if ($PSBoundParameters.ContainsKey('LoOffsetUs')) { $options.loOffsetUs = $LoOffsetUs }
         if ($PSBoundParameters.ContainsKey('PhaseComp')) { $options.phaseCompensationMode = $PhaseComp.ToUpperInvariant() }
         if ($PSBoundParameters.ContainsKey('TipGateRef')) { $options.tipGateReference = $TipGateRef.ToLowerInvariant() }
+        if ($PSBoundParameters.ContainsKey('TipLeverM')) { $options.tipLeverM = $TipLeverM }
         if ($UseFittedVelocity) { $options.useFittedVelocityPrior = $true }
         if ($CyclicEpochStepSec) { $options.cyclicEpochStepSec = $CyclicEpochStepSec }
         if ($ExpectedCycleLength) { $options.expectedCycleLength = $ExpectedCycleLength }

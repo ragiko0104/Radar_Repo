@@ -4,6 +4,7 @@ function capture = hil_dso_capture(dsoConn, hilCfg, options)
 % 功能说明：
 %   单次采集时等待采集与处理完成，面板模式直接停止当前记录并读取。
 %   逐块校验 IEEE 488.2 长度、字节序和终止符，复用缓冲区还原电压。
+%   分段模式按触发顺序读取时间戳与波形，退出时恢复 RTIM。
 %
 % 输入参数：
 %   dsoConn - 1×1 struct，hil_dso_connect 的返回值。
@@ -11,17 +12,22 @@ function capture = hil_dso_capture(dsoConn, hilCfg, options)
 %             和读块点数。空时长默认一帧（含复合段间隙）加 10% 余量。
 %             timeoutSec (s) 为 *OPC? 后等待采集与处理完成的总时限。
 %             可选 timebasePositionSec 指定左边界相对触发沿的时刻 (s)。
-%             默认 [] 在自动时长时设为 0，显式时长时保留面板位置。
+%             默认 [] 在自动时长或分段时设为 0，其余情况保留面板位置。
 %             singleChannelOnly 默认 false，启用时在 CH1、CH2 中关闭
 %             未用于采集或边沿触发的另一通道，释放采集内存。
+%             segmentCount 为正整数 N，缺省、[] 或 1 表示普通采集。
 %   options - 可选标量结构。configureInstrument 默认 true；false 时停止并
 %             读取面板记录。saveMatPath 默认空，仅显式给定时保存 capture。
+%             rawOutput 为逻辑标量，默认 false，启用时直接归档整数码。
 %
 % 输出参数：
-%   capture - 1×1 struct，voltageV 为 N×1 single (V)，sampleRateHz、xinc、
+%   capture - 1×1 struct，voltageV 为点数×N single (V)，sampleRateHz、xinc、
 %             timeOriginSec 源自 preamble。第 k 点时刻为 timeOriginSec +
 %             (k-1)*xinc (s)。另含 channel、triggerSource、capturedAt 和
 %             scpiLog。面板模式回读当前边沿源，其他触发模式标记为 unknown。
+%             分段时含 segmentCount 和 N×1 double segmentTimestampsSec (s)。
+%             原码模式用等尺寸 rawWord 代替 voltageV，WORD 为 int16，BYTE
+%             为 uint8（按 int8 解释）。电压 (V) = (码值-yref)*yinc+yorg。
 
 if nargin < 3 || isempty(options)
     options = struct();
@@ -32,6 +38,11 @@ if isfield(options,'configureInstrument')
     validateattributes(options.configureInstrument,{'logical','numeric'},{'scalar','binary'});
     configure = logical(options.configureInstrument);
 end
+rawOutput = false;
+if isfield(options,'rawOutput')
+    validateattributes(options.rawOutput,{'logical','numeric'},{'scalar','binary'});
+    rawOutput = logical(options.rawOutput);
+end
 savePath = "";
 if isfield(options,'saveMatPath') && ~isempty(options.saveMatPath)
     mustBeTextScalar(options.saveMatPath);
@@ -39,6 +50,12 @@ if isfield(options,'saveMatPath') && ~isempty(options.saveMatPath)
 end
 cfg = hilCfg.dso;
 validateattributes(cfg.channel,{'numeric'},{'scalar','integer','>=',1,'<=',4});
+segmentCount = 1;
+if isfield(cfg,'segmentCount') && ~isempty(cfg.segmentCount)
+    validateattributes(cfg.segmentCount,{'numeric'},{'scalar','integer','positive','finite','<=',flintmax});
+    segmentCount = double(cfg.segmentCount);
+end
+segmented = segmentCount > 1;
 chunk = cfg.readChunkSamples;
 format = "WORD";
 if isfield(cfg,'waveformFormat'), format = upper(string(cfg.waveformFormat)); end
@@ -48,9 +65,34 @@ bytesPerPoint = 1 + double(format == "WORD");
 validateattributes(chunk,{'numeric'},{'scalar','integer','positive','<=',floor(999999999/bytesPerPoint)});
 chunk = double(chunk);
 firstLog = numel(dsoConn.getLog())+1;
+if segmented
+    restoreMode = onCleanup(@() restore_realtime(dsoConn));
+end
 dsoConn.writeLine(':SYSTem:HEADer OFF');
 if configure
-    trigger = configure_capture(dsoConn,hilCfg);
+    trigger = configure_capture(dsoConn,hilCfg,segmentCount,rawOutput);
+    try
+        dsoConn.writeLine(':SINGle');
+        if trigger == "IMMEDIATE"
+            for idx = 1:segmentCount
+                if segmented, pause(0.01); end
+                dsoConn.writeLine(':TRIGger:FORCe');
+            end
+        end
+        wait_complete(dsoConn);
+        % Infiniium 的 *OPC? 可能在单次采集刚武装时就返回 1。
+        wait_acquisition_done(dsoConn,cfg.timeoutSec);
+    catch cause
+        % 超时可能留下等待中的采集及迟到的查询响应，先恢复模式再断开。
+        try
+            dsoConn.writeLine(':STOP');
+        catch stopError
+            cause = addCause(cause,stopError);
+        end
+        if segmented, clear restoreMode; end
+        dsoConn.close();
+        rethrow(cause);
+    end
 else
     dsoConn.writeLine(':STOP');
     wait_complete(dsoConn);
@@ -66,44 +108,106 @@ if format == "WORD"
     dsoConn.writeLine(':WAVeform:BYTeorder LSBFirst');
 end
 dsoConn.writeLine(':WAVeform:STReaming OFF');
+timestamps = zeros(0,1);
+if segmented
+    dsoConn.writeLine(':WAVeform:SEGMented:ALL OFF');
+    timestamps = zeros(segmentCount,1);
+end
 check_error(dsoConn);
-p = parse_preamble(dsoConn.query(':WAVeform:PREamble?'),format,cfg.useMock);
-voltageV = zeros(p.points,1,'single');
-received = 0;
-while received < p.points
-    count = min(chunk,p.points-received);
-    dsoConn.writeLine(sprintf(':WAVeform:DATA? %d,%d',received+1,count));
-    try
-        raw = read_block(dsoConn,count,bytesPerPoint);
-    catch cause
-        % 错位后的剩余二进制字节不能作为下一次 SCPI 文本响应。
-        dsoConn.close();
-        rethrow(cause);
+dataField = 'voltageV';
+dataType = 'single';
+if rawOutput
+    dataField = 'rawWord';
+    dataType = 'int16';
+    if format == "BYTE", dataType = 'uint8'; end
+end
+for idx = 1:segmentCount
+    if segmented
+        dsoConn.writeLine(sprintf(':ACQuire:SEGMented:INDex %d',idx));
+        tag = str2double(dsoConn.query(':WAVeform:SEGMented:TTAG?'));
+        assert(isreal(tag) && isfinite(tag),'hil:DsoTimestamp','第 %d 段时间戳无效。',idx);
+        timestamps(idx) = tag;
     end
-    voltageV(received+1:received+count) = single((double(raw)-p.yref).*p.yinc+p.yorg);
-    received = received+numel(raw);
-end
-if received ~= p.points
-    error('hil:DsoPointCount','实际读取 %d 点，波形头声明 %d 点。',received,p.points);
+    pre = parse_preamble(dsoConn.query(':WAVeform:PREamble?'),format,cfg.useMock);
+    if idx == 1
+        p = pre;
+        data = zeros(p.points,segmentCount,dataType);
+    elseif ~isequal([pre.points pre.xinc pre.xorg pre.xref pre.yinc pre.yorg pre.yref], ...
+                    [p.points p.xinc p.xorg p.xref p.yinc p.yorg p.yref])
+        error('hil:DsoPreamble','第 %d 段的点数、时基或定标与首段不同。',idx);
+    end
+    received = 0;
+    while received < p.points
+        count = min(chunk,p.points-received);
+        dsoConn.writeLine(sprintf(':WAVeform:DATA? %d,%d',received+1,count));
+        try
+            raw = read_block(dsoConn,count,bytesPerPoint);
+        catch cause
+            % 错位后的剩余二进制字节不能作为下一次 SCPI 文本响应。
+            if segmented, clear restoreMode; end
+            dsoConn.close();
+            rethrow(cause);
+        end
+        if ~rawOutput
+            raw = single((double(raw)-p.yref).*p.yinc+p.yorg);
+        elseif format == "BYTE"
+            raw = typecast(raw,'uint8');
+        end
+        data(received+1:received+count,idx) = raw;
+        received = received+numel(raw);
+    end
+    if received ~= p.points
+        error('hil:DsoPointCount','实际读取 %d 点，波形头声明 %d 点。',received,p.points);
+    end
 end
 check_error(dsoConn);
+if segmented
+    clear restoreMode
+    check_error(dsoConn);
+end
 log = dsoConn.getLog();
-capture = struct('voltageV',voltageV,'sampleRateHz',1/p.xinc,'xinc',p.xinc, ...
+capture = struct(dataField,data,'sampleRateHz',1/p.xinc,'xinc',p.xinc, ...
     'timeOriginSec',p.xorg-p.xref*p.xinc,'preamble',p,'channel',cfg.channel, ...
     'triggerSource',trigger,'capturedAt',capturedAt,'scpiLog',log(firstLog:end));
+if segmented || rawOutput
+    capture.segmentCount = segmentCount;
+    capture.segmentTimestampsSec = timestamps;
+end
+if rawOutput
+    capture.yinc = p.yinc;
+    capture.yorg = p.yorg;
+    capture.yref = p.yref;
+end
 if strlength(savePath) > 0
-    save(savePath,'capture','-v7.3');
+    if rawOutput
+        save(savePath,'capture','-v7.3','-nocompression');
+    else
+        save(savePath,'capture','-v7.3');
+    end
 end
 end
 
-function trigger = configure_capture(conn,hilCfg)
-%CONFIGURE_CAPTURE 配置采集参数与触发并等待单次采集完成。
+function restore_realtime(conn)
+%RESTORE_REALTIME 在分段采集结束或异常时尝试恢复实时模式。
+% 功能说明：只写模式命令，避免异常时读到迟到的响应或掩盖原始异常。
+% 输入参数：conn - 1×1 struct，示波器连接。
+% 输出参数：无，写入失败时给出警告。
+try
+    conn.writeLine(':ACQuire:MODE RTIM');
+catch cause
+    warning('hil:DsoRestore','恢复 RTIM 失败：%s',cause.message);
+end
+end
+
+function trigger = configure_capture(conn,hilCfg,segmentCount,rawOutput)
+%CONFIGURE_CAPTURE 配置采集参数与触发。
 % 功能说明：停止旧采集并清除错误和事件，配置采样率、时基、点数及触发。
 % 输入参数：conn 为 1×1 示波器连接结构体，hilCfg 为 1×1 HIL 配置结构体。
+%           segmentCount 为正整数段数，rawOutput 为是否归档原码的逻辑标量。
 % 输出参数：trigger 为 1×1 string，表示配置的触发源。
 cfg = hilCfg.dso;
 validateattributes(cfg.timeoutSec,{'numeric'},{'scalar','real','positive','finite'});
-mustBeMember(cfg.sampleRateHz,[200e6 1e9 40e9 50e9 64e9 80e9 128e9 160e9]);
+mustBeMember(cfg.sampleRateHz,[100e6 125e6 200e6 1e9 40e9 50e9 64e9 80e9 128e9 160e9]);
 trigger = upper(string(cfg.triggerSource));
 mustBeMember(trigger,["AUX","EXT","CHAN2","IMMEDIATE"]);
 if trigger ~= "IMMEDIATE"
@@ -128,7 +232,7 @@ positionSec = [];
 if isfield(cfg,'timebasePositionSec') && ~isempty(cfg.timebasePositionSec)
     positionSec = cfg.timebasePositionSec;
     validateattributes(positionSec,{'numeric'},{'scalar','real','finite'});
-elseif autoRange
+elseif autoRange || segmentCount > 1
     positionSec = 0;
 end
 points = ceil(duration*cfg.sampleRateHz);
@@ -142,8 +246,14 @@ if isfield(cfg,'singleChannelOnly') && logical(cfg.singleChannelOnly) && cfg.cha
     end
 end
 conn.writeLine(sprintf(':CHANnel%d:DISPlay ON',cfg.channel));
-% 上次锁定的点数可能无法覆盖新采样率下的时基范围。
-set_points_auto(conn,"ON");
+if segmentCount > 1
+    conn.writeLine(':ACQuire:MODE SEGMented');
+    conn.writeLine(sprintf(':ACQuire:SEGMented:COUNt %d',segmentCount));
+else
+    if rawOutput, conn.writeLine(':ACQuire:MODE RTIM'); end
+    % 上次锁定的点数可能无法覆盖新采样率下的时基范围。
+    set_points_auto(conn,"ON");
+end
 conn.writeLine(':ACQuire:SRATe:ANALog:AUTO OFF');
 conn.writeLine(sprintf(':ACQuire:SRATe:ANALog %d',cfg.sampleRateHz));
 conn.writeLine(sprintf(':TIMebase:RANGe %.15g',duration));
@@ -152,40 +262,27 @@ if ~isempty(positionSec)
     conn.writeLine(sprintf(':TIMebase:POSition %.15g',positionSec));
 end
 check_error(conn);
-set_points_auto(conn,"OFF");
-conn.writeLine(sprintf(':ACQuire:POINts:ANALog %d',points));
+if segmentCount == 1
+    set_points_auto(conn,"OFF");
+    conn.writeLine(sprintf(':ACQuire:POINts:ANALog %d',points));
+end
 conn.writeLine(':TRIGger:MODE EDGE');
-if trigger == "IMMEDIATE"
+if trigger == "IMMEDIATE" && segmentCount == 1
     conn.writeLine(':TRIGger:SWEep AUTO');
 else
+    % 分段强制触发时也关闭自动扫描，避免自动触发抢占段数。
+    conn.writeLine(':TRIGger:SWEep TRIGgered');
+end
+if trigger ~= "IMMEDIATE"
     source = trigger;
     if trigger == "EXT"
         source = "AUX";
     end
-    conn.writeLine(':TRIGger:SWEep TRIGgered');
     conn.writeLine(":TRIGger:EDGE:SOURce " + source);
     conn.writeLine(":TRIGger:EDGE:SLOPe " + upper(string(cfg.triggerSlope)));
     conn.writeLine(sprintf(':TRIGger:LEVel %s,%.15g',source,cfg.triggerLevelV));
 end
 check_error(conn);
-try
-    conn.writeLine(':SINGle');
-    if trigger == "IMMEDIATE"
-        conn.writeLine(':TRIGger:FORCe');
-    end
-    wait_complete(conn);
-    % Infiniium 的 *OPC? 可能在单次采集刚武装时就返回 1。
-    wait_acquisition_done(conn,cfg.timeoutSec);
-catch cause
-    % 超时可能留下等待中的采集及迟到的查询响应。
-    try
-        conn.writeLine(':STOP');
-    catch stopError
-        cause = addCause(cause,stopError);
-    end
-    conn.close();
-    rethrow(cause);
-end
 end
 
 function wait_acquisition_done(conn,timeoutSec)

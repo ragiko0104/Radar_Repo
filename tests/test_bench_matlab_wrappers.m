@@ -240,7 +240,8 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             second = bench_eval_md_zt(struct('sessionDir',tc.folder,'evalFcn',@mock_md));
             tc.verifyEqual(second.options.loOffsetUs,[]);
             tc.verifyFalse(any(isfield(second.options, ...
-                {'phaseCompensationMode','tipGateReference','useFittedVelocityPrior'})));
+                {'phaseCompensationMode','tipGateReference','useFittedVelocityPrior','idCfg','rangeFitMethod'})));
+            tc.verifyTrue(isnan(second.sessionMeta.tipLeverM));
             tc.verifyEqual(second.sessionMeta.phaseCompensationMode,"MODEL_CA");
             tc.verifyEqual(second.sessionMeta.tipGateReference,"prior");
             tc.verifyFalse(second.sessionMeta.useFittedVelocityPrior);
@@ -253,6 +254,48 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyEqual(numel(dir(fullfile(tc.folder,'eval_md','eval_md_*.csv'))),2);
             cfg.hrrpFrameIds = 41:48;
             tc.verifyError(@() bench_eval_md_zt(cfg),'bench:FrameCount');
+        end
+
+        function test_md_model_ca(tc)
+            %TEST_MD_MODEL_CA 检查模型补偿参数与逐帧 RCMC 归档。
+            % 功能说明：覆盖跨目标缺列、帧序不同及部分 CPI 缺失的情况。
+            % 输入参数：tc 为测试实例。
+            % 输出参数：无，检查临时会话中的 JSON、CSV 和 MAT。
+            cfg = struct('sessionDir',tc.folder,'evalFcn',@mock_md_model_ca,'noPlots',true, ...
+                'phaseCompensationMode','model_ca','useFittedVelocityPrior',true, ...
+                'tipLeverM',0.874,'rangeFitMethod',"robust");
+            out = bench_eval_md_zt(cfg);
+            tc.verifyEqual(out.options.idCfg.tipLeverM,0.874);
+            tc.verifyEqual(out.sessionMeta.tipLeverM,0.874);
+            saved = jsondecode(fileread(out.jsonPath));
+            tc.verifyEqual(saved.sessionMeta.tipLeverM,0.874);
+            tc.verifyEqual(saved.options.rangeFitMethod,'robust');
+            d = readtable(out.diagnosticsCsvPath,'TextType','string');
+            tc.verifyEqual([d.targetIndex,d.cpi],[0 31;0 33;3 31;3 33]);
+            tc.verifyEqual(fillmissing(d.rcmcShiftSource(1:3),'constant',""),strings(3,1));
+            tc.verifyEqual(d.rcmcShiftSource(4),"model_fixed_crop");
+            tc.verifyEqual(d.rcmcMaxAbsShiftBins,[0;7;NaN;321]);
+            ws = load(out.workspaceMatPath);
+            tc.verifyEqual(ws.sessionMeta.tipLeverM,0.874);
+            tc.verifyEqual(ws.options.idCfg.tipLeverM,0.874);
+            meta = ws.perTargetArchive(2).frameMetadata;
+            tc.verifyEqual(meta.rcmcShiftSource,"model_fixed_crop");
+            tc.verifyEqual(meta.rcmcMaxAbsShiftBins,321);
+
+            cfg.rangeFitMethod = 'ols';
+            out = bench_eval_md_zt(cfg);
+            tc.verifyEqual(out.options.rangeFitMethod,"ols");
+            cfg.rangeFitMethod = 'invalid';
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:validators:mustBeMember');
+            cfg.rangeFitMethod = [];
+            cfg.tipLeverM = 0;
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedPositive');
+            cfg.tipLeverM = Inf;
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedFinite');
+            cfg.tipLeverM = 1i;
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedReal');
+            cfg.tipLeverM = [1 2];
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedScalar');
         end
 
         function test_md_measured_archive(tc)
@@ -349,8 +392,11 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             % 输入参数：tc 为测试实例。
             % 输出参数：无，检查逐帧表和工作区。
             cfg = struct('sessionDir',tc.folder,'evalFcn',@mock_md_partial,'noPlots',true, ...
-                'phaseCompensationMode',"",'tipGateReference',[],'useFittedVelocityPrior',false);
+                'phaseCompensationMode',"",'tipGateReference',[],'useFittedVelocityPrior',false, ...
+                'tipLeverM',[],'rangeFitMethod',"");
             out = bench_eval_md_zt(cfg);
+            tc.verifyFalse(any(isfield(out.options,{'idCfg','rangeFitMethod'})));
+            tc.verifyTrue(isnan(out.sessionMeta.tipLeverM));
             d = readtable(out.diagnosticsCsvPath);
             tc.verifyEqual(d.cpi,[31;33;31;33]);
             tc.verifyEqual(d.targetIndex,[0;0;3;3]);
@@ -504,6 +550,7 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             write_text(jsonPath,jsonencode(cfg));
             first = bench_uxr_capture(jsonPath);
             tc.verifyEqual(first.processMode,"none");
+            tc.verifyFalse(isfield(first,'cycleEcho'));
             tc.verifyEmpty(fieldnames(first.processing));
             tc.verifyEqual([first.channels.channel],["CH1","CH2"]);
             tc.verifyTrue(endsWith(first.channels(1).matPath,"_ch1.mat"));
@@ -513,6 +560,8 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyGreaterThan(first.channels(1).assessment.minSnrDb,25);
             tc.verifyEqual([first.channels.durationSec],[0.0332 0.0012],'AbsTol',1e-12);
             data = load(first.channels(1).matPath,'capture');
+            tc.verifyClass(data.capture.voltageV,'single');
+            tc.verifyFalse(isfield(data.capture,'rawWord'));
             tc.verifyTrue(any(data.capture.scpiLog == ":TIMebase:RANGe 0.0333"));
             tc.verifyTrue(any(data.capture.scpiLog == ":ACQuire:POINts:ANALog 6660000"));
             rvData = load(first.channels(2).matPath,'capture');
@@ -536,6 +585,155 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             summary = jsondecode(fileread(first.jsonPath));
             tc.verifyEqual(summary.channels(1).assessment.complete,32);
             tc.verifyTrue(all(isfile([first.channels.matPath])));
+        end
+
+        function test_uxr_cycle_archive(tc)
+            %TEST_UXR_CYCLE_ARCHIVE 验证 CH1 连续长记录和 CH2 三段原码归档。
+            % 功能说明：按实测点数跨块读取，核对触发、定标、原码与 JSON 清单。
+            % 输入参数：tc 为 1×1 测试实例，使用临时会话目录。
+            % 输出参数：无，通过测试断言检查两路 MAT 文件。
+            tags = [0;0.033201;0.066399];
+            rv = struct('voltageV',repmat([-0.25 0.125 0.5],260000,1), ...
+                'yinc',1/1024,'yorg',0.125,'yref',-10,'segmentTimestampsSec',tags);
+            rv.voltageV(end,:) = [0.5 -0.25 0];
+            % 只在块边界和末点写标记，避免构造整条 double 参考波形。
+            markers = [1;4000000;4000001;83000000];
+            isar = struct('voltageV',zeros(83000000,1,'single'),'yinc',1/256);
+            isar.voltageV(markers) = [-1;0.5;0.25;-0.125];
+            cfg = struct('sessionDir',tc.folder,'cycleEcho',true,'cycleFrames',3, ...
+                'cycleIsarDurationSec',0.664,'mockWaveforms',struct('CH1',isar,'CH2',rv));
+            out = bench_uxr_capture(cfg);
+            tc.verifyTrue(out.cycleEcho && out.rawOutput);
+            tc.verifyEqual(out.cycleFrames,3);
+            tc.verifyEqual(out.processMode,"none");
+            tc.verifyEmpty(fieldnames(out.processing));
+            ch = out.channels;
+            tc.verifyTrue(endsWith(ch(1).matPath,"_ch1_isar_cycle.mat"));
+            tc.verifyTrue(endsWith(ch(2).matPath,"_ch2_rv_cycle.mat"));
+            tc.verifyEqual([ch.sampleRateHz],[125e6 200e6],'AbsTol',1e-5);
+            tc.verifyEqual([ch.samples],[83000000 780000]);
+            tc.verifyEqual([ch.segmentCount],[1 3]);
+            tc.verifyEqual([ch.segmentDurationSec],[0.664 0.0013],'AbsTol',1e-12);
+            tc.verifyEqual([ch.durationSec],[0.664 0.0039],'AbsTol',1e-12);
+            tc.verifyEmpty(ch(1).segmentTimestampsSec);
+            tc.verifyEqual(ch(2).segmentTimestampsSec,tags,'AbsTol',1e-14);
+            summary = jsondecode(fileread(out.jsonPath));
+            tc.verifyTrue(summary.cycleEcho && summary.rawOutput);
+            tc.verifyEqual(summary.cycleFrames,3);
+            tc.verifyEqual(summary.channels(2).segmentTimestampsSec,tags,'AbsTol',1e-14);
+            for k = 1:2
+                item = summary.channels(k);
+                tc.verifyTrue(item.cycleEcho && item.rawOutput);
+                tc.verifyEqual(item.cycleFrames,3);
+                tc.verifyEqual(string(item.matPath),ch(k).matPath);
+                file = dir(item.matPath);
+                tc.verifyEqual(item.bytes,file.bytes);
+                tc.verifyGreaterThanOrEqual(item.bytes,2*item.samples);
+                tc.verifyEqual(item.segmentCount,ch(k).segmentCount);
+                tc.verifyEqual(item.samples,ch(k).samples);
+            end
+
+            c = load(ch(1).matPath,'capture').capture;
+            tc.verifyFalse(isfield(c,'voltageV'));
+            tc.verifyClass(c.rawWord,'int16');
+            tc.verifySize(c.rawWord,[83000000 1]);
+            tc.verifyEqual((double(c.rawWord(markers))-c.yref)*c.yinc+c.yorg, ...
+                double(isar.voltageV(markers)));
+            tc.verifyTrue(all(ismember([":ACQuire:MODE RTIM",":ACQuire:SRATe:ANALog 125000000", ...
+                ":TIMebase:RANGe 0.664",":TIMebase:POSition 0",":ACQuire:POINts:ANALog 83000000"],c.scpiLog)));
+            tc.verifyFalse(any(contains(c.scpiLog,"SEGMented")));
+            c = load(ch(2).matPath,'capture').capture;
+            tc.verifyFalse(isfield(c,'voltageV'));
+            tc.verifyClass(c.rawWord,'int16');
+            tc.verifySize(c.rawWord,[260000 3]);
+            tc.verifyEqual([c.yinc c.yorg c.yref],[rv.yinc rv.yorg rv.yref]);
+            tc.verifyEqual((double(c.rawWord)-c.yref)*c.yinc+c.yorg,rv.voltageV);
+            tc.verifyEqual(c.segmentCount,3);
+            tc.verifyEqual(c.segmentTimestampsSec,tags,'AbsTol',1e-14);
+            seq = [":ACQuire:MODE SEGMented";":ACQuire:SEGMented:COUNt 3"; ...
+                ":ACQuire:SRATe:ANALog 200000000";":TIMebase:RANGe 0.0013"; ...
+                ":TIMebase:REFerence LEFT";":TIMebase:POSition 0";":TRIGger:EDGE:SOURce AUX"; ...
+                ":SINGle";"*OPC?";":ADER?";":PDER?";":WAVeform:SEGMented:ALL OFF"];
+            for idx = 1:3
+                seq(end+1:end+4,1) = [":ACQuire:SEGMented:INDex "+idx; ...
+                    ":WAVeform:SEGMented:TTAG?";":WAVeform:PREamble?";":WAVeform:DATA? 1,260000"];
+            end
+            seq(end+1) = ":ACQuire:MODE RTIM";
+            tc.verifyEqual(c.scpiLog(ismember(c.scpiLog,seq)),seq);
+            tc.verifyFalse(any(c.scpiLog == ":TRIGger:FORCe"));
+        end
+
+        function test_uxr_cycle_settings(tc)
+            %TEST_UXR_CYCLE_SETTINGS 验证自动时长、采样率切换和采集前拦截。
+            % 功能说明：使用短波形检查实际发出的时基与点数指令。
+            % 输入参数：tc 为 1×1 测试实例，使用临时会话目录。
+            % 输出参数：无，核对命令及错误标识。
+            cfg = struct('sessionDir',tc.folder,'channels','CH1','cycleEcho',1, ...
+                'mockWaveforms',struct('CH1',[0 0.1]));
+            out = bench_uxr_capture(cfg);
+            tc.verifyEqual(out.cycleFrames,20);
+            c = load(out.channels.matPath,'capture').capture;
+            tc.verifyTrue(any(c.scpiLog == ":TIMebase:RANGe 0.698"));
+            tc.verifyTrue(any(c.scpiLog == ":ACQuire:POINts:ANALog 87250000"));
+            cfg.cycleFrames = 19;
+            out = bench_uxr_capture(cfg);
+            c = load(out.channels.matPath,'capture').capture;
+            tc.verifyTrue(any(c.scpiLog == ":TIMebase:RANGe 0.664"));
+            tc.verifyEqual(c.sampleRateHz,125e6,'AbsTol',1e-5);
+            cfg.cycleIsarDurationSec = 0.5;
+            out = bench_uxr_capture(cfg);
+            tc.verifyEqual(out.channels.sampleRateHz,200e6);
+            cfg.cycleIsarDurationSec = 0.82;
+            out = bench_uxr_capture(cfg);
+            c = load(out.channels.matPath,'capture').capture;
+            tc.verifyTrue(any(c.scpiLog == ":ACQuire:POINts:ANALog 102500000"));
+            cfg.channels = ["CH2","CH1"];
+            cfg.cycleIsarDurationSec = 0.821;
+            tc.verifyError(@() bench_uxr_capture(cfg),'bench:DsoMemory');
+            cfg.cycleIsarDurationSec = [];
+            cfg.cycleFrames = 24;
+            tc.verifyError(@() bench_uxr_capture(cfg),'bench:DsoMemory');
+            cfg.doAssess = true;
+            tc.verifyError(@() bench_uxr_capture(cfg),'bench:CycleEchoMode');
+            cfg.doAssess = false;
+            cfg.processMode = "isar";
+            tc.verifyError(@() bench_uxr_capture(cfg),'bench:CycleEchoMode');
+        end
+
+        function test_uxr_segment_driver(tc)
+            %TEST_UXR_SEGMENT_DRIVER 检查分段强制触发、BYTE 码与异常恢复。
+            % 功能说明：用元胞波形逐段分块回读，并模拟分段配置和采集完成查询错误。
+            % 输入参数：tc 为 1×1 测试实例。
+            % 输出参数：无，核对电压、时间戳、字节位型和设备模式。
+            h = hil_default_config();
+            h.dso.useMock = true;
+            h.dso.sampleRateHz = 100e6;
+            h.dso.segmentCount = 3;
+            h.dso.captureDurationSec = 1.3e-3;
+            h.dso.triggerSource = "IMMEDIATE";
+            h.dso.readChunkSamples = 2;
+            h.dso.waveformFormat = "BYTE";
+            wave = struct('segments',{{[-1 0 1],[2 3 -4],[0 5 6]}},'yinc',1);
+            conn = hil_dso_connect(h,wave);
+            release = onCleanup(@() conn.close());
+            c = hil_dso_capture(conn,h);
+            tc.verifyEqual(c.voltageV,single([-1 2 0;0 3 5;1 -4 6]));
+            tc.verifyEqual(c.segmentTimestampsSec,[0;0.0332;0.0664],'AbsTol',1e-14);
+            tc.verifyEqual(nnz(c.scpiLog == ":TRIGger:FORCe"),3);
+            tc.verifyTrue(any(c.scpiLog == ":TRIGger:SWEep TRIGgered"));
+            tc.verifyEqual(conn.query(':ACQuire:MODE?'),"RTIM");
+            raw = hil_dso_capture(conn,h,struct('rawOutput',true));
+            tc.verifyEqual(raw.rawWord,uint8([255 2 0;0 3 5;1 252 6]));
+            h.dso.segmentCount = 4;
+            tc.verifyError(@() hil_dso_capture(conn,h),'hil:DsoMockRange');
+            tc.verifyEqual(conn.query(':ACQuire:MODE?'),"RTIM");
+            % 错误队列返回 0 表示成功，*OPC? 返回 0 则必须先恢复模式再关闭连接。
+            h.dso.segmentCount = 3;
+            conn.query = @(cmd) "0";
+            tc.verifyError(@() hil_dso_capture(conn,h),'hil:DsoOpc');
+            log = conn.getLog();
+            tc.verifyEqual(log(end-1:end),[":STOP";":ACQuire:MODE RTIM"]);
+            tc.verifyError(@() conn.writeLine(':STOP'),'hil:DsoClosed');
         end
 
         function test_uxr_process_rv(tc)
@@ -748,6 +946,21 @@ else
 end
 output.summaryTable = table([0;3],[9;8],[-12;3],[0.02;0.04],["H2";""], ...
     'VariableNames',{'targetIndex','numFrames','fittedAccelMps2','rangeFitRmsM','selectedMode'});
+end
+
+function output = mock_md_model_ca(folder,opts)
+%MOCK_MD_MODEL_CA 模拟不同目标提供部分 RCMC 诊断的评估器。
+% 功能说明：核对拟合和锥尖力臂参数，返回乱序和缺行的逐帧元数据。
+% 输入参数：folder 为会话目录，opts 为含 idCfg.tipLeverM (m) 的标量结构。
+% 输出参数：output 为含两个目标摘要和各两帧轨迹的标量结构。
+assert(isfolder(folder) && opts.phaseCompensationMode=="MODEL_CA" && opts.useFittedVelocityPrior);
+assert(isequal(opts.idCfg.tipLeverM,0.874) && ismember(opts.rangeFitMethod,["robust","ols"]));
+output.summaryTable = table([0;3],[2;2],[0;0],[NaN;NaN],["";""],'VariableNames', ...
+    {'targetIndex','numFrames','fittedAccelMps2','rangeFitRmsM','selectedMode'});
+output.perTarget = struct('targetIndex',{0,3},'cpi',[31;33],'tFrames',[0;0.2]);
+output.perTarget(1).frameMetadata = table([33;31],[7;0],'VariableNames',{'cpi','rcmcMaxAbsShiftBins'});
+output.perTarget(2).frameMetadata = table(33,"model_fixed_crop",321, ...
+    'VariableNames',{'cpi','rcmcShiftSource','rcmcMaxAbsShiftBins'});
 end
 
 function output = mock_md_measured(folder,opts)

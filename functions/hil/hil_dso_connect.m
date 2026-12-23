@@ -9,7 +9,9 @@ function dsoConn = hil_dso_connect(hilCfg, mockWaveform)
 % 输入参数：
 %   hilCfg       - 1×1 struct，使用 dso 的 visaAddress 或 ipAddress 与
 %                  interface（inst0/hislip0）、timeoutSec (s)、useMock。
-%   mockWaveform - 可选 1×1 struct。voltageV 为 N 点实数向量 (V)，
+%   mockWaveform - 可选 1×1 struct。voltageV 为实数向量或 M×N 分段矩阵 (V)，
+%                  也可用 segments 元胞数组提供 N 段等长向量或含 voltageV 的结构。
+%                  segmentTimestampsSec 为 N 个时间戳 (s)，默认从 0 起间隔 33.2 ms。
 %                  xinc (s)、xorg (s)、xref (点)、yinc (V/码)、yorg (V)、
 %                  yref (码) 可直接给出，也可置于 preamble 子结构。
 %                  默认 1024 点零电压，xinc 为配置采样周期。WORD 默认 1 mV/码，
@@ -34,9 +36,16 @@ if mock
     if nargin < 2 || isempty(mockWaveform)
         mockWaveform = struct('voltageV',zeros(1024,1));
     end
-    validateattributes(mockWaveform.voltageV, {'double','single'}, ...
-        {'real','finite','vector','nonempty','nonsparse'});
-    volts = mockWaveform.voltageV(:);
+    volts = mock_segments(mockWaveform,cfg);
+    timestamps = [];
+    if isfield(mockWaveform,'segmentTimestampsSec')
+        timestamps = mockWaveform.segmentTimestampsSec;
+        validateattributes(timestamps,{'numeric'},{'real','finite','vector','nonempty'});
+    end
+    mode = "RTIM";
+    segmentCount = size(volts,2);
+    segmentIndex = 1;
+    segmentAll = "OFF";
     format = "WORD";
     [cal,preText] = mock_preamble(mockWaveform,cfg.sampleRateHz,volts,format);
 else
@@ -75,6 +84,26 @@ dsoConn = struct('visaAddress',addr,'writeLine',@write_line,'query',@query, ...
         end
         if startsWith(cmd,":TRIGGER:EDGE:SOURCE ")
             edgeSource = extractAfter(cmd," ");
+        elseif startsWith(cmd,":ACQUIRE:MODE ")
+            mode = strip(extractAfter(cmd," "));
+            mustBeMember(mode,["RTIM","SEGMENTED","SEGM"]);
+            if mode == "SEGMENTED", mode = "SEGM"; end
+            segmentIndex = 1;
+        elseif startsWith(cmd,":ACQUIRE:SEGMENTED:COUNT ")
+            segmentCount = str2double(extractAfter(cmd," "));
+            validateattributes(segmentCount,{'double'},{'scalar','positive','integer','finite'});
+            assert(size(volts,2) == 1 || size(volts,2) >= segmentCount, ...
+                'hil:DsoMockRange','模拟波形不足 %d 段。',segmentCount);
+            assert(isempty(timestamps) || numel(timestamps) >= segmentCount, ...
+                'hil:DsoMockRange','模拟时间戳不足 %d 个。',segmentCount);
+            segmentIndex = 1;
+        elseif startsWith(cmd,":ACQUIRE:SEGMENTED:INDEX ")
+            idx = str2double(extractAfter(cmd," "));
+            validateattributes(idx,{'double'},{'scalar','integer','positive','<=',segmentCount});
+            segmentIndex = idx;
+        elseif startsWith(cmd,":WAVEFORM:SEGMENTED:ALL ")
+            segmentAll = strip(extractAfter(cmd," "));
+            mustBeMember(segmentAll,["ON","OFF"]);
         elseif startsWith(cmd,":WAVEFORM:FORMAT ")
             requested = strip(extractAfter(cmd," "));
             mustBeMember(requested,["BYTE","WORD"]);
@@ -89,10 +118,12 @@ dsoConn = struct('visaAddress',addr,'writeLine',@write_line,'query',@query, ...
             end
             first = str2double(args{1});
             count = str2double(args{2});
-            if first < 1 || count < 1 || first+count-1 > numel(volts)
+            if first < 1 || count < 1 || first+count-1 > size(volts,1)
                 error('hil:DsoMockRange','DATA? 请求超出模拟记录。');
             end
-            v = double(volts(first:first+count-1));
+            % 只有一列时允许重复使用同一段，便于测试默认零波形。
+            column = min(segmentIndex,size(volts,2));
+            v = double(volts(first:first+count-1,column));
             codes = round((v-cal.yorg)./cal.yinc + cal.yref);
             if format == "BYTE"
                 payload = typecast(int8(max(-127,min(127,codes(:)))),'uint8');
@@ -125,6 +156,18 @@ dsoConn = struct('visaAddress',addr,'writeLine',@write_line,'query',@query, ...
                 reply = "+1";
             case ":SYST:ERR?"
                 reply = "0,""No error""";
+            case ":ACQUIRE:MODE?"
+                reply = mode;
+            case ":ACQUIRE:SEGMENTED:COUNT?"
+                reply = string(segmentCount);
+            case ":ACQUIRE:SEGMENTED:INDEX?"
+                reply = string(segmentIndex);
+            case ":WAVEFORM:SEGMENTED:ALL?"
+                reply = segmentAll;
+            case ":WAVEFORM:SEGMENTED:TTAG?"
+                tag = (segmentIndex-1)*0.0332;
+                if ~isempty(timestamps), tag = timestamps(segmentIndex); end
+                reply = string(sprintf('%.17g',tag));
             case ":WAVEFORM:PREAMBLE?"
                 reply = preText;
             case ":TRIGGER:MODE?"
@@ -171,8 +214,38 @@ dsoConn = struct('visaAddress',addr,'writeLine',@write_line,'query',@query, ...
     end
 end
 
+function volts = mock_segments(wave,cfg)
+%MOCK_SEGMENTS 将模拟波形整理为每列一段的电压矩阵。
+% 功能说明：普通行向量仍视为单条记录，分段元胞按输入次序拼接。
+% 输入参数：wave、cfg 为 1×1 struct，分别为模拟波形和示波器配置。
+% 输出参数：volts 为 M×N single 或 double，单位 V，M 为每段点数。
+if isfield(wave,'segments')
+    segments = wave.segments;
+    validateattributes(segments,{'cell'},{'vector','nonempty'});
+    for k = 1:numel(segments)
+        v = segments{k};
+        if isstruct(v), v = v.voltageV; end
+        validateattributes(v,{'double','single'},{'real','finite','vector','nonempty','nonsparse'});
+        assert(k == 1 || numel(v) == numel(segments{1}),'hil:DsoMockRange','各模拟段必须等长。');
+        segments{k} = v(:);
+    end
+    volts = cat(2,segments{:});
+else
+    volts = wave.voltageV;
+    validateattributes(volts,{'double','single'},{'real','finite','2d','nonempty','nonsparse'});
+    if isrow(volts) && ~(isfield(cfg,'segmentCount') && isequal(cfg.segmentCount,numel(volts)))
+        volts = volts(:);
+    end
+end
+end
+
 function [cal,text] = mock_preamble(wave,rate,volts,format)
-n = numel(volts);
+%MOCK_PREAMBLE 生成按单段点数读取的模拟波形头。
+% 功能说明：各段共用同一量程，BYTE 自动量程以全体样点的峰值为准。
+% 输入参数：wave 为 1×1 波形结构，rate 为采样率 (Hz)，volts 为 M×N 电压
+%           矩阵 (V)，format 为 "WORD" 或 "BYTE" 字符串标量。
+% 输出参数：cal 为 1×1 定标结构，text 为波形头字符串标量。
+n = size(volts,1);
 if isfield(wave,'preamble')
     wave = wave.preamble;
 end
@@ -191,7 +264,7 @@ if format == "BYTE"
     formatCode = 0;
     levelCount = 256;
     if ~isfield(wave,'yinc')
-        peak = max(abs(double([min(volts),max(volts)])-cal.yorg));
+        peak = max(abs(double([min(volts(:)),max(volts(:))])-cal.yorg));
         if abs(cal.yref) >= 127
             error('hil:DsoMockScale','BYTE 自动量程要求 abs(yref) < 127。');
         end

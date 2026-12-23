@@ -25,6 +25,8 @@ function result = bench_eval_md_zt(cfg)
 %         phaseCompensationMode 为文本标量，默认 "MODEL_CA"，可选
 %         "VARIANCE_UNIT" 或 "DOMINANT"。tipGateReference 默认 "prior"，
 %         可选 "peak"。useFittedVelocityPrior 为 logical 标量，默认 false。
+%         tipLeverM 为锥尖力臂 (m)，须为正有限实标量。rangeFitMethod 为
+%         文本标量 "robust" 或 "ols"。两者留空时均沿用 MD_ZT 默认值。
 %         tipGateRangeOffsetM 默认 0 m。loOffsetUs（或 LoOffsetUs）为可选本振
 %         偏移 (µs)，默认 []，由评估器读取 frame_manifest.jsonl。
 %         rcmcSearchRadiusBins 为可选板端半径 (bin)。hrrpFrameIds
@@ -35,6 +37,7 @@ function result = bench_eval_md_zt(cfg)
 %   result - 标量 struct，含 options、逐目标 summary 结构数组及 csvPath、
 %            jsonPath、pngPaths，有轨迹时含 tipCsvPath，可含 cyclicInfo。
 %            sessionMeta 和 identificationDetails 记录实际采用的参数与逐目标模型比较。
+%            sessionMeta.tipLeverM 记录显式指定的力臂 (m)，未指定时为 NaN。
 %            diagnosticsCsvPath、isarGalleryPngPaths、workspaceMatPath 分别指向
 %            逐帧表、各目标画廊及含单精度局部幅度图的 MAT 文件。
 %            多会话另含 mergedSessions、batchFrameSelection、mergedFrameCount
@@ -130,6 +133,20 @@ end
 if isfield(cfg,'useFittedVelocityPrior') && ~isempty(cfg.useFittedVelocityPrior)
     validateattributes(cfg.useFittedVelocityPrior,{'logical'},{'scalar'});
     opts.useFittedVelocityPrior = cfg.useFittedVelocityPrior;
+end
+tipLeverM = NaN;
+if isfield(cfg,'tipLeverM') && ~isempty(cfg.tipLeverM)
+    validateattributes(cfg.tipLeverM,{'numeric'},{'scalar','real','finite','positive'});
+    tipLeverM = double(cfg.tipLeverM);
+    opts.idCfg.tipLeverM = tipLeverM;
+end
+if isfield(cfg,'rangeFitMethod') && ~isempty(cfg.rangeFitMethod)
+    mustBeTextScalar(cfg.rangeFitMethod);
+    method = lower(string(cfg.rangeFitMethod));
+    if ~isequal(method,"")
+        mustBeMember(method,["robust","ols"]);
+        opts.rangeFitMethod = method;
+    end
 end
 if isfield(cfg,'associationGateM') && ~isempty(cfg.associationGateM)
     validateattributes(cfg.associationGateM,{'numeric'},{'scalar','real','nonnegative','finite'});
@@ -232,6 +249,7 @@ result.sessionMeta = struct('wireIdOffset',field_or(session,'wireIdOffset',NaN),
     'wireIdAlignmentSource',field_or(session,'wireIdAlignmentSource',""), ...
     'phaseCompensationMode',field_or(session,'phaseCompensationMode',field_or(opts,'phaseCompensationMode',"MODEL_CA")), ...
     'tipGateReference',field_or(session,'tipGateReference',field_or(opts,'tipGateReference',"prior")), ...
+    'tipLeverM',tipLeverM, ...
     'useFittedVelocityPrior',field_or(session,'useFittedVelocityPrior',field_or(opts,'useFittedVelocityPrior',false)));
 tracks = field_or(evaluation,'perTarget',struct([]));
 [diagnostics,archive,result.identificationDetails] = collect_targets( ...
@@ -815,6 +833,7 @@ end
 function [rows,archive,details] = collect_targets(tracks,summary,dopplerHz)
 %COLLECT_TARGETS 汇总逐帧诊断、离线复现数据和逐目标检验。
 % 功能说明：保留未命中帧，按航迹号关联摘要。仅返回摘要的评估器也生成表头。
+%   仅追加至少一个目标提供的 RCMC 移位来源和最大绝对移位量 (bin)。
 % 输入参数：tracks、summary 为航迹及摘要结构数组，dopplerHz 为频率向量 (Hz) 或 []。
 % 输出参数：rows 为逐帧表，archive 为裁剪后的航迹结构数组，details 与摘要一一对应。
 names = {'targetIndex','cpi','epochSec','rangeM','velocityMps','basePeakBin','hrrpSnrDb', ...
@@ -823,9 +842,12 @@ details = struct('targetIndex',{summary.targetIndex},'selectedMode',{summary.sel
     'ladder',struct(),'candidateFits',[]);
 parts = cell(numel(tracks),1);
 records = cell(size(tracks));
+metadata = arrayfun(@(t) field_or(t,'frameMetadata',table()),tracks(:),'UniformOutput',false);
+hasShiftSource = any(cellfun(@(m) ~isempty(field_or(m,'rcmcShiftSource',[])),metadata));
+hasMaxShift = any(cellfun(@(m) ~isempty(field_or(m,'rcmcMaxAbsShiftBins',[])),metadata));
 for k = 1:numel(tracks)
     t = tracks(k);
-    meta = field_or(t,'frameMetadata',table());
+    meta = metadata{k};
     images = field_or(t,'isarImages',{});
     if isnumeric(images), images = num2cell(images,[1 2]); end
     assert(iscell(images),'bench:MdImages','isarImages 应为逐帧图像或数值矩阵。');
@@ -869,6 +891,12 @@ for k = 1:numel(tracks)
         a.basePeakBin,a.hrrpSnrDb,frame_column(gates(:,1),metaRows),frame_column(gates(:,2),metaRows), ...
         a.tipRangeBin,a.tracksHz,a.tipRelDb,repmat(field_or(t,'aHat',NaN),n,1), ...
         repmat(string(field_or(t,'status',"NaN")),n,1),'VariableNames',names);
+    if hasShiftSource
+        parts{k}.rcmcShiftSource = frame_column(string(field_or(meta,'rcmcShiftSource',[])),metaRows);
+    end
+    if hasMaxShift
+        parts{k}.rcmcMaxAbsShiftBins = frame_column(field_or(meta,'rcmcMaxAbsShiftBins',[]),metaRows);
+    end
 end
 if isempty(parts)
     archive = struct([]);
@@ -881,11 +909,15 @@ end
 end
 
 function column = frame_column(values,indices)
-%FRAME_COLUMN 按指定行号读取逐帧数值。
-% 功能说明：缺失帧填 NaN，保留实测的帧序及无效值。
-% 输入参数：values 为可空数值向量，indices 为 N×1 源行号，0 表示未匹配。
-% 输出参数：column 为 N×1 double，沿用原单位。
-column = nan(size(indices));
+%FRAME_COLUMN 按指定行号读取逐帧数值或文本。
+% 功能说明：缺失帧填 NaN 或空字符串，保留实测的帧序及无效值。
+% 输入参数：values 为可空数值或 string 向量，indices 为 N×1 源行号，0 表示未匹配。
+% 输出参数：column 为 N×1 double 或 string，沿用原单位。
+if isstring(values)
+    column = strings(size(indices));
+else
+    column = nan(size(indices));
+end
 valid = indices>0 & indices<=numel(values);
 if any(valid), column(valid) = values(indices(valid)); end
 end
