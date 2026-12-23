@@ -65,7 +65,7 @@ param(
     [double]$MaxBatchSamples = 2e9,
     [string]$TargetIds = 'auto', [string]$TipGateBounds = '-0.85,-0.36', [double]$TipGateOffset = 0,
     [ValidateSet('prior','peak')][string]$TipGateRef, [double]$TipLeverM, [switch]$UseFittedVelocity,
-    [ValidateNotNullOrEmpty()][string]$HrrpFrameIds,
+    [double]$AdcDelayUs, [ValidateNotNullOrEmpty()][string]$HrrpFrameIds,
     [ValidateSet('single_zxt4','single_rcs10','multiframe','selftest_count','selftest_dds','selftest_hrrp')][string]$Preset,
     [ValidateNotNullOrEmpty()][string]$CalibrationJson,
     [ValidateNotNullOrEmpty()][string]$CountSelfTestSession, [ValidateNotNullOrEmpty()][string]$DdsSelfTestSession,
@@ -145,8 +145,9 @@ SSH 可先用 capture start -MaxCpiFrames 1，接收器退出后保留 relay。�
 .\exp.ps1 capture wait -WithUxr -WithIla -AutoStop
 wait 默认读取本会话 logs\capture_meta.json 的帧数，可用 -MaxCpiFrames 覆盖。-WaitTimeoutSec 默认 180 秒。
 满帧后依次按需采集 CH1 ISAR（-WithUxr，可加 -NoPlots）和 .2 ILA（-WithIla）。-AutoStop 在成功或失败时停止本会话所有受管进程。
-.\exp.ps1 capture wait -WithUxr -CycleEcho -CycleFrames 19 -AutoStop
--CycleEcho 须配合 -WithUxr，改为归档 CH1、CH2 全周期原码，关闭处理。-CycleFrames 指定周期帧数（1..100，默认 20）。
+方案 2 推荐一步完成全周期 RV + ISAR 留存。满帧后先用示波器归档 CH1、CH2 原码，再由 -AutoStop 停中继。
+.\bench\exp.ps1 capture wait -WithUxr -CycleEcho -CycleFrames 20 -AutoStop -Session $s
+-CycleEcho 须配合 -WithUxr，固定双通道且关闭处理。-CycleFrames 指定示波器采集帧数（1..100，默认 20）。
 .\bench\exp.ps1 capture start -CalibrationJson .\bench\profiles\selftest_calibration.json -DryRun
 .\exp.ps1 capture start -ShowGui -NoSaveBin -MaxCpiFrames 0 -AutoCalibrate -CountSelfTestSession count01 -DdsSelfTestSession dds01
 -ShowGui 须在服务器远程桌面内直接打开的 PowerShell 中运行。VS Code Remote-SSH 受 Windows Session 0 隔离，窗口不可见，SSH 请保留默认 --no-gui。
@@ -174,8 +175,9 @@ viewer 专用 -ViewerPhaseComp dominant|none、-ComputeBackend auto|opencl|cpu�
 .\exp.ps1 uxr -Channels CH1,CH2 -Assess -Waveform zxt4 -Process both
 .\exp.ps1 uxr -Channels CH2 -Process rv -AllowWithoutRelay
 .\exp.ps1 uxr -Channels CH1 -Process isar -NoPlots
-.\exp.ps1 uxr -CycleEcho -CycleFrames 19 -Channels CH1,CH2
--CycleEcho 归档 CH1 连续拍频和 CH2 分段 RV 原码，不能启用 -Assess 或处理。-CycleFrames 指定周期帧数（1..100，默认 20），CH1 受 102.5 Mpts 限制。
+-CycleEcho 归档 CH1 连续拍频和 CH2 分段 RV 原码，不能启用 -Assess 或处理。-CycleFrames 指定采集帧数（1..100，默认 20），CH1 受 102.5 Mpts 限制。
+方案 2 推荐在停中继前用 capture wait -WithUxr -CycleEcho 一次完成。若 -AutoStop 已停中继，须保持 AWG 播放并加 -AllowWithoutRelay 补采。
+.\bench\exp.ps1 uxr -CycleEcho -CycleFrames 20 -AllowWithoutRelay -Session $s
 @eval-single 选最新完整帧或从 1 开始编号的完整帧，可改用 -BinFile 路径。
 .\exp.ps1 eval-single -BinIndex last -Waveform rcs10 -PhaseComp model_ca -NoPlots
 默认从会话加载目标，-TargetsJson 路径可覆盖本次参考场景。
@@ -208,11 +210,12 @@ rcs10 请另选目录。微动模式为 spin、coneSpin、swingSpin 或 coneSwin
 @eval-md MD_ZT 多历元评估，默认从计划匹配时间，-Epochs 可指定各 CPI 的 ISAR 时刻。
 默认 -TargetIds auto 按实测目标评估。可用 -TargetsJson 路径覆盖归档真值。
 -TipGateBounds "[]" 关闭距离门。-LoOffsetUs 显式传入本振偏移，默认使用帧清单。
+-AdcDelayUs <us> 扣除 .2 FPGA G2 截窗零点与实板 RF/LO 到达之间的公共硬件时延（有限实数，单位 µs，MD_ZT 默认 0）。实板参考值为 0.50 µs。
 -PhaseComp model_ca|variance_unit|dominant、-TipGateRef prior|peak，首项为默认值。
 连续多帧微动识别用 -PhaseComp model_ca -UseFittedVelocity，距离二次拟合提供加速度和速度先验。
 dominant 和 variance_unit 仅供离线排障对照。
 -TipLeverM 指定锥尖力臂（正数，单位 m），rcs10 用 0.874，省略时沿用配套 MD_ZT 的默认值 1.8 m。
-.\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.1 -ExpectedCycleLength 19 -PhaseComp model_ca -UseFittedVelocity -TipGateRef peak -TipGateBounds "-0.15,0.15" -TipLeverM 0.874
+.\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.1 -ExpectedCycleLength 19 -PhaseComp model_ca -UseFittedVelocity -AdcDelayUs 0.50 -TipGateRef peak -TipGateBounds "-0.15,0.15" -TipLeverM 0.874
 -TrackGateM 设置航迹关联距离门（非负，默认 500 m），单会话和多会话均可用。
 .\exp.ps1 eval-md -Session .\batch01 -Epochs "0:0.2:2" -TrackGateM 1000
 -Sessions 按输入顺序合并独立会话，接受绝对路径或 -SessionRoot 下的短名。-Session 可指定新的输出目录。
@@ -247,7 +250,7 @@ selftest_hrrp、single_zxt4、single_rcs10、multiframe 用 -CalibrationJson 自
 普通采集预设支持 -Receiver、-NoIsarRender、-SavePng、-ViewerPhaseComp、-ComputeBackend。预设需保存 BIN，不支持 -NoSaveBin。
 #>
 if ($Command -eq 'help') {
-    foreach ($name in 'TipLeverM','EpochSec','Stop','PlaybackMode','CyclicSequence','OverlapFrames','CompensateRvDelay','LibraryDir','FromCacheDir','MicroMotionMode','MaxThreads','Foreground',
+    foreach ($name in 'TipLeverM','AdcDelayUs','EpochSec','Stop','PlaybackMode','CyclicSequence','OverlapFrames','CompensateRvDelay','LibraryDir','FromCacheDir','MicroMotionMode','MaxThreads','Foreground',
         'CompactZeroRuns','SpinHz','PrecessionHz','PrecessionAngleDeg','SwingHz','SwingMinDeg','SwingMaxDeg','CycleEcho','CycleFrames') {
         if ($PSBoundParameters.ContainsKey($name)) { throw "Invalid option -$name for help" }
     }
@@ -1036,7 +1039,7 @@ $allowed = @{
     awg='Waveform Background TargetsJson PlaybackMode'
     'awg-cache start'='LibraryDir TargetModel MicroMotionMode TargetsJson TargetIndices Epochs MaxThreads Foreground CompactZeroRuns SpinHz PrecessionHz PrecessionAngleDeg SwingHz SwingMinDeg SwingMaxDeg'
     'awg-cache status'='LibraryDir'; 'awg-cache stop'='LibraryDir'; 'awg-cache logs'='LibraryDir Tail Follow Stream'
-    'eval-md'='Sessions BatchFrameSelection TrackGateM EpochStepSec TargetIds TipGateBounds TipGateOffset PhaseComp TipGateRef TipLeverM UseFittedVelocity HrrpFrameIds Epochs RcmcRadius LoOffsetUs NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
+    'eval-md'='Sessions BatchFrameSelection TrackGateM EpochStepSec TargetIds TipGateBounds TipGateOffset PhaseComp TipGateRef TipLeverM UseFittedVelocity HrrpFrameIds Epochs RcmcRadius LoOffsetUs AdcDelayUs NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
     'run-preset'="Preset Tag ColdBoot SkipAwg NoEval RcmcRadius DelayUs WaitTimeoutSec Yes TargetIndices $receiverOptions $liveOptions"
 }
 $supportsEpochSec = $Command -eq 'awg' -and $Waveform -in 'zxt4','rcs10'
@@ -1180,6 +1183,9 @@ if ([double]::IsNaN($TrackGateM) -or [double]::IsInfinity($TrackGateM) -or $Trac
 if ($PSBoundParameters.ContainsKey('TipLeverM') -and
     ([double]::IsNaN($TipLeverM) -or [double]::IsInfinity($TipLeverM) -or $TipLeverM -le 0)) {
     throw 'TipLeverM must be finite and positive'
+}
+if ([double]::IsNaN($AdcDelayUs) -or [double]::IsInfinity($AdcDelayUs)) {
+    throw 'AdcDelayUs must be finite'
 }
 if ($CyclicPlayback) {
     $DtSec = $EpochStepSec
@@ -1493,6 +1499,7 @@ switch ($Command) {
             if (($options.targetIds | Measure-Object -Maximum).Maximum -gt 9) { throw 'TargetIds must be auto or 0..9' }
         }
         if ($PSBoundParameters.ContainsKey('LoOffsetUs')) { $options.loOffsetUs = $LoOffsetUs }
+        if ($PSBoundParameters.ContainsKey('AdcDelayUs')) { $options.adcDelayUs = $AdcDelayUs }
         if ($PSBoundParameters.ContainsKey('PhaseComp')) { $options.phaseCompensationMode = $PhaseComp.ToUpperInvariant() }
         if ($PSBoundParameters.ContainsKey('TipGateRef')) { $options.tipGateReference = $TipGateRef.ToLowerInvariant() }
         if ($PSBoundParameters.ContainsKey('TipLeverM')) { $options.tipLeverM = $TipLeverM }

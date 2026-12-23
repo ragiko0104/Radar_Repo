@@ -240,8 +240,9 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             second = bench_eval_md_zt(struct('sessionDir',tc.folder,'evalFcn',@mock_md));
             tc.verifyEqual(second.options.loOffsetUs,[]);
             tc.verifyFalse(any(isfield(second.options, ...
-                {'phaseCompensationMode','tipGateReference','useFittedVelocityPrior','idCfg','rangeFitMethod'})));
+                {'phaseCompensationMode','tipGateReference','useFittedVelocityPrior','idCfg','rangeFitMethod','adcDelayUs'})));
             tc.verifyTrue(isnan(second.sessionMeta.tipLeverM));
+            tc.verifyEqual(second.sessionMeta.adcDelayUs,0);
             tc.verifyEqual(second.sessionMeta.phaseCompensationMode,"MODEL_CA");
             tc.verifyEqual(second.sessionMeta.tipGateReference,"prior");
             tc.verifyFalse(second.sessionMeta.useFittedVelocityPrior);
@@ -256,6 +257,33 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyError(@() bench_eval_md_zt(cfg),'bench:FrameCount');
         end
 
+        function test_md_adc_delay(tc)
+            %TEST_MD_ADC_DELAY 检查公共硬件时延的校验和归档回退。
+            % 功能说明：评估器未返回时延时，留空取默认值，非空取显式值。
+            % 输入参数：tc 为测试实例，adcDelayUs 单位为 µs。
+            % 输出参数：无，检查评估选项、会话元数据和非法输入的错误标识。
+            cfg = struct('sessionDir',tc.folder,'evalFcn',@mock_md,'adcDelayUs',[]);
+            out = bench_eval_md_zt(cfg);
+            tc.verifyFalse(isfield(out.options,'adcDelayUs'));
+            tc.verifyEqual(out.sessionMeta.adcDelayUs,0);
+            for delayUs = [0 -0.25 0.50]
+                cfg.adcDelayUs = single(delayUs);
+                out = bench_eval_md_zt(cfg);
+                tc.verifyEqual(out.options.adcDelayUs,delayUs);
+                tc.verifyEqual(out.sessionMeta.adcDelayUs,delayUs);
+            end
+            for delayUs = [NaN Inf -Inf]
+                cfg.adcDelayUs = delayUs;
+                tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedFinite');
+            end
+            cfg.adcDelayUs = 1i;
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedReal');
+            cfg.adcDelayUs = [0 1];
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedScalar');
+            cfg.adcDelayUs = '0.50';
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:invalidType');
+        end
+
         function test_md_model_ca(tc)
             %TEST_MD_MODEL_CA 检查模型补偿参数与逐帧 RCMC 归档。
             % 功能说明：覆盖跨目标缺列、帧序不同及部分 CPI 缺失的情况。
@@ -263,11 +291,14 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             % 输出参数：无，检查临时会话中的 JSON、CSV 和 MAT。
             cfg = struct('sessionDir',tc.folder,'evalFcn',@mock_md_model_ca,'noPlots',true, ...
                 'phaseCompensationMode','model_ca','useFittedVelocityPrior',true, ...
-                'tipLeverM',0.874,'rangeFitMethod',"robust");
+                'tipLeverM',0.874,'rangeFitMethod',"robust",'adcDelayUs',single(0.50));
             out = bench_eval_md_zt(cfg);
+            tc.verifyEqual(out.sessionMeta.adcDelayUs,0.45);
             tc.verifyEqual(out.options.idCfg.tipLeverM,0.874);
             tc.verifyEqual(out.sessionMeta.tipLeverM,0.874);
             saved = jsondecode(fileread(out.jsonPath));
+            tc.verifyEqual(saved.options.adcDelayUs,0.50);
+            tc.verifyEqual(saved.sessionMeta.adcDelayUs,0.45);
             tc.verifyEqual(saved.sessionMeta.tipLeverM,0.874);
             tc.verifyEqual(saved.options.rangeFitMethod,'robust');
             d = readtable(out.diagnosticsCsvPath,'TextType','string');
@@ -276,6 +307,8 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyEqual(d.rcmcShiftSource(4),"model_fixed_crop");
             tc.verifyEqual(d.rcmcMaxAbsShiftBins,[0;7;NaN;321]);
             ws = load(out.workspaceMatPath);
+            tc.verifyEqual(ws.options.adcDelayUs,0.50);
+            tc.verifyEqual(ws.sessionMeta.adcDelayUs,0.45);
             tc.verifyEqual(ws.sessionMeta.tipLeverM,0.874);
             tc.verifyEqual(ws.options.idCfg.tipLeverM,0.874);
             meta = ws.perTargetArchive(2).frameMetadata;
@@ -950,11 +983,13 @@ end
 
 function output = mock_md_model_ca(folder,opts)
 %MOCK_MD_MODEL_CA 模拟不同目标提供部分 RCMC 诊断的评估器。
-% 功能说明：核对拟合和锥尖力臂参数，返回乱序和缺行的逐帧元数据。
-% 输入参数：folder 为会话目录，opts 为含 idCfg.tipLeverM (m) 的标量结构。
+% 功能说明：返回与传入值不同的时延，验证会话值优先，并模拟乱序和缺行。
+% 输入参数：folder 为会话目录，opts 为含 idCfg.tipLeverM (m) 和 adcDelayUs (µs) 的标量结构。
 % 输出参数：output 为含两个目标摘要和各两帧轨迹的标量结构。
 assert(isfolder(folder) && opts.phaseCompensationMode=="MODEL_CA" && opts.useFittedVelocityPrior);
 assert(isequal(opts.idCfg.tipLeverM,0.874) && ismember(opts.rangeFitMethod,["robust","ols"]));
+assert(isa(opts.adcDelayUs,'double') && opts.adcDelayUs==0.50);
+output.sessionInfo.adcDelayUs = 0.45;
 output.summaryTable = table([0;3],[2;2],[0;0],[NaN;NaN],["";""],'VariableNames', ...
     {'targetIndex','numFrames','fittedAccelMps2','rangeFitRmsM','selectedMode'});
 output.perTarget = struct('targetIndex',{0,3},'cpi',[31;33],'tFrames',[0;0.2]);

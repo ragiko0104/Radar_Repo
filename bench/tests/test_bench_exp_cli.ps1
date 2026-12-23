@@ -47,8 +47,9 @@ function Assert-PresetOrder {
 function Test-SelfTestPreviews {
     foreach ($cmd in 'dds-push','eval-latency') { Assert-Preview help $cmd @{} @($cmd) }
     Assert-Preview help lo-eval @{} @('lo-eval','UXR CH2','AUX','40 GSa/s','160 GSa/s','-Channel 1..2','-SampleRateGSa 40')
-    Assert-Preview help uxr @{} @('DSOZ592A','CH1,CH2','AUX','-Channels CH2 -Process rv','-CycleEcho','-CycleFrames')
-    Assert-Preview help capture @{} @('capture wait -WithUxr -CycleEcho -CycleFrames')
+    Assert-Preview help uxr @{} @('DSOZ592A','CH1,CH2','AUX','-Channels CH2 -Process rv',
+        'uxr -CycleEcho -CycleFrames 20 -AllowWithoutRelay -Session $s')
+    Assert-Preview help capture @{} @('capture wait -WithUxr -CycleEcho -CycleFrames 20 -AutoStop -Session $s')
     Assert-Preview help preflight @{} @('selftest_dds [-SkipAwg]')
     Assert-Preview help run-preset @{} @('selftest_count','selftest_dds [-Channel 1..2] [-SkipAwg]',
         'UXR CH2','AUX','40 GSa/s','zxt4','33.2 ms','selftest_hrrp','SkipPrereqCheck')
@@ -444,10 +445,15 @@ function Test-CaptureWaitOffline {
     Assert-Preview capture wait @{Session=$dir; WithUxr=$true; NoPlots=$true; WaitTimeoutSec=7} @(
         'WAIT complete_cpi >= 15 timeout=7 s','"mode":"B"','"targetsJson"','targets_truth.json','"noPlots":true'
     ) @('"cycleEcho"','"cycleFrames"')
-    Assert-Preview capture wait @{Session=$dir; WithUxr=$true; CycleEcho=$true; CycleFrames=20; AutoStop=$true} @(
-        'WAIT complete_cpi >= 15','bench_uxr_capture','"cycleEcho":true','"cycleFrames":20','"channels":["CH1","CH2"]',
-        '"processMode":"none"','"doAssess":false',"Stop-BenchManagedProcess $dir all"
-    ) @('"processMode":"isar"','"targetsJson"')
+    $trace = & $cli capture wait -WithUxr -CycleEcho -CycleFrames 20 -AutoStop -DryRun -Session $dir 6>&1 | Out-String -Width 8192
+    Assert-Result ($trace -match '(?s)WAIT complete_cpi >= 15.*bench_uxr_capture.*Stop-BenchManagedProcess ' -and
+        $trace.Contains("Stop-BenchManagedProcess $dir all") -and !$trace.Contains('Require running managed relay')) 'cycle capture before AutoStop'
+    Assert-Result ($trace.Contains('"cycleEcho":true') -and $trace.Contains('"cycleFrames":20') -and
+        $trace.Contains('"channels":["CH1","CH2"]') -and $trace.Contains('"processMode":"none"') -and
+        $trace.Contains('"doAssess":false') -and !$trace.Contains('"targetsJson"')) 'raw cycle capture on both channels'
+    Assert-Rejected { & $cli uxr -CycleEcho -Session $dir -DryRun } 'No running relay.*-AllowWithoutRelay'
+    Assert-Preview uxr '' @{Session=$dir; CycleEcho=$true; CycleFrames=20; AllowWithoutRelay=$true} @(
+        'bench_uxr_capture','"cycleEcho":true','"channels":["CH1","CH2"]') @('Require running managed relay')
     $trace = & $cli capture wait -MaxCpiFrames 20 -WithUxr -WithIla -AutoStop -DryRun -Session $dir 6>&1 | Out-String -Width 8192
     Assert-Result ($trace -match '(?s)WAIT complete_cpi >= 20 timeout=180 s.*bench_uxr_capture.*hrrp_ila_export.tcl.*hrrp_stage_timing.py.*Stop-BenchManagedProcess ' -and
         $trace.Contains('"channels":["CH1"]') -and $trace.Contains('"processMode":"isar"') -and
@@ -1096,7 +1102,7 @@ try {
         '-Stop','-CyclicSequence','-OverlapFrames','-PlaybackMode','8589934592')
     Assert-Preview help capture @{} @('-CompensateRvDelay','0.0012')
     Assert-Preview help eval-md @{} @('-TipGateBounds','-HrrpFrameIds','-Sessions','-BatchFrameSelection cyclic',
-        'awg_cyclic_batch.json','-TrackGateM','-PhaseComp model_ca -UseFittedVelocity','-TipGateRef','-TipLeverM 0.874')
+        'awg_cyclic_batch.json','-TrackGateM','-PhaseComp model_ca -UseFittedVelocity','-TipGateRef','-TipLeverM 0.874','-AdcDelayUs 0.50')
     Assert-Preview help init @{} @('-TargetIndices','-TargetsJson','targets_truth.json')
     Assert-Preview help rv-error @{} @('-RvCsv','-RangeOffsetM','-LoOffsetUs','-JsonOut','-RvMatchGateM')
     $calibrationExample = '-CalibrationJson .\bench\profiles\selftest_calibration.json'
@@ -1179,7 +1185,7 @@ try {
         '"hrrpFrameIds":[10,11,12]','"frameEpochsSec":[0,0.2,0.4]')
     Assert-Preview eval-md '' @{TargetIds='3'; HrrpFrameIds='0'} @('"targetIds":[3]','"hrrpFrameIds":[0]')
     Assert-Preview eval-md '' @{} @('"targetIds":"auto"','"cyclicMode":"off"','"cyclicStrategy":"best_cycle"') @(
-        '"loOffsetUs"','"associationGateM"','"sessionDirs"','"batchFrameSelection"','"epochStepSec"',
+        '"loOffsetUs"','"adcDelayUs"','"associationGateM"','"sessionDirs"','"batchFrameSelection"','"epochStepSec"',
         '"phaseCompensationMode"','"tipGateReference"','"useFittedVelocityPrior"','"tipLeverM"')
     Assert-Preview eval-md '' @{PhaseComp='dominant'; TipGateRef='peak'; UseFittedVelocity=$true; TipGateBounds='0.27,0.85'} @(
         '"phaseCompensationMode":"DOMINANT"','"tipGateReference":"peak"','"useFittedVelocityPrior":true','"tipGateSearchBoundsM":[0.27,0.85]')
@@ -1188,7 +1194,8 @@ try {
     Assert-Preview eval-md '' @{PhaseComp='model_ca'} @('"phaseCompensationMode":"MODEL_CA"') @('"tipGateReference"')
     Assert-Preview eval-single '' @{PhaseComp='auto'} @('"phaseComp":"auto"')
     Assert-Preview eval-md '' @{TrackGateM=0} @('"associationGateM":0') @('"sessionDirs"')
-    Assert-Preview eval-md '' @{LoOffsetUs=0; TipGateBounds='[]'} @('"loOffsetUs":0','"tipGateSearchBoundsM":[]')
+    Assert-Preview eval-md '' @{LoOffsetUs=0; AdcDelayUs=0; TipGateBounds='[]'} @('"loOffsetUs":0','"adcDelayUs":0','"tipGateSearchBoundsM":[]')
+    Assert-Preview eval-md '' @{AdcDelayUs=-0.25} @('"adcDelayUs":-0.25')
     Assert-Preview eval-md '' @{TargetIds='auto'; CyclicMode='auto'; CyclicEpochStepSec=0.15
         CyclicStrategy='merge_cycles'; ExpectedCycleLength=12} @('"cyclicMode":"auto"','"cyclicEpochStepSec":0.15',
         '"cyclicStrategy":"merge_cycles"','"expectedCycleLength":12')
@@ -1239,6 +1246,11 @@ try {
     }
     Assert-Rejected { & $cli eval-single -TipLeverM 0.874 -DryRun } 'TipLeverM'
     Assert-Rejected { & $cli help eval-md -TipLeverM 0.874 } 'TipLeverM'
+    foreach ($delay in [double]::NaN,[double]::PositiveInfinity,[double]::NegativeInfinity) {
+        Assert-Rejected { & $cli eval-md -AdcDelayUs $delay -DryRun } 'AdcDelayUs must be finite'
+    }
+    Assert-Rejected { & $cli eval-single -AdcDelayUs 0.50 -DryRun } 'Invalid option -AdcDelayUs'
+    Assert-Rejected { & $cli help eval-md -AdcDelayUs 0.50 } 'Invalid option -AdcDelayUs'
     Assert-Rejected { & $cli eval-single -PhaseComp dominant -DryRun } 'PhaseComp'
     foreach ($gate in -1,[double]::NaN,[double]::PositiveInfinity,[double]::NegativeInfinity) {
         Assert-Rejected { & $cli eval-md -TrackGateM $gate -DryRun } 'TrackGateM'
@@ -1340,9 +1352,9 @@ try {
     $meta = Read-BenchSessionMeta $one
     $meta | Add-Member -NotePropertyName rcmcRadius -NotePropertyValue 450
     Save-BenchSessionMeta $one $meta
-    Assert-Preview eval-md '' @{Session=$one; CyclicMode='force'; CyclicEpochStepSec=0.1; ExpectedCycleLength=19
+    Assert-Preview eval-md '' @{Session=$one; CyclicMode='force'; CyclicEpochStepSec=0.1; ExpectedCycleLength=19; AdcDelayUs=0.50
         PhaseComp='model_ca'; UseFittedVelocity=$true; TipGateRef='peak'; TipGateBounds='-0.15,0.15'; TipLeverM=0.874} @(
-        '"phaseCompensationMode":"MODEL_CA"','"useFittedVelocityPrior":true','"tipGateReference":"peak"',
+        '"phaseCompensationMode":"MODEL_CA"','"useFittedVelocityPrior":true','"tipGateReference":"peak"','"adcDelayUs":0.5',
         '"tipGateSearchBoundsM":[-0.15,0.15]','"tipLeverM":0.874','"rcmcSearchRadiusBins":450','"expectedCycleLength":19')
     $shortName = Split-Path -Leaf $one
     $inputJson = ConvertTo-Json -InputObject @($one,$two) -Compress

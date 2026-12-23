@@ -835,36 +835,45 @@ $play = @{FromCacheDir=$lib; Session=$s; CyclicSequence=$true; PlaybackMode='seq
 
 同一会话的 `eval-md` 从会话元数据继承板端半径。固定首脉冲截窗时，MD_ZT 按逐脉冲拍频相对首脉冲的整数距离门偏移自动估计 RCMC 移位，并按该半径限幅。评估历史数据或合并独立会话时，按采集时的实际设置指定 `-RcmcRadius`。
 
-**3. 播放、采集并评估。** 确认 `AWG_TX_DONE` 再采集。示例收 45 个完整 CPI 以覆盖两个周期。方案 2 在满帧后保持 AWG 和中继运行，完成双通道归档再自动停采，验收 `lo_error=0` 后停播。中继补偿帧内 1.2 ms，解卷步长仍为 0.1 s。
+**3. 播放、采集并评估。** 确认 `AWG_TX_DONE` 后启动采集，收 45 个完整 CPI 以覆盖两个周期。中继补偿帧内 1.2 ms，解卷步长仍为 0.1 s。
+
+**方案 2 推荐用一条 `capture wait` 完成全周期 RV + ISAR 原始回波留存和停采。** 满帧后保持 AWG 播放和中继运行，先由示波器采集 CH1、CH2 原码，再由 `-AutoStop` 停止中继。此路径固定双通道，无需另跑 `uxr`。
 
 ```powershell
 .\bench\exp.ps1 awg @play
 .\bench\exp.ps1 capture start -Session $s -CyclicPlayback -EpochStepSec 0.1 -CompensateRvDelay -MaxCpiFrames 45 -NoRvError -CalibrationJson .\bench\profiles\selftest_calibration.json
-.\bench\exp.ps1 capture wait -WithUxr -CycleEcho -CycleFrames 19 -AutoStop -Session $s
+.\bench\exp.ps1 capture wait -WithUxr -CycleEcho -CycleFrames 20 -AutoStop -Session $s
+```
+
+`-CycleFrames` 设置示波器采集帧数（1–100，默认 20）。本例采 20 帧，覆盖 19 帧播放周期并多留一帧。AWG 的 `-FramesPerBatch` 和解卷的 `-ExpectedCycleLength` 均保持 19，接收器的 `-MaxCpiFrames` 仍为 45。
+
+**仅在停中继后需要补采时执行。** 若 `-AutoStop` 已停止中继，须保持 AWG 播放，单独调用 `uxr -CycleEcho` 时加 `-AllowWithoutRelay`，否则会触发 `No running relay`。该开关只跳过中继检查，不能恢复已停播的信号。
+
+```powershell
+.\bench\exp.ps1 uxr -CycleEcho -CycleFrames 20 -AllowWithoutRelay -Session $s
+```
+
+核对 `lo_error=0` 和双通道归档后再停播。
+
+```powershell
 .\bench\exp.ps1 awg -Stop -Session $s
 ```
+
+**公共硬件时延。** 下列两种模型均以实板参考值 `-AdcDelayUs 0.50`（µs）评估。MD_ZT 通过 `options.adcDelayUs` 扣除 `.2` FPGA `G2` 截窗零点与实板 RF 和 LO 到达之间的公共硬件时延，消除 `.1` 的 `step` 步进切换处的虚假多普勒阶跃。该值随硬件链路固定，首次评估或更换链路后，核对 `step` 切换前后的多普勒连续性以确认取值。使用前确认配套 MD_ZT 支持该选项。省略时沿用其默认值 0。
 
 **`rcs10`（FEKO 锥体）**　实测左侧 `0 dB` 强散射点就是球冠锥尖，右侧 `-2..-13 dB` 散射点为锥底近缘。直接在主峰左右 0.15 m 内提取锥尖，指定锥尖力臂 0.874 m。
 
 ```powershell
-.\bench\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.1 -ExpectedCycleLength 19 -PhaseComp model_ca -UseFittedVelocity -TipGateRef peak -TipGateBounds "-0.15,0.15" -TipLeverM 0.874 -Session $s
+.\bench\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.1 -ExpectedCycleLength 19 -PhaseComp model_ca -UseFittedVelocity -AdcDelayUs 0.50 -TipGateRef peak -TipGateBounds "-0.15,0.15" -TipLeverM 0.874 -Session $s
 ```
 
 **`zxt4`**　锥尖位于锥底主峰左侧 `-0.85..-0.36 m`。以下搜索门为主峰定位误差留出余量。精确标定后也可改用 `-TipGateRef prior -TipGateBounds "-0.85,-0.36"`。省略 `-TipLeverM` 时使用 MD_ZT 的默认力臂。复测前核对 `isar_tip_motion_cfg`，若实验要求固定 1.8 m，可显式传入 `-TipLeverM 1.8`。
 
 ```powershell
-.\bench\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.1 -ExpectedCycleLength 19 -PhaseComp model_ca -UseFittedVelocity -TipGateRef peak -TipGateBounds "-0.95,-0.30" -Session $s
+.\bench\exp.ps1 eval-md -CyclicMode force -CyclicEpochStepSec 0.1 -ExpectedCycleLength 19 -PhaseComp model_ca -UseFittedVelocity -AdcDelayUs 0.50 -TipGateRef peak -TipGateBounds "-0.95,-0.30" -Session $s
 ```
 
-**方案 2 · 每轮归档一个循环周期的实测回波**
-
-`-CycleFrames` 填实际播放周期帧数（1–100，默认 20），与接收器的 `-MaxCpiFrames` 独立。上面的 19 帧流程已经包含归档。若使用已确认完整的 **20 帧外部循环源**，下面两种命令任选其一。独立执行 `uxr` 时中继须仍在运行，随后另行 `capture wait -AutoStop`。20 帧采集参数不会改变 AWG 的单批容量。
-
-```powershell
-.\bench\exp.ps1 uxr -CycleEcho -CycleFrames 20 -Channels CH1,CH2 -Session $s
-# 或在收满 CPI 后自动归档并停采
-.\bench\exp.ps1 capture wait -WithUxr -CycleEcho -CycleFrames 20 -AutoStop -Session $s
-```
+**方案 2 · 双通道归档核对**
 
 - CH1 ISAR 拍频以 `RTIM` 连续采集，按 `ceil((cycleFrames+1) × 33.2)` ms 留一帧余量。窗口 ≤ 0.50 s 用 200 MSa/s，超过时用实测支持的 125 MSa/s（奈奎斯特频率 62.5 MHz，覆盖 20/45 MHz 拍频）。19 帧为 0.664 s、83 Mpts，20 帧为 0.698 s、87.25 Mpts。超过 102.5 Mpts 时采集前报 `bench:DsoMemory`。
 - CH2 RV 按帧同步触发 `SEGM`，每段 1.3 ms、200 MSa/s、260,000 点，每列一段。核对段数和 `segmentTimestampsSec` 相邻差约 33.2 ms。单帧用 `RTIM`。两路分别触发、依次读取，起始帧可能不同，离线对齐时需核对周期相位。
@@ -881,7 +890,7 @@ $play = @{FromCacheDir=$lib; Session=$s; CyclicSequence=$true; PlaybackMode='seq
 | `eval_md/` | `frame_diagnostics_*.csv`、`tip_trajectories_*.csv` | 按目标和 CPI 核对主峰、SNR、搜索门、锥尖相对幅度与峰频。诊断表另查 `rcmcShiftSource`（Mode A 自动估计应为 `model_fixed_crop`）和 `rcmcMaxAbsShiftBins`，持续触及板端半径时复核居中和限幅 |
 | `eval_md/` | `eval_md_*_isar_gallery_t*.png`、`eval_md_*_workspace.mat` | 白虚线标主峰，白圈标锥尖。MAT 保留各帧主峰左右各至多 120 bin 的单精度图和原列号 |
 
-按同一时间戳和随机后缀配套归档，保留历次评估。`sessionMeta.tipLeverM` 记录显式传入的力臂，未指定时 MAT 为 `NaN`、JSON 为 `null`。标准轮次保留绘图，`-NoPlots` 会跳过画廊及其他 PNG。
+按同一时间戳和随机后缀配套归档，保留历次评估。JSON 和 MAT 中的 `sessionMeta.adcDelayUs` 优先记录 MD_ZT 返回的时延（µs），未返回时取显式传入值，未传时为 0。`sessionMeta.tipLeverM` 记录显式传入的力臂，未指定时 MAT 为 `NaN`、JSON 为 `null`。标准轮次保留绘图，`-NoPlots` 会跳过画廊及其他 PNG。
 
 ### 单目标 19 帧一次上传，三组 H3 对照
 

@@ -29,6 +29,8 @@ function result = bench_eval_md_zt(cfg)
 %         文本标量 "robust" 或 "ols"。两者留空时均沿用 MD_ZT 默认值。
 %         tipGateRangeOffsetM 默认 0 m。loOffsetUs（或 LoOffsetUs）为可选本振
 %         偏移 (µs)，默认 []，由评估器读取 frame_manifest.jsonl。
+%         adcDelayUs 为 .2 FPGA G2 截窗零点至实板 RF/LO 到达的公共时延
+%         (µs)，须为有限实标量。省略或留空时不传，沿用 MD_ZT 默认值 0。
 %         rcmcSearchRadiusBins 为可选板端半径 (bin)。hrrpFrameIds
 %         和 frameEpochsSec 为按 CPI 升序的可选线缆帧号和 ISAR 历元 (s)。
 %         noPlots 默认 false，evalFcn 默认为 @md_zt_eval_measured_session。
@@ -38,6 +40,8 @@ function result = bench_eval_md_zt(cfg)
 %            jsonPath、pngPaths，有轨迹时含 tipCsvPath，可含 cyclicInfo。
 %            sessionMeta 和 identificationDetails 记录实际采用的参数与逐目标模型比较。
 %            sessionMeta.tipLeverM 记录显式指定的力臂 (m)，未指定时为 NaN。
+%            sessionMeta.adcDelayUs 优先记录评估器返回的时延 (µs)，
+%            缺失时取传入值，未传时为 0。
 %            diagnosticsCsvPath、isarGalleryPngPaths、workspaceMatPath 分别指向
 %            逐帧表、各目标画廊及含单精度局部幅度图的 MAT 文件。
 %            多会话另含 mergedSessions、batchFrameSelection、mergedFrameCount
@@ -114,6 +118,10 @@ opts = struct('targetIds',ids,'cyclicMode',mode,'cyclicStrategy',strategy, ...
     'cyclicEpochStepSec',cfg.cyclicEpochStepSec,'expectedCycleLength',cfg.expectedCycleLength, ...
     'tipGateSearchBoundsM',cfg.tipGateSearchBoundsM,'loOffsetUs',cfg.loOffsetUs, ...
     'tipGateRangeOffsetM',cfg.tipGateRangeOffsetM,'enablePlot',~cfg.noPlots,'figureVisible','off');
+if isfield(cfg,'adcDelayUs') && ~isempty(cfg.adcDelayUs)
+    validateattributes(cfg.adcDelayUs,{'numeric'},{'scalar','real','finite'});
+    opts.adcDelayUs = double(cfg.adcDelayUs);
+end
 if isfield(cfg,'phaseCompensationMode') && ~isempty(cfg.phaseCompensationMode)
     mustBeTextScalar(cfg.phaseCompensationMode);
     phase = upper(string(cfg.phaseCompensationMode));
@@ -250,6 +258,7 @@ result.sessionMeta = struct('wireIdOffset',field_or(session,'wireIdOffset',NaN),
     'phaseCompensationMode',field_or(session,'phaseCompensationMode',field_or(opts,'phaseCompensationMode',"MODEL_CA")), ...
     'tipGateReference',field_or(session,'tipGateReference',field_or(opts,'tipGateReference',"prior")), ...
     'tipLeverM',tipLeverM, ...
+    'adcDelayUs',field_or(session,'adcDelayUs',field_or(opts,'adcDelayUs',0)), ...
     'useFittedVelocityPrior',field_or(session,'useFittedVelocityPrior',field_or(opts,'useFittedVelocityPrior',false)));
 tracks = field_or(evaluation,'perTarget',struct([]));
 [diagnostics,archive,result.identificationDetails] = collect_targets( ...
