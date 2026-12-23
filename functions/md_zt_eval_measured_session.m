@@ -45,6 +45,10 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     在 peak 模式下正向指向高 bin，负向指向低 bin。
 %     tipGateRangeOffsetM 为加到距离窗两端的物理偏心 (m)，正值向远距，默认 0。
 %     slowTimeZeroPaddingFactor 默认 8。idCfg 可覆盖识别参数。
+%     dopplerCarrierHz 为识别用等效多普勒载频 (Hz，有限正实标量)，默认 []，
+%     沿用波形中心频率对应的波长。G6 跟踪锥尖时可设为 12e9，仅调整识别波长。
+%     可单独指定 idCfg.lambdaM (m)。两项均非空时保留显式波长，若与载频换算
+%     波长的相对差异超过 1e-9 则报错。
 %     enablePlot、includeVarianceImage 默认 false。无计划时，isarDelaySec 默认取
 %     RV 时长，rvRefOffsetSec 默认 0；仅 CSV 时可用显式历元恢复压缩播放的物理时间。
 % 输出参数：
@@ -57,6 +61,8 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     rangeFitRmsM 为全点残差 RMS (m)，perTarget.rangeFitInlierCount 为有效点数。
 %     两点用速度斜率，单点按匀速成像并标注来源。
 %     sessionInfo.adcDelayUs 为公共延时 (µs，double 标量)，不计入帧元数据的 tauRefSec。
+%     sessionInfo.dopplerCarrierHz (Hz) 和 dopplerLambdaM (m) 为识别实际使用的
+%     等效载频与波长，均为 double 标量。
 %     sessionInfo.hrrpFrames(k).slotMetadata 按描述符列出清单来源、实际相位来源、
 %     两种模式、逐脉冲起点 (cell，每项 Na×1 s 或 []) 和另加的 tauRefSec (s)。
 %     burst 仅归档，自动模式沿用标量。loError 为真时禁用清单步进表。
@@ -123,8 +129,23 @@ validateattributes(p.slowTimeZeroPaddingFactor,{'numeric'},{'scalar','integer','
 validateattributes(half,{'numeric'},{'scalar','integer','nonnegative','finite'});
 validateattributes(gateM,{'numeric'},{'scalar','real','nonnegative','finite'});
 validateattributes(bias,{'numeric'},{'vector','real','finite','nonempty'});
-idCfg = isar_tip_motion_cfg(opt(options,'idCfg',struct()));
-idCfg.lambdaM = opt(opt(options,'idCfg',struct()),'lambdaM',w.lambda);
+idOverrides = opt(options,'idCfg',struct());
+dopplerCarrierHz = opt(options,'dopplerCarrierHz',[]);
+lambdaFromCarrier = w.lambda;
+if ~isempty(dopplerCarrierHz)
+    validateattributes(dopplerCarrierHz,{'numeric'},{'scalar','real','finite','positive'}, ...
+        mfilename,'options.dopplerCarrierHz');
+    lambdaFromCarrier = w.propagationSpeed / double(dopplerCarrierHz);
+end
+lambdaM = opt(idOverrides,'lambdaM',lambdaFromCarrier);
+validateattributes(lambdaM,{'numeric'},{'scalar','real','finite','positive'},mfilename,'options.idCfg.lambdaM');
+idOverrides.lambdaM = double(lambdaM);
+if ~isempty(dopplerCarrierHz) && abs(idOverrides.lambdaM-lambdaFromCarrier) > 1e-9*lambdaFromCarrier
+    error('MD_ZT:DopplerCarrierConflict', ...
+        'options.idCfg.lambdaM (%.12g m) 与 options.dopplerCarrierHz 换算的波长 (%.12g m) 相对差异超过 1e-9。', ...
+        idOverrides.lambdaM,lambdaFromCarrier);
+end
+idCfg = isar_tip_motion_cfg(idOverrides);
 idCfg.prfHz = 1/w.Ta;
 idCfg.dwellSec = w.Na*w.Ta;
 nf = w.Na*p.slowTimeZeroPaddingFactor;
@@ -189,6 +210,8 @@ end
 info.hrrpFrames = frames;
 info.processingSettings = p;
 info.waveform = w;
+info.dopplerCarrierHz = w.propagationSpeed / idCfg.lambdaM;
+info.dopplerLambdaM = idCfg.lambdaM;
 info.dopplerHz = fd;
 result = struct('summaryTable',struct2table(rows(:)), 'perTarget',perTarget, ...
     'sessionInfo',info,'figureHandles',gobjects(0));

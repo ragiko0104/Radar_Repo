@@ -7,6 +7,7 @@ function test_md_zt_measured_session()
 %   同时检查双帧短会话、两个接收器的归档格式及 AWG 计划的 Python 字段。
 %   另用带有已知门内谱线的定点 HRRP 检查整数步进本振、距离门与识别的联合闭环。
 %   用缺失 G6 位移的模式 A 会话验证自动估计、搜索限幅和含离群点的距离拟合。
+%   对同一条进动叠加摆动轨迹验证等效多普勒载频对识别角度的影响。
 %   验证循环移位、多周期择优和自定义负速度目标的 RV 与成像分流。全程使用临时目录。
 % 输入参数：
 %   无。无需 FPGA、仪器或已有采集文件。
@@ -425,6 +426,7 @@ assert(all(meta.loSource=="manifest_step2x10" & meta.cropWindowMode=="FIXED_FIRS
 errHz = sqrt(mean((tr.tracksHz-tipHz).^2));
 assert(all(meta.tipGateHit & meta.tipRangeBin==meta.basePeakBin+35) && ...
     isequal(tr.velocityMps,noisy) && errHz<0.1 && tr.identification.model=="H3");
+check_doppler_carrier(data,opts,clean);
 
 % 用同一小段的显式位移作逐幅对照。即使半径为零，也不得改写显式值。
 short = struct('hrrpFrames',data.hrrpFrames(1:5));
@@ -474,6 +476,62 @@ assert(ols.sessionInfo.rangeFitMethod=="ols" && abs(ols.perTarget.aHat-expected)
 fprintf('Mode A G6 max %d bins, RMS %.4g Hz, outliers RMS %.4g Hz, accel errors %.4g / %.4g m/s^2 (robust / OLS)\n', ...
     max(maxShift),errHz,robustHz,abs(tr.aHat-a),abs(expected-a));
 check_range_fit_guards(data.hrrpFrames(1));
+end
+
+function check_doppler_carrier(data,opts,baseline)
+%CHECK_DOPPLER_CARRIER 验证等效载频只改变识别波长和角度尺度。
+% 功能说明：复用模式 A 的 H3 会话，对照默认波长、显式波长和 12 GHz 载频。
+% 输入参数：data、opts、baseline 为标量结构，分别为内存帧、评估选项和默认结果。
+% 输出参数：无，元数据、识别尺度或异常处理不符时断言失败。
+info = baseline.sessionInfo;
+w = info.waveform;
+assert(w.fc==15e9 && info.dopplerCarrierHz==w.fc && info.dopplerLambdaM==w.lambda);
+assert(isa(info.dopplerCarrierHz,'double') && isa(info.dopplerLambdaM,'double'));
+legacyOpts = opts;
+legacyOpts.dopplerCarrierHz = [];
+legacyOpts.idCfg.lambdaM = w.lambda;
+legacy = md_zt_eval_measured_session(data,legacyOpts);
+assert(isequaln(legacy.summaryTable,baseline.summaryTable) && isequaln(legacy.perTarget,baseline.perTarget));
+
+opts.dopplerCarrierHz = 12e9;
+adjusted = md_zt_eval_measured_session(data,opts);
+lambdaM = w.propagationSpeed / 12e9;
+assert(adjusted.sessionInfo.dopplerCarrierHz==12e9 && adjusted.sessionInfo.dopplerLambdaM==lambdaM);
+assert(isequal(adjusted.sessionInfo.waveform,w) && ...
+    isequal(adjusted.perTarget.tracksHz,baseline.perTarget.tracksHz));
+a = baseline.summaryTable;
+b = adjusted.summaryTable;
+assert(a.selectedMode=="H3" && b.selectedMode==a.selectedMode && a.alphaDeg>0 && a.swingAmpDeg>0);
+% 非线性运动模型下角度仅近似按波长比变化，允许拟合频率有微小偏移。
+ratios = [b.alphaDeg/a.alphaDeg,b.swingAmpDeg/a.swingAmpDeg];
+assert(all(abs(ratios-15/12)<0.02) && max(abs([b.fpHz-a.fpHz,b.fwHz-a.fwHz]))<0.01, ...
+    '载频修正后角度比为 %.5f、%.5f，频率变化为 %.5g、%.5g Hz。', ...
+    ratios(1),ratios(2),b.fpHz-a.fpHz,b.fwHz-a.fwHz);
+
+% 单帧也应记录实际波长。容差内保留显式波长，超出容差必须拒绝。
+short.hrrpFrames = data.hrrpFrames(1);
+legacyOpts.idCfg.lambdaM = lambdaM;
+manual = md_zt_eval_measured_session(short,legacyOpts);
+assert(manual.sessionInfo.dopplerCarrierHz==12e9 && manual.sessionInfo.dopplerLambdaM==lambdaM);
+opts.idCfg.lambdaM = lambdaM*(1+5e-10);
+matched = md_zt_eval_measured_session(short,opts);
+assert(matched.sessionInfo.dopplerLambdaM==opts.idCfg.lambdaM && ...
+    matched.sessionInfo.dopplerCarrierHz==w.propagationSpeed/opts.idCfg.lambdaM);
+opts.idCfg.lambdaM = lambdaM*(1+2e-9);
+try
+    md_zt_eval_measured_session(short,opts);
+    error('Test:MissingError','应拒绝冲突的多普勒载频与波长。');
+catch ex
+    if ~strcmp(ex.identifier,'MD_ZT:DopplerCarrierConflict'), rethrow(ex); end
+end
+for invalid = {0,-1,NaN,Inf,[12e9,15e9],12e9+1i,"12e9"}
+    try
+        md_zt_eval_measured_session(short,struct('dopplerCarrierHz',invalid{1}));
+        error('Test:MissingError','应拒绝非法的多普勒载频。');
+    catch ex
+        if ~contains(ex.message,'dopplerCarrierHz'), rethrow(ex); end
+    end
+end
 end
 
 function check_adc_delay(board)
