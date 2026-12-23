@@ -63,6 +63,7 @@ param(
     [ValidateRange(0L,4294967295L)][long]$FirstFrameId = 0,
     [double]$MaxBatchSamples = 2e9,
     [string]$TargetIds = 'auto', [string]$TipGateBounds = '-0.85,-0.36', [double]$TipGateOffset = 0,
+    [ValidateSet('prior','peak')][string]$TipGateRef, [switch]$UseFittedVelocity,
     [ValidateNotNullOrEmpty()][string]$HrrpFrameIds,
     [ValidateSet('single_zxt4','single_rcs10','multiframe','selftest_count','selftest_dds','selftest_hrrp')][string]$Preset,
     [ValidateNotNullOrEmpty()][string]$CalibrationJson,
@@ -71,7 +72,7 @@ param(
     [switch]$ColdBoot, [switch]$SkipAwg, [switch]$WithIla, [switch]$WithUxr, [switch]$AutoStop, [switch]$NoEval,
     [ValidateRange(1,2147483647)][int]$WaitTimeoutSec = 180, [switch]$Yes,
     [ValidatePattern('^(last|[1-9][0-9]*)$')][string]$BinIndex = 'last',
-    [string]$BinFile, [ValidateSet('auto','model_ca')][string]$PhaseComp = 'auto', [switch]$NoPlots
+    [string]$BinFile, [ValidateSet('auto','model_ca','variance_unit','dominant')][string]$PhaseComp = 'auto', [switch]$NoPlots
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -202,6 +203,8 @@ rcs10 请另选目录。微动模式为 spin、coneSpin、swingSpin 或 coneSwin
 @eval-md MD_ZT 多历元评估，默认从计划匹配时间，-Epochs 可指定各 CPI 的 ISAR 时刻。
 默认 -TargetIds auto 按实测目标评估。可用 -TargetsJson 路径覆盖归档真值。
 -TipGateBounds "[]" 关闭距离门。-LoOffsetUs 显式传入本振偏移，默认使用帧清单。
+-PhaseComp model_ca|variance_unit|dominant、-TipGateRef prior|peak，首项为默认值。
+-UseFittedVelocity 仅在 model_ca 且距离二次拟合可用时启用拟合速度先验。
 -TrackGateM 设置航迹关联距离门（非负，默认 500 m），单会话和多会话均可用。
 .\exp.ps1 eval-md -Session .\batch01 -Epochs "0:0.2:2" -TrackGateM 1000
 -Sessions 按输入顺序合并独立会话，接受绝对路径或 -SessionRoot 下的短名。-Session 可指定新的输出目录。
@@ -1015,7 +1018,7 @@ $allowed = @{
     awg='Waveform Background TargetsJson PlaybackMode'
     'awg-cache start'='LibraryDir TargetModel MicroMotionMode TargetsJson TargetIndices Epochs MaxThreads Foreground CompactZeroRuns SpinHz PrecessionHz PrecessionAngleDeg SwingHz SwingMinDeg SwingMaxDeg'
     'awg-cache status'='LibraryDir'; 'awg-cache stop'='LibraryDir'; 'awg-cache logs'='LibraryDir Tail Follow Stream'
-    'eval-md'='Sessions BatchFrameSelection TrackGateM EpochStepSec TargetIds TipGateBounds TipGateOffset HrrpFrameIds Epochs RcmcRadius LoOffsetUs NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
+    'eval-md'='Sessions BatchFrameSelection TrackGateM EpochStepSec TargetIds TipGateBounds TipGateOffset PhaseComp TipGateRef UseFittedVelocity HrrpFrameIds Epochs RcmcRadius LoOffsetUs NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
     'run-preset'="Preset Tag ColdBoot SkipAwg NoEval RcmcRadius DelayUs WaitTimeoutSec Yes TargetIndices $receiverOptions $liveOptions"
 }
 $supportsEpochSec = $Command -eq 'awg' -and $Waveform -in 'zxt4','rcs10'
@@ -1081,6 +1084,11 @@ $valid = ('Command SubCommand Profile SessionRoot Session Mode DryRun Verbose De
 if ($Command -eq 'awg-cache') { $valid = $valid | Where-Object { $_ -notin 'Session','Mode' } }
 foreach ($option in $PSBoundParameters.Keys) {
     if ($option -notin $valid) { throw "Invalid option -$option for $key" }
+}
+# PhaseComp is shared with eval-single, where auto remains the default.
+if ($PSBoundParameters.ContainsKey('PhaseComp')) {
+    if ($key -eq 'eval-md' -and $PhaseComp -eq 'auto') { throw 'eval-md -PhaseComp requires model_ca, variance_unit or dominant' }
+    if ($key -eq 'eval-single' -and $PhaseComp -notin 'auto','model_ca') { throw 'eval-single -PhaseComp requires auto or model_ca' }
 }
 if ($Image -and $Target -eq 'count') { throw '-Image is only valid for hrrp (-Target hrrp or all)' }
 $scaleInputs = @{}
@@ -1457,6 +1465,9 @@ switch ($Command) {
             if (($options.targetIds | Measure-Object -Maximum).Maximum -gt 9) { throw 'TargetIds must be auto or 0..9' }
         }
         if ($PSBoundParameters.ContainsKey('LoOffsetUs')) { $options.loOffsetUs = $LoOffsetUs }
+        if ($PSBoundParameters.ContainsKey('PhaseComp')) { $options.phaseCompensationMode = $PhaseComp.ToUpperInvariant() }
+        if ($PSBoundParameters.ContainsKey('TipGateRef')) { $options.tipGateReference = $TipGateRef.ToLowerInvariant() }
+        if ($UseFittedVelocity) { $options.useFittedVelocityPrior = $true }
         if ($CyclicEpochStepSec) { $options.cyclicEpochStepSec = $CyclicEpochStepSec }
         if ($ExpectedCycleLength) { $options.expectedCycleLength = $ExpectedCycleLength }
         if ($HrrpFrameIds) { $options.hrrpFrameIds = @(ConvertTo-BenchIds $HrrpFrameIds HrrpFrameIds) }

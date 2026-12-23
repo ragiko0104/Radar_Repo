@@ -1081,7 +1081,7 @@ try {
         '-Stop','-CyclicSequence','-OverlapFrames','-PlaybackMode','8589934592')
     Assert-Preview help capture @{} @('-CompensateRvDelay','0.0012')
     Assert-Preview help eval-md @{} @('-TipGateBounds','-HrrpFrameIds','-Sessions','-BatchFrameSelection cyclic',
-        'awg_cyclic_batch.json','-TrackGateM')
+        'awg_cyclic_batch.json','-TrackGateM','-PhaseComp','-TipGateRef','-UseFittedVelocity')
     Assert-Preview help init @{} @('-TargetIndices','-TargetsJson','targets_truth.json')
     Assert-Preview help rv-error @{} @('-RvCsv','-RangeOffsetM','-LoOffsetUs','-JsonOut','-RvMatchGateM')
     $calibrationExample = '-CalibrationJson .\bench\profiles\selftest_calibration.json'
@@ -1164,7 +1164,14 @@ try {
         '"hrrpFrameIds":[10,11,12]','"frameEpochsSec":[0,0.2,0.4]')
     Assert-Preview eval-md '' @{TargetIds='3'; HrrpFrameIds='0'} @('"targetIds":[3]','"hrrpFrameIds":[0]')
     Assert-Preview eval-md '' @{} @('"targetIds":"auto"','"cyclicMode":"off"','"cyclicStrategy":"best_cycle"') @(
-        '"loOffsetUs"','"associationGateM"','"sessionDirs"','"batchFrameSelection"','"epochStepSec"')
+        '"loOffsetUs"','"associationGateM"','"sessionDirs"','"batchFrameSelection"','"epochStepSec"',
+        '"phaseCompensationMode"','"tipGateReference"','"useFittedVelocityPrior"')
+    Assert-Preview eval-md '' @{PhaseComp='dominant'; TipGateRef='peak'; UseFittedVelocity=$true; TipGateBounds='0.27,0.85'} @(
+        '"phaseCompensationMode":"DOMINANT"','"tipGateReference":"peak"','"useFittedVelocityPrior":true','"tipGateSearchBoundsM":[0.27,0.85]')
+    Assert-Preview eval-md '' @{PhaseComp='Variance_Unit'; TipGateRef='PRIOR'; UseFittedVelocity=$false} @(
+        '"phaseCompensationMode":"VARIANCE_UNIT"','"tipGateReference":"prior"') @('"useFittedVelocityPrior"')
+    Assert-Preview eval-md '' @{PhaseComp='model_ca'} @('"phaseCompensationMode":"MODEL_CA"') @('"tipGateReference"')
+    Assert-Preview eval-single '' @{PhaseComp='auto'} @('"phaseComp":"auto"')
     Assert-Preview eval-md '' @{TrackGateM=0} @('"associationGateM":0') @('"sessionDirs"')
     Assert-Preview eval-md '' @{LoOffsetUs=0; TipGateBounds='[]'} @('"loOffsetUs":0','"tipGateSearchBoundsM":[]')
     Assert-Preview eval-md '' @{TargetIds='auto'; CyclicMode='auto'; CyclicEpochStepSec=0.15
@@ -1209,6 +1216,10 @@ try {
     }
     Assert-Rejected { & $cli run-preset -Preset multiframe -CyclicPlayback -MaxCpiFrames 0 -DryRun } 'MaxCpiFrames'
     Assert-Rejected { & $cli eval-md -CyclicEpochStepSec -1 -DryRun } 'CyclicEpochStepSec'
+    Assert-Rejected { & $cli eval-md -PhaseComp invalid -DryRun } 'PhaseComp'
+    Assert-Rejected { & $cli eval-md -PhaseComp auto -DryRun } 'PhaseComp'
+    Assert-Rejected { & $cli eval-md -TipGateRef invalid -DryRun } 'TipGateRef'
+    Assert-Rejected { & $cli eval-single -PhaseComp dominant -DryRun } 'PhaseComp'
     foreach ($gate in -1,[double]::NaN,[double]::PositiveInfinity,[double]::NegativeInfinity) {
         Assert-Rejected { & $cli eval-md -TrackGateM $gate -DryRun } 'TrackGateM'
     }

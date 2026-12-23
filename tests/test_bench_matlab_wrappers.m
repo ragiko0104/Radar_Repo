@@ -239,12 +239,130 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyEqual(saved.summary(1).selectedMode,'H2');
             second = bench_eval_md_zt(struct('sessionDir',tc.folder,'evalFcn',@mock_md));
             tc.verifyEqual(second.options.loOffsetUs,[]);
+            tc.verifyFalse(any(isfield(second.options, ...
+                {'phaseCompensationMode','tipGateReference','useFittedVelocityPrior'})));
+            tc.verifyEqual(second.sessionMeta.phaseCompensationMode,"MODEL_CA");
+            tc.verifyEqual(second.sessionMeta.tipGateReference,"prior");
+            tc.verifyFalse(second.sessionMeta.useFittedVelocityPrior);
+            tc.verifyEqual([second.identificationDetails.targetIndex],[0 3]);
+            tc.verifyTrue(isfile(second.diagnosticsCsvPath) && isfile(second.workspaceMatPath));
+            tc.verifyEmpty(second.isarGalleryPngPaths);
             tc.verifyNotEqual(first.jsonPath,second.jsonPath);
             tc.verifyNotEqual(first.csvPath,second.csvPath);
             tc.verifyEqual(fileread(first.jsonPath),original);
             tc.verifyEqual(numel(dir(fullfile(tc.folder,'eval_md','eval_md_*.csv'))),2);
             cfg.hrrpFrameIds = 41:48;
             tc.verifyError(@() bench_eval_md_zt(cfg),'bench:FrameCount');
+        end
+
+        function test_md_measured_archive(tc)
+            %TEST_MD_MEASURED_ARCHIVE 检查实板评估选项及可复现产物。
+            % 功能说明：比对模型参数、诊断列、图像和边界裁剪，验证禁图仍保存工作区。
+            % 输入参数：tc 为测试实例。
+            % 输出参数：无，产物仅写入临时会话。
+            cfg = struct('sessionDir',tc.folder,'evalFcn',@mock_md_measured, ...
+                'phaseCompensationMode','DOMINANT','tipGateReference','peak', ...
+                'useFittedVelocityPrior',true,'tipGateSearchBoundsM',[0.27 0.85]);
+            before = findall(groot,'Type','figure','Visible','off');
+            out = bench_eval_md_zt(cfg);
+            tc.verifyEqual(findall(groot,'Type','figure','Visible','off'),before);
+            [evalDir,stem] = fileparts(out.jsonPath);
+            stamp = extractAfter(stem,"eval_md_");
+            tc.verifyEqual(evalDir,fullfile(string(tc.folder),"eval_md"));
+            tc.verifyEqual(out.diagnosticsCsvPath,fullfile(evalDir,"frame_diagnostics_"+stamp+".csv"));
+            tc.verifyEqual(out.workspaceMatPath,fullfile(evalDir,stem+"_workspace.mat"));
+            tc.verifyEqual(out.isarGalleryPngPaths,fullfile(evalDir,stem+"_isar_gallery_t4.png"));
+            tc.assertTrue(all(isfile([out.csvPath,out.tipCsvPath,out.pngPaths,out.diagnosticsCsvPath, ...
+                out.isarGalleryPngPaths,out.workspaceMatPath])));
+            png = imfinfo(out.isarGalleryPngPaths);
+            tc.verifyEqual(png.Format,'png');
+            tc.verifyGreaterThan(png.Width,png.Height);
+
+            saved = jsondecode(fileread(out.jsonPath));
+            tc.verifyEqual(string(saved.diagnosticsCsvPath),out.diagnosticsCsvPath);
+            tc.verifyEqual(string(saved.isarGalleryPngPaths),out.isarGalleryPngPaths);
+            tc.verifyEqual(string(saved.workspaceMatPath),out.workspaceMatPath);
+            tc.verifyEqual(saved.sessionMeta.wireIdOffset,-2);
+            tc.verifyEqual(saved.sessionMeta.wireIdAlignmentSource,'manifest');
+            tc.verifyEqual(saved.sessionMeta.phaseCompensationMode,'DOMINANT');
+            tc.verifyEqual(saved.sessionMeta.tipGateReference,'peak');
+            tc.verifyTrue(saved.sessionMeta.useFittedVelocityPrior);
+            detail = saved.identificationDetails;
+            tc.verifyEqual(detail.targetIndex,4);
+            tc.verifyEqual(detail.selectedMode,'H3');
+            tc.verifyEqual(detail.ladder.Fjoint,42);
+            tc.verifyEqual(detail.ladder.Fprecession,10);
+            tc.verifyFalse(detail.ladder.unresolvedSwing);
+            tc.assertNumElements(detail.candidateFits,4);
+            for k = 1:4
+                fit = detail.candidateFits(k);
+                tc.verifyEqual(string(fit.model),"H"+(k-1));
+                tc.verifyEqual([fit.rss,fit.rmsHz,fit.bic],[10-k,5-k,20-k]);
+                tc.verifyEqual(fit.theta(:).',k+(1:8));
+                tc.verifyFalse(isfield(fit,'residual'));
+            end
+
+            d = readtable(out.diagnosticsCsvPath,'TextType','string');
+            tc.verifyEqual(d.Properties.VariableNames,{'targetIndex','cpi','epochSec','rangeM', ...
+                'velocityMps','basePeakBin','hrrpSnrDb','tipGateStartBin','tipGateEndBin', ...
+                'tipRangeBin','tipPeakHz','tipRelDb','fittedAccelMps2','status'});
+            expected = mock_md_measured(tc.folder,out.options);
+            t = expected.perTarget;
+            m = t.frameMetadata;
+            tc.verifyEqual(d{:,1:13},[4*ones(9,1),t.cpi,t.tFrames,t.rangeM,t.velocityMps, ...
+                m.basePeakBin,m.hrrpSnrDb,m.tipGateSearchBins,t.tipRangeBin,t.tracksHz, ...
+                m.tipRelDb,-12*ones(9,1)],'AbsTol',1e-10);
+            tc.verifyTrue(all(d.status=="OK"));
+
+            ws = load(out.workspaceMatPath);
+            tc.verifyEqual(ws.options,out.options);
+            tc.verifyEqual(ws.summary,out.summary);
+            tc.verifyEqual(ws.sessionMeta,out.sessionMeta);
+            tc.verifyEqual(ws.identificationDetails,out.identificationDetails);
+            tc.verifyEmpty(ws.cyclicInfo);
+            a = ws.perTargetArchive;
+            tc.verifyFalse(any(isfield(a,{'isarImages','varianceIsarImages'})));
+            for name = ["targetIndex","tFrames","cpi","rangeM","velocityMps","tracksHz", ...
+                    "tipRangeBin","frameMetadata","fitRecord","identification"]
+                tc.verifyEqual(a.(name),t.(name));
+            end
+            tc.verifyEqual(a.dopplerHz,expected.sessionInfo.dopplerHz);
+            tc.verifyEqual([a.basePeakBin,a.hrrpSnrDb,a.tipRelDb],[m.basePeakBin,m.hrrpSnrDb,m.tipRelDb]);
+            tc.verifyEqual(a.cropBinRanges([1 2 end],:),[1 122;30 270;190 320]);
+            for k = 1:9
+                bins = a.cropBinRanges(k,1):a.cropBinRanges(k,2);
+                tc.verifyEqual(a.isarCrops{k},single(t.isarImages{k}(:,bins)));
+            end
+            cfg.noPlots = true;
+            silent = bench_eval_md_zt(cfg);
+            tc.verifyEmpty(silent.pngPaths);
+            tc.verifyEmpty(silent.isarGalleryPngPaths);
+            tc.verifyNumElements(dir(fullfile(evalDir,'eval_md_*_isar_gallery_t*.png')),1);
+            tc.verifyNotEqual(silent.workspaceMatPath,out.workspaceMatPath);
+            copy = load(silent.workspaceMatPath,'perTargetArchive');
+            tc.verifyEqual(copy.perTargetArchive.isarCrops,a.isarCrops);
+        end
+
+        function test_md_partial_diagnostics(tc)
+            %TEST_MD_PARTIAL_DIAGNOSTICS 检查旧版评估器缺失字段的兼容性。
+            % 功能说明：在两个目标间复用 CPI，验证缺失的元数据行不引起错位。
+            % 输入参数：tc 为测试实例。
+            % 输出参数：无，检查逐帧表和工作区。
+            cfg = struct('sessionDir',tc.folder,'evalFcn',@mock_md_partial,'noPlots',true, ...
+                'phaseCompensationMode',"",'tipGateReference',[],'useFittedVelocityPrior',false);
+            out = bench_eval_md_zt(cfg);
+            d = readtable(out.diagnosticsCsvPath);
+            tc.verifyEqual(d.cpi,[31;33;31;33]);
+            tc.verifyEqual(d.targetIndex,[0;0;3;3]);
+            tc.verifyTrue(all(ismissing(d(1:3,{'basePeakBin','tipRelDb','hrrpSnrDb', ...
+                'tipGateStartBin','tipGateEndBin'})),'all'));
+            tc.verifyEqual([d.basePeakBin(4),d.tipGateStartBin(4),d.tipGateEndBin(4)],[80 82 90]);
+            tc.verifyEqual(out.identificationDetails(1).ladder.Fjoint,12);
+            tc.verifyEmpty(out.identificationDetails(1).candidateFits);
+            ws = load(out.workspaceMatPath);
+            tc.verifyTrue(all(cellfun(@isempty,ws.perTargetArchive(1).isarCrops)));
+            tc.verifyTrue(all(isnan(ws.perTargetArchive(1).cropBinRanges),'all'));
+            tc.verifyEqual(ws.perTargetArchive(2).tipRangeBin,[NaN;85]);
         end
 
         function test_md_full_search_and_lo_offset(tc)
@@ -272,6 +390,8 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             saved = jsondecode(fileread(out.jsonPath));
             tc.verifyEqual(saved.cyclicInfo.numCompleteCycles,2);
             tc.verifyEqual(saved.cyclicInfo.excludedWrapCpis,[51;62]);
+            ws = load(out.workspaceMatPath,'cyclicInfo');
+            tc.verifyEqual(ws.cyclicInfo,out.cyclicInfo);
             tc.verifyEmpty(saved.options.targetIds);
             tc.verifyEqual(saved.options.cyclicMode,'force');
             tc.verifyEqual([saved.targets.R0_m],[1000 2000]);
@@ -628,6 +748,65 @@ else
 end
 output.summaryTable = table([0;3],[9;8],[-12;3],[0.02;0.04],["H2";""], ...
     'VariableNames',{'targetIndex','numFrames','fittedAccelMps2','rangeFitRmsM','selectedMode'});
+end
+
+function output = mock_md_measured(folder,opts)
+%MOCK_MD_MEASURED 模拟包含实测元数据和四个候选模型的 MD_ZT 输出。
+% 功能说明：检查选项透传，用不同峰位覆盖居中和左右边界的距离窗。
+% 输入参数：folder 为会话目录，opts 为评估选项标量结构。
+% 输出参数：output 为含九帧幅度图及多普勒轴 (Hz) 的标量结构。
+assert(isfolder(folder) && opts.phaseCompensationMode=="DOMINANT" && opts.tipGateReference=="peak");
+assert(isequal(opts.useFittedVelocityPrior,true) && isequal(opts.tipGateSearchBoundsM,[0.27 0.85]));
+output.sessionInfo = struct('wireIdOffset',-2,'wireIdAlignmentSource',"manifest", ...
+    'phaseCompensationMode',opts.phaseCompensationMode,'tipGateReference',opts.tipGateReference, ...
+    'useFittedVelocityPrior',opts.useFittedVelocityPrior,'dopplerHz',(-16:15).'*25);
+output.summaryTable = table(4,9,-12,0.01,"H3",'VariableNames', ...
+    {'targetIndex','numFrames','fittedAccelMps2','rangeFitRmsM','selectedMode'});
+cpi = (31:39).';
+basePeakBin = [2;150;151;152;153;154;155;156;310];
+tipRangeBin = basePeakBin+4;
+tipGateSearchBins = basePeakBin+[2 6];
+tipGateIntegrationBins = basePeakBin+[3 5];
+tipGateHit = true(9,1);
+hrrpSnrDb = cpi+1;
+tipRelDb = -cpi/4;
+t = struct('targetIndex',4,'tFrames',(0:8).'/10,'cpi',cpi,'rangeM',50000+cpi, ...
+    'velocityMps',3500-cpi,'tracksHz',(-4:4).'*25,'tipRangeBin',tipRangeBin,'aHat',-12,'status',"OK");
+t.frameMetadata = table(cpi,basePeakBin,hrrpSnrDb,tipRelDb,tipRangeBin, ...
+    tipGateSearchBins,tipGateIntegrationBins,tipGateHit);
+t.fitRecord = table(t.tFrames,t.rangeM,t.velocityMps,'VariableNames',{'epochSec','rangeM','velocityMps'});
+t.identification.ladder = struct('Fjoint',42,'Fprecession',10,'unresolvedSwing',false);
+for k = 1:4
+    t.identification.fits{k} = struct('model',"H"+(k-1),'rss',10-k,'rmsHz',5-k, ...
+        'bic',20-k,'theta',k+(1:8),'residual',zeros(9,1));
+end
+for k = 1:9
+    img = zeros(32,320);
+    img(17,basePeakBin(k)) = 1;
+    img(12+k,tipRangeBin(k)) = 10^(tipRelDb(k)/20);
+    t.isarImages{k,1} = img;
+end
+output.perTarget = t;
+end
+
+function output = mock_md_partial(folder,opts)
+%MOCK_MD_PARTIAL 模拟缺少图像、元数据和候选拟合的旧评估器。
+% 功能说明：检查空文本选项省略，显式 false 保留。
+% 输入参数：folder 为会话目录，opts 为评估选项标量结构。
+% 输出参数：output 为含两个目标、各两帧轨迹和部分检验字段的标量结构。
+assert(isfolder(folder) && ~any(isfield(opts,{'phaseCompensationMode','tipGateReference'})));
+assert(isequal(opts.useFittedVelocityPrior,false));
+output.summaryTable = table([0;3],[2;2],[0;0],[NaN;NaN],["";""],'VariableNames', ...
+    {'targetIndex','numFrames','fittedAccelMps2','rangeFitRmsM','selectedMode'});
+output.perTarget = struct('targetIndex',0,'cpi',[31;33],'tFrames',[0;0.2], ...
+    'tracksHz',[1;2],'tipRangeBin',[20;21],'status',"INSUFFICIENT_FRAMES");
+output.perTarget.identification.ladder.Fjoint = 12;
+output.perTarget(2) = output.perTarget(1);
+output.perTarget(2).targetIndex = 3;
+output.perTarget(2).tipRangeBin = [];
+output.perTarget(2).identification = [];
+output.perTarget(2).frameMetadata = table(33,80,85,[82 90], ...
+    'VariableNames',{'cpi','basePeakBin','tipRangeBin','tipGateSearchBins'});
 end
 
 function [prepare,history,client] = mock_board(mode,fault)

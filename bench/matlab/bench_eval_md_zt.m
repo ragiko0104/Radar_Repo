@@ -3,7 +3,8 @@ function result = bench_eval_md_zt(cfg)
 %
 % 功能说明：
 %   单目录直接传入评估器。多个独立批次先按批内 CPI 选帧，匹配本振和
-%   距速测量，再按物理历元联合评估。保存摘要、逐帧锥尖轨迹及可选图窗。
+%   距速测量，再按物理历元联合评估。按同一后缀保存摘要、锥尖轨迹、
+%   逐帧诊断、模型检验、紧凑工作区及可选图像。
 %
 % 输入参数：
 %   cfg - JSON 文件路径或标量 struct。单会话 sessionDir 为已有目录。
@@ -21,6 +22,9 @@ function result = bench_eval_md_zt(cfg)
 %         cyclicStrategy 默认 'best_cycle'，可选 'merge_cycles'；
 %         expectedCycleLength 为预期周期帧数，默认 []。tipGateSearchBoundsM 为
 %         递增二元向量（默认 [-0.85 -0.36] m），[] 表示全幅搜索。
+%         phaseCompensationMode 为文本标量，默认 "MODEL_CA"，可选
+%         "VARIANCE_UNIT" 或 "DOMINANT"。tipGateReference 默认 "prior"，
+%         可选 "peak"。useFittedVelocityPrior 为 logical 标量，默认 false。
 %         tipGateRangeOffsetM 默认 0 m。loOffsetUs（或 LoOffsetUs）为可选本振
 %         偏移 (µs)，默认 []，由评估器读取 frame_manifest.jsonl。
 %         rcmcSearchRadiusBins 为可选板端半径 (bin)。hrrpFrameIds
@@ -30,6 +34,9 @@ function result = bench_eval_md_zt(cfg)
 % 输出参数：
 %   result - 标量 struct，含 options、逐目标 summary 结构数组及 csvPath、
 %            jsonPath、pngPaths，有轨迹时含 tipCsvPath，可含 cyclicInfo。
+%            sessionMeta 和 identificationDetails 记录实际采用的参数与逐目标模型比较。
+%            diagnosticsCsvPath、isarGalleryPngPaths、workspaceMatPath 分别指向
+%            逐帧表、各目标画廊及含单精度局部幅度图的 MAT 文件。
 %            多会话另含 mergedSessions、batchFrameSelection、mergedFrameCount
 %            和逐批 sourceBatches，含原始编号、历元、LO / RV 回退标记及
 %            实测 RV 行数。循环另含 batchCyclicInfo、去重的重复历元
@@ -104,6 +111,26 @@ opts = struct('targetIds',ids,'cyclicMode',mode,'cyclicStrategy',strategy, ...
     'cyclicEpochStepSec',cfg.cyclicEpochStepSec,'expectedCycleLength',cfg.expectedCycleLength, ...
     'tipGateSearchBoundsM',cfg.tipGateSearchBoundsM,'loOffsetUs',cfg.loOffsetUs, ...
     'tipGateRangeOffsetM',cfg.tipGateRangeOffsetM,'enablePlot',~cfg.noPlots,'figureVisible','off');
+if isfield(cfg,'phaseCompensationMode') && ~isempty(cfg.phaseCompensationMode)
+    mustBeTextScalar(cfg.phaseCompensationMode);
+    phase = upper(string(cfg.phaseCompensationMode));
+    if phase ~= ""
+        mustBeMember(phase,["MODEL_CA","VARIANCE_UNIT","DOMINANT"]);
+        opts.phaseCompensationMode = phase;
+    end
+end
+if isfield(cfg,'tipGateReference') && ~isempty(cfg.tipGateReference)
+    mustBeTextScalar(cfg.tipGateReference);
+    reference = lower(string(cfg.tipGateReference));
+    if reference ~= ""
+        mustBeMember(reference,["prior","peak"]);
+        opts.tipGateReference = reference;
+    end
+end
+if isfield(cfg,'useFittedVelocityPrior') && ~isempty(cfg.useFittedVelocityPrior)
+    validateattributes(cfg.useFittedVelocityPrior,{'logical'},{'scalar'});
+    opts.useFittedVelocityPrior = cfg.useFittedVelocityPrior;
+end
 if isfield(cfg,'associationGateM') && ~isempty(cfg.associationGateM)
     validateattributes(cfg.associationGateM,{'numeric'},{'scalar','real','nonnegative','finite'});
     opts.associationGateM = double(cfg.associationGateM);
@@ -200,14 +227,33 @@ if isfield(evaluation,'cyclicInfo') && ~isempty(evaluation.cyclicInfo)
     fprintf('Cyclic unwrap: applied=%d firstFrame=%d lastFrame=%d K=%d selectedCycle=%s\n', ...
         info.applied,info.firstFrameId,info.lastFrameId,info.cycleLength,mat2str(info.selectedCycleIndex));
 end
-assert(~isfile(result.csvPath) && ~isfile(result.jsonPath),'bench:Output','评估文件已存在。');
+session = field_or(evaluation,'sessionInfo',struct());
+result.sessionMeta = struct('wireIdOffset',field_or(session,'wireIdOffset',NaN), ...
+    'wireIdAlignmentSource',field_or(session,'wireIdAlignmentSource',""), ...
+    'phaseCompensationMode',field_or(session,'phaseCompensationMode',field_or(opts,'phaseCompensationMode',"MODEL_CA")), ...
+    'tipGateReference',field_or(session,'tipGateReference',field_or(opts,'tipGateReference',"prior")), ...
+    'useFittedVelocityPrior',field_or(session,'useFittedVelocityPrior',field_or(opts,'useFittedVelocityPrior',false)));
+tracks = field_or(evaluation,'perTarget',struct([]));
+[diagnostics,archive,result.identificationDetails] = collect_targets( ...
+    tracks,result.summary,field_or(session,'dopplerHz',[]));
+result.diagnosticsCsvPath = fullfile(folder,"frame_diagnostics_"+suffix+".csv");
+result.workspaceMatPath = stem+"_workspace.mat";
+result.isarGalleryPngPaths = strings(0,1);
+assert(~any(isfile([result.csvPath,result.jsonPath,result.diagnosticsCsvPath,result.workspaceMatPath])), ...
+    'bench:Output','评估文件已存在。');
 writetable(rows,result.csvPath,'Encoding','UTF-8');
-hasTracks = isfield(evaluation,'perTarget') && ~isempty(evaluation.perTarget);
-if hasTracks
+writetable(diagnostics,result.diagnosticsCsvPath,'Encoding','UTF-8');
+if ~isempty(tracks)
     result.tipCsvPath = fullfile(folder,"tip_trajectories_"+suffix+".csv");
     assert(~isfile(result.tipCsvPath),'bench:Output','轨迹文件已存在。');
-    writetable(tip_table(evaluation.perTarget),result.tipCsvPath,'Encoding','UTF-8');
+    tipColumns = {'targetIndex','cpi','epochSec','rangeM','velocityMps','tipPeakHz', ...
+        'tipRangeBin','fittedAccelMps2','status'};
+    writetable(diagnostics(:,tipColumns),result.tipCsvPath,'Encoding','UTF-8');
 end
+workspace = struct('options',opts,'summary',result.summary,'cyclicInfo',field_or(result,'cyclicInfo',[]), ...
+    'sessionMeta',result.sessionMeta,'identificationDetails',result.identificationDetails, ...
+    'perTargetArchive',archive);
+save(result.workspaceMatPath,'-struct','workspace','-v7');
 result.pngPaths = strings(0,1);
 if ~cfg.noPlots
     for k = 1:numel(figs)
@@ -215,15 +261,25 @@ if ~cfg.noPlots
         assert(~isfile(result.pngPaths(k)),'bench:Output','图像文件已存在。');
         exportgraphics(figs(k),result.pngPaths(k),'Resolution',150);
     end
-    if isempty(figs) && hasTracks
+    if isempty(figs) && ~isempty(archive)
         result.pngPaths = stem+"_tip_tracks.png";
-        plot_tip_tracks(evaluation.perTarget,result.pngPaths);
+        plot_tip_tracks(archive,result.pngPaths);
+    end
+    for k = 1:numel(archive)
+        path = stem+"_isar_gallery_t"+archive(k).targetIndex+".png";
+        if plot_isar_gallery(archive(k),path)
+            result.isarGalleryPngPaths(end+1,1) = path;
+        end
     end
 end
 [fid,msg] = fopen(result.jsonPath,'w','n','UTF-8');
 assert(fid>=0,'bench:Output','%s',msg);
 guard = onCleanup(@() fclose(fid));
-fprintf(fid,'%s\n',jsonencode(result));
+% 单目标也输出 JSON 数组，保持不同目标数下的读取方式一致。
+payload = result;
+payload.identificationDetails = num2cell(result.identificationDetails);
+payload.isarGalleryPngPaths = cellstr(result.isarGalleryPngPaths);
+fprintf(fid,'%s\n',jsonencode(payload));
 fprintf('EVAL_MD_DONE %s\n',result.jsonPath);
 end
 
@@ -742,21 +798,189 @@ validateattributes(csv.range_m,{'numeric'},{'real','finite','nonnegative'});
 validateattributes(csv.vel_mps,{'numeric'},{'real','finite'});
 end
 
-function rows = tip_table(tracks)
-%TIP_TABLE 将 MD_ZT 航迹展开为逐目标逐帧长表。
-% 功能说明：每个目标独立展开，保留未提取出峰值的帧及目标级拟合状态。
-% 输入参数：tracks 为非空 perTarget 结构数组。
-% 输出参数：rows 为轨迹表，单位依次含 s、m、m/s、Hz、bin 和 m/s²。
+function value = field_or(source,name,fallback)
+%FIELD_OR 读取评估器的可选字段。
+% 功能说明：兼容旧版输出，字段或表列缺失、为空时返回指定默认值。
+% 输入参数：source 为标量结构或表，name 为字段名，fallback 为任意默认值。
+% 输出参数：value 为字段原值或默认值。
+present = (isstruct(source) && isscalar(source) && isfield(source,name)) || ...
+    (istable(source) && any(strcmp(name,source.Properties.VariableNames)));
+if present && ~isempty(source.(name))
+    value = source.(name);
+else
+    value = fallback;
+end
+end
+
+function [rows,archive,details] = collect_targets(tracks,summary,dopplerHz)
+%COLLECT_TARGETS 汇总逐帧诊断、离线复现数据和逐目标检验。
+% 功能说明：保留未命中帧，按航迹号关联摘要。仅返回摘要的评估器也生成表头。
+% 输入参数：tracks、summary 为航迹及摘要结构数组，dopplerHz 为频率向量 (Hz) 或 []。
+% 输出参数：rows 为逐帧表，archive 为裁剪后的航迹结构数组，details 与摘要一一对应。
+names = {'targetIndex','cpi','epochSec','rangeM','velocityMps','basePeakBin','hrrpSnrDb', ...
+    'tipGateStartBin','tipGateEndBin','tipRangeBin','tipPeakHz','tipRelDb','fittedAccelMps2','status'};
+details = struct('targetIndex',{summary.targetIndex},'selectedMode',{summary.selectedMode}, ...
+    'ladder',struct(),'candidateFits',[]);
 parts = cell(numel(tracks),1);
+records = cell(size(tracks));
 for k = 1:numel(tracks)
     t = tracks(k);
-    n = numel(t.tFrames);
-    parts{k} = table(repmat(t.targetIndex,n,1),t.cpi(:),t.tFrames(:),t.rangeM(:), ...
-        t.velocityMps(:),t.tracksHz(:),t.tipRangeBin(:),repmat(t.aHat,n,1), ...
-        repmat(string(t.status),n,1),'VariableNames',{'targetIndex','cpi','epochSec', ...
-        'rangeM','velocityMps','tipPeakHz','tipRangeBin','fittedAccelMps2','status'});
+    meta = field_or(t,'frameMetadata',table());
+    images = field_or(t,'isarImages',{});
+    if isnumeric(images), images = num2cell(images,[1 2]); end
+    assert(iscell(images),'bench:MdImages','isarImages 应为逐帧图像或数值矩阵。');
+    metaCpi = field_or(meta,'cpi',[]);
+    cpi = field_or(t,'cpi',metaCpi);
+    epochs = field_or(t,'tFrames',[]);
+    n = max([numel(epochs),numel(cpi),numel(images)]);
+    frames = (1:n).';
+    a.targetIndex = field_or(t,'targetIndex',NaN);
+    a.tFrames = frame_column(epochs,frames);
+    a.cpi = frame_column(cpi,frames);
+    a.rangeM = frame_column(field_or(t,'rangeM',[]),frames);
+    a.velocityMps = frame_column(field_or(t,'velocityMps',[]),frames);
+    a.tracksHz = frame_column(field_or(t,'tracksHz',[]),frames);
+    % 元数据可能缺行，按 CPI 匹配，避免把后续帧的主峰用于当前帧裁剪。
+    metaRows = frames;
+    if ~isempty(metaCpi), [~,metaRows] = ismember(a.cpi,double(metaCpi)); end
+    if isfield(t,'tipRangeBin') && ~isempty(t.tipRangeBin)
+        a.tipRangeBin = frame_column(t.tipRangeBin,frames);
+    else
+        a.tipRangeBin = frame_column(field_or(meta,'tipRangeBin',[]),metaRows);
+    end
+    a.basePeakBin = frame_column(field_or(meta,'basePeakBin',[]),metaRows);
+    a.hrrpSnrDb = frame_column(field_or(meta,'hrrpSnrDb',[]),metaRows);
+    a.tipRelDb = frame_column(field_or(meta,'tipRelDb',[]),metaRows);
+    a.frameMetadata = meta;
+    a.fitRecord = field_or(t,'fitRecord',table());
+    a.identification = field_or(t,'identification',[]);
+    a.dopplerHz = dopplerHz;
+    [a.isarCrops,a.cropBinRanges] = crop_images(images,a.basePeakBin);
+    records{k} = a;
+
+    j = find([summary.targetIndex]==a.targetIndex,1);
+    if ~isempty(j)
+        details(j).ladder = field_or(a.identification,'ladder',struct());
+        details(j).candidateFits = candidate_fits(field_or(a.identification,'fits',{}));
+    end
+    gates = field_or(meta,'tipGateSearchBins',[]);
+    if size(gates,2)~=2, gates = zeros(0,2); end
+    parts{k} = table(repmat(a.targetIndex,n,1),a.cpi,a.tFrames,a.rangeM,a.velocityMps, ...
+        a.basePeakBin,a.hrrpSnrDb,frame_column(gates(:,1),metaRows),frame_column(gates(:,2),metaRows), ...
+        a.tipRangeBin,a.tracksHz,a.tipRelDb,repmat(field_or(t,'aHat',NaN),n,1), ...
+        repmat(string(field_or(t,'status',"NaN")),n,1),'VariableNames',names);
 end
-rows = vertcat(parts{:});
+if isempty(parts)
+    archive = struct([]);
+    rows = table('Size',[0,numel(names)],'VariableTypes',[repmat("double",1,13),"string"], ...
+        'VariableNames',names);
+else
+    archive = [records{:}];
+    rows = vertcat(parts{:});
+end
+end
+
+function column = frame_column(values,indices)
+%FRAME_COLUMN 按指定行号读取逐帧数值。
+% 功能说明：缺失帧填 NaN，保留实测的帧序及无效值。
+% 输入参数：values 为可空数值向量，indices 为 N×1 源行号，0 表示未匹配。
+% 输出参数：column 为 N×1 double，沿用原单位。
+column = nan(size(indices));
+valid = indices>0 & indices<=numel(values);
+if any(valid), column(valid) = values(indices(valid)); end
+end
+
+function candidates = candidate_fits(fits)
+%CANDIDATE_FITS 提取各候选模型的参数和拟合指标。
+% 功能说明：保留 H0 至 H3 的顺序，残差等大字段仅保存在 MAT 原始识别结果中。
+% 输入参数：fits 为最多四项的拟合结构 cell，可为空。
+% 输出参数：candidates 为结构数组，含模型名、残差平方和、RMS (Hz)、BIC 和参数向量。
+candidates = [];
+if ~iscell(fits) || isempty(fits), return; end
+candidates = repmat(struct('model',"",'rss',NaN,'rmsHz',NaN,'bic',NaN,'theta',[]),1,numel(fits));
+for k = 1:numel(fits)
+    f = fits{k};
+    candidates(k).model = field_or(f,'model',"H"+(k-1));
+    candidates(k).rss = field_or(f,'rss',NaN);
+    candidates(k).rmsHz = field_or(f,'rmsHz',NaN);
+    candidates(k).bic = field_or(f,'bic',NaN);
+    candidates(k).theta = field_or(f,'theta',[]);
+end
+end
+
+function [crops,ranges] = crop_images(images,basePeakBin)
+%CROP_IMAGES 截取工作区所需的主峰附近距离列。
+% 功能说明：保留全部多普勒行，左右各取至多 120 bin。旧数据缺主峰时仅用
+%   图像最强列定位裁剪窗，不改写实测诊断值。
+% 输入参数：images 为逐帧二维幅度图 cell，basePeakBin 为 N×1 一基主峰列号。
+% 输出参数：crops 为 N×1 cell，内含 single 矩阵，ranges 为 N×2 double 原图闭区间。
+n = numel(basePeakBin);
+crops = cell(n,1);
+ranges = nan(n,2);
+for k = 1:numel(images)
+    img = images{k};
+    if isempty(img), continue; end
+    center = basePeakBin(k);
+    if ~isfinite(center) || center<1 || center>size(img,2)
+        [~,center] = max(max(abs(img),[],1));
+    end
+    limits = [max(1,round(center)-120),min(size(img,2),round(center)+120)];
+    crops{k} = single(img(:,limits(1):limits(2)));
+    ranges(k,:) = limits;
+end
+end
+
+function written = plot_isar_gallery(a,path)
+%PLOT_ISAR_GALLERY 等间隔展示同一目标的实测距离多普勒图。
+% 功能说明：从有效图像中选至多六帧，按原图列号标记 HRRP 主峰和锥尖。
+% 输入参数：a 为单目标归档结构，path 为 PNG 路径标量 string。
+% 输出参数：written 为 logical 标量，无可绘帧时返回 false。
+usable = cellfun(@(x) ~isempty(x) && all(isfinite(x),'all') && any(x~=0,'all'),a.isarCrops);
+valid = find(usable & isfinite(a.tipRangeBin) & isfinite(a.tracksHz));
+if isempty(valid), valid = find(usable); end
+written = ~isempty(valid);
+if ~written, return; end
+assert(~isfile(path),'bench:Output','画廊文件已存在。');
+count = min(6,numel(valid));
+selected = valid(round(linspace(1,numel(valid),count)));
+cols = min(count,3);
+rows = ceil(count/cols);
+fig = figure('Visible','off','Color','w','Position',[50 50 460*cols 345*rows]);
+guard = onCleanup(@() delete(fig));
+layout = tiledlayout(fig,rows,cols,'TileSpacing','compact','Padding','compact');
+for i = 1:count
+    k = selected(i);
+    img = a.isarCrops{k};
+    bins = a.cropBinRanges(k,1):a.cropBinRanges(k,2);
+    center = a.basePeakBin(k);
+    if ~isfinite(center) || center<bins(1) || center>bins(end)
+        [~,col] = max(max(abs(img),[],1));
+        center = bins(col);
+    end
+    take = abs(bins-center)<=100;
+    fd = a.dopplerHz;
+    if numel(fd)~=size(img,1)
+        % 旧版未记录频轴时，按实板 1 ms PRI 和已移频的行序恢复。
+        nf = size(img,1);
+        fd = ((0:nf-1)-floor(nf/2))*1000/nf;
+    end
+    label = sprintf('CPI %d   t=%.4f s\nSNR=%.1f dB   tip_fd=%.1f Hz', ...
+        a.cpi(k),a.tFrames(k),a.hrrpSnrDb(k),a.tracksHz(k));
+    ax = nexttile(layout);
+    plotting.draw_isar_img(img(:,take),bins(take),fd,'Axes',ax,'ApplyFftshiftDim1',false, ...
+        'CLimDb',[-35 0],'Titles',label,'XLabel','Range (bin)','YLabel','Doppler (Hz)', ...
+        'ShowColorbar',false);
+    axis(ax,'manual');
+    hold(ax,'on');
+    if isfinite(a.basePeakBin(k)), xline(ax,a.basePeakBin(k),'w--','LineWidth',1.2); end
+    if isfinite(a.tipRangeBin(k)) && isfinite(a.tracksHz(k))
+        plot(ax,a.tipRangeBin(k),a.tracksHz(k),'wo','MarkerSize',9,'LineWidth',1.6);
+    end
+end
+cb = colorbar(ax);
+cb.Layout.Tile = 'east';
+cb.Label.String = 'Amplitude (dB)';
+exportgraphics(fig,path,'Resolution',150);
 end
 
 function plot_tip_tracks(tracks,path)
