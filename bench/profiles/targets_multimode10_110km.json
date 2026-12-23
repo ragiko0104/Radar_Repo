@@ -1,0 +1,24 @@
+{
+  "targets": [
+    {"id": 0, "R0_m": 10050, "v_radial_mps": 3468.00, "a_radial_mps2": -150, "v_Mach": 14.424978336205569, "a_g": -21.213203435596427,
+     "microMotion": {"bodyRotationMode": "spin", "spinFrequencyHz": 10}},
+    {"id": 1, "R0_m": 11550, "v_radial_mps": 3505.78, "a_radial_mps2": -145, "v_Mach": 14.582122419695144, "a_g": -20.506096654409877,
+     "microMotion": {"bodyRotationMode": "coneSpin", "spinFrequencyHz": 10, "precessionFrequencyHz": 1.0, "precessionHalfAngleDeg": 7.0}},
+    {"id": 2, "R0_m": 13050, "v_radial_mps": 3543.56, "a_radial_mps2": -140, "v_Mach": 14.739266503184719, "a_g": -19.798989873223331,
+     "microMotion": {"bodyRotationMode": "coneSpin", "spinFrequencyHz": 12, "precessionFrequencyHz": 1.8, "precessionHalfAngleDeg": 5.5}},
+    {"id": 3, "R0_m": 14550, "v_radial_mps": 3581.33, "a_radial_mps2": -135, "v_Mach": 14.896368992157754, "a_g": -19.091883092036781,
+     "microMotion": {"bodyRotationMode": "swingSpin", "spinFrequencyHz": 10, "swingFrequencyHz": 1.5, "swingAngleMinDeg": -11.5, "swingAngleMaxDeg": 11.5}},
+    {"id": 4, "R0_m": 16050, "v_radial_mps": 3619.11, "a_radial_mps2": -130, "v_Mach": 15.053513075647329, "a_g": -18.384776310850235,
+     "microMotion": {"bodyRotationMode": "swingSpin", "spinFrequencyHz": 12, "swingFrequencyHz": 2.2, "swingAngleMinDeg": -11.5, "swingAngleMaxDeg": 11.5}},
+    {"id": 5, "R0_m": 114050, "v_radial_mps": 3656.89, "a_radial_mps2": -125, "v_Mach": 15.210657159136904, "a_g": -17.677669529663689,
+     "microMotion": {"bodyRotationMode": "coneSwingSpin", "spinFrequencyHz": 10, "precessionFrequencyHz": 1.0, "precessionHalfAngleDeg": 7.5, "swingFrequencyHz": 1.8, "swingAngleMinDeg": -4.0, "swingAngleMaxDeg": 4.0}},
+    {"id": 6, "R0_m": 115550, "v_radial_mps": 3694.67, "a_radial_mps2": -120, "v_Mach": 15.367801242626479, "a_g": -16.970562748477139,
+     "microMotion": {"bodyRotationMode": "coneSwingSpin", "spinFrequencyHz": 10, "precessionFrequencyHz": 1.3, "precessionHalfAngleDeg": 6.5, "swingFrequencyHz": 2.5, "swingAngleMinDeg": -4.5, "swingAngleMaxDeg": 4.5}},
+    {"id": 7, "R0_m": 117050, "v_radial_mps": 3732.44, "a_radial_mps2": -115, "v_Mach": 15.524903731599514, "a_g": -16.263455967290593,
+     "microMotion": {"bodyRotationMode": "coneSwingSpin", "spinFrequencyHz": 10, "precessionFrequencyHz": 0.9, "precessionHalfAngleDeg": 6.0, "swingFrequencyHz": 2.0, "swingAngleMinDeg": -5.0, "swingAngleMaxDeg": 5.0}},
+    {"id": 8, "R0_m": 118550, "v_radial_mps": 3770.22, "a_radial_mps2": -110, "v_Mach": 15.682047815089089, "a_g": -15.556349186104045,
+     "microMotion": {"bodyRotationMode": "coneSwingSpin", "spinFrequencyHz": 10, "precessionFrequencyHz": 1.6, "precessionHalfAngleDeg": 5.5, "swingFrequencyHz": 2.8, "swingAngleMinDeg": -4.0, "swingAngleMaxDeg": 4.0}},
+    {"id": 9, "R0_m": 120050, "v_radial_mps": 3808.00, "a_radial_mps2": -101, "v_Mach": 15.839191898578663, "a_g": -14.283556979968260,
+     "microMotion": {"bodyRotationMode": "coneSwingSpin", "spinFrequencyHz": 10, "precessionFrequencyHz": 1.1, "precessionHalfAngleDeg": 7.0, "swingFrequencyHz": 2.3, "swingAngleMinDeg": -4.5, "swingAngleMaxDeg": 4.5}}
+  ]
+}

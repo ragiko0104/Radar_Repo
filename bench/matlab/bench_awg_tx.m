@@ -17,7 +17,9 @@ function [result,mockSnapshot] = bench_awg_tx(cfg)
 %         上限 8e9 点、overlapFrames 默认 1（否则 0）。stopOutput 默认 false，
 %         启用时仅停止播放并关闭输出。targetIndices 默认 []（全部
 %         10 个目标），非空为一基索引。也可用 targetsJson 路径或
-%         customTargets 结构数组指定 1..10 个目标。ipAddress 默认 192.168.1.3。
+%         customTargets 结构数组指定 1..10 个目标。在线 bodyRotationMode
+%         默认 coneSpin，perTarget 要求每项指定模式。缓存以清单为准。
+%         ipAddress 默认 192.168.1.3。
 %         useMock 默认 false，true 时使用模拟连接并将复合帧缩短为一个 ISAR 脉冲。
 %         fromCacheDir 默认 ""。非空时按 epochSec 直传缓存单帧，或用
 %         cyclicSequence 循环播放全库/指定历元子集（默认 sequence），
@@ -47,7 +49,7 @@ defaults = struct('waveform',"zxt4",'targetModel',"zxt4",'sessionDir',"", ...
     'playbackMode',"arb",'cyclicSequence',false,'overlapFrames',0,'stopOutput',false, ...
     'epochSec',0,'frameEpochsSec',0:0.2:2,'firstFrameId',0,'framesPerBatch',1,'batchIndex',1, ...
     'maxBatchSamplesAwg',2e9,'scheduleOnly',false,'useMock',false,'applyMicroMotion',false, ...
-    'targetIndices',[],'targetsJson',"",'customTargets',[], ...
+    'targetIndices',[],'targetsJson',"",'customTargets',[],'bodyRotationMode',"coneSpin", ...
     'ipAddress',"192.168.1.3",'resultJsonPath',"");
 % 仅接收白名单配置，避免隐藏在 awg 或 hilCfg 子树中的电平/驱动覆盖。
 extra = setdiff(fieldnames(cfg),[fieldnames(defaults);{'mode'}]);
@@ -67,6 +69,8 @@ end
 mustBeTextScalar(cfg.waveform);
 mustBeTextScalar(cfg.fromCacheDir);
 mustBeTextScalar(cfg.targetModel);
+mustBeTextScalar(cfg.bodyRotationMode);
+mustBeMember(string(cfg.bodyRotationMode),["spin","coneSpin","swingSpin","coneSwingSpin","perTarget"]);
 mustBeTextScalar(cfg.playbackMode);
 cfg.playbackMode = lower(string(cfg.playbackMode));
 mustBeMember(cfg.playbackMode,["arb","sequence"]);
@@ -99,6 +103,8 @@ if cached
         'bench:AwgConfig','缓存回放不能停播、修改目标或指定微动。');
     hilCfg = hil_default_config(struct('awg',awg));
     [cache,files,cfg] = read_cache(cfg,provided,hilCfg);
+    assert(~ismember('bodyRotationMode',provided) || strcmp(cfg.bodyRotationMode,cache.bodyRotationMode), ...
+        'bench:AwgConfig','微动模式与缓存不一致。');
     model = string(cache.targetModel);
     waveform = model;
     if cfg.cyclicSequence, waveform = "multiframe"; end
@@ -226,7 +232,12 @@ elseif waveform == "rv_rf"
     sim.switches.runMode = "rv";
     waveformType = waveform;
 end
-sim.isar.bodyRotationMode = "coneSpin";
+sim.isar.bodyRotationMode = string(cfg.bodyRotationMode);
+if sim.isar.bodyRotationMode=="perTarget"
+    assert(isfield(sim.isar,'perTargetMicroMotion') && ...
+        all(cellfun(@(m) isfield(m,'bodyRotationMode'),sim.isar.perTargetMicroMotion)), ...
+        'bench:AwgConfig','perTarget 要求每个目标在 microMotion 中指定有效的 bodyRotationMode。');
+end
 if model == "rcs10"
     sim.scatterer.modelTypes = "rcs_cone";
     sim.scatterer.overrides.initialAttitudeYprRad = [-3*pi/4,pi/2,0];
@@ -257,7 +268,18 @@ if ~isfield(cache,'storageFormat'), cache.storageFormat = 'raw'; end
 mustBeMember(string(cache.storageFormat),["raw","compact_zero_runs"]);
 compact = strcmp(cache.storageFormat,'compact_zero_runs');
 mustBeMember(string(cache.targetModel),["zxt4","rcs10"]);
-mustBeMember(string(cache.bodyRotationMode),["spin","coneSpin","swingSpin","coneSwingSpin"]);
+mustBeMember(string(cache.bodyRotationMode),["spin","coneSpin","swingSpin","coneSwingSpin","perTarget"]);
+if strcmp(cache.bodyRotationMode,'perTarget')
+    assert(isstruct(cache.targets) && isvector(cache.targets) && ~isempty(cache.targets) && ...
+        isfield(cache.targets,'microMotion'),'bench:CacheFormat','perTarget 清单缺少逐目标微动配置。');
+    for k = 1:numel(cache.targets)
+        motion = cache.targets(k).microMotion;
+        assert(isstruct(motion) && isscalar(motion) && isfield(motion,'bodyRotationMode') && ...
+            ischar(motion.bodyRotationMode) && isrow(motion.bodyRotationMode) && ...
+            ismember(string(motion.bodyRotationMode),["spin","coneSpin","swingSpin","coneSwingSpin","constantBodyRate"]), ...
+            'bench:CacheFormat','perTarget 清单中目标 %d 的 bodyRotationMode 无效。',k);
+    end
+end
 validateattributes(cache.frameSamplesAwg,{'double'},{'integer','positive','scalar','finite'});
 validateattributes(cache.peakScale,{'double'},{'real','positive','scalar','finite'});
 validateattributes(cache.isarDelaySec,{'double'},{'real','nonnegative','scalar','finite'});

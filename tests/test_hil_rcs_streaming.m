@@ -86,6 +86,66 @@ ref = collect(margin)*margin.peakScale;
 tc.verifyEqual(x*exact.peakScale,ref,'AbsTol',4*eps(max(abs(ref))));
 end
 
+function test_rcs_cache_capacity_and_eviction(tc)
+%TEST_RCS_CACHE_CAPACITY_AND_EVICTION 核对容量优先级和小缓存回放。
+% 功能说明：同一短帧用环境变量保留全部脉冲，再显式限制到仅容纳一发。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无。
+name = 'HIL_RCS_CACHE_MIB';
+tc.addTeardown(@setenv,name,getenv(name));
+setenv(name,'1.5');
+cfg = compact_config();
+cfg.tx.chunkSamples = 65536;
+scene = rv_isar_build_scene(cfg.simCfg);
+cached = hil_stream_composite_rf(scene,cfg);
+scan = cached.getRcsCacheStats();
+tc.verifyEqual(scan.capacityBytes,1.5*2^20);
+expected = collect(cached);
+replay = cached.getRcsCacheStats();
+tc.verifyEqual(replay.misses,scan.misses);
+
+opts = struct('rcsCacheCapacityBytes',uint32(16384));
+limited = hil_stream_composite_rf(scene,cfg,opts);
+scan = limited.getRcsCacheStats();
+tc.verifyEqual(scan.capacityBytes,16384);
+tc.verifyLessThanOrEqual(scan.bytes,scan.capacityBytes);
+tc.verifyEqual(collect(limited),expected);
+replay = limited.getRcsCacheStats();
+tc.verifyGreaterThan(replay.misses,scan.misses);
+tc.verifyLessThanOrEqual(replay.bytes,replay.capacityBytes);
+
+setenv(name,'Inf');
+auto = hil_stream_composite_rf(scene,cfg,struct('fixedPeakScale',1));
+stats = auto.getRcsCacheStats();
+tc.verifyGreaterThanOrEqual(stats.capacityBytes,512*2^20);
+tc.verifyLessThanOrEqual(stats.capacityBytes,12*2^30);
+tc.verifyEqual(mod(stats.capacityBytes,2^20),0);
+if ~ispc, tc.verifyEqual(stats.capacityBytes,512*2^20); end
+end
+
+function test_rcs_cache_320_pulses(tc)
+%TEST_RCS_CACHE_320_PULSES 验证十目标各 32 发可同时驻留。
+% 功能说明：用短脉冲隔离条目上限，跨块重读不得增加未命中次数。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无。
+cfg = compact_config();
+cfg.tx.chunkSamples = 16384;
+cfg.simCfg.targets.targetIndices = 1:10;
+cfg.simCfg.targets.R0 = linspace(0.8,1.2,10).';
+cfg.simCfg.targets.v_Mach = zeros(10,1);
+cfg.simCfg.targets.a_g = zeros(10,1);
+cfg.simCfg.isar.Na = 32;
+opts = struct('rcsCacheCapacityBytes',320*2^20);
+s = hil_stream_isar_rf(rv_isar_build_scene(cfg.simCfg),cfg,opts);
+scan = s.getRcsCacheStats();
+tc.verifyEqual(scan.misses,320);
+tc.verifyGreaterThan(scan.hits,0);
+collect(s);
+replay = s.getRcsCacheStats();
+tc.verifyEqual(replay.misses,scan.misses);
+tc.verifyEqual(replay.hits-scan.hits,scan.misses+scan.hits);
+end
+
 function test_full_width_rcs_cache(tc)
 %TEST_FULL_WIDTH_RCS_CACHE 以十目标两发 100 µs 实际脉宽验证跨块回放不重复合成。
 cfg = hil_default_config();
@@ -99,7 +159,7 @@ cfg.simCfg.isar.frequencyBiasHz = 0; % 短距离夹具的参考窗从实际回�
 cfg.simCfg.isar.Tr = 100e-6;
 cfg.simCfg.isar.T = 110e-6;
 cfg.simCfg.isar.Ta = cfg.simCfg.isar.T;
-s = hil_stream_isar_rf(rv_isar_build_scene(cfg.simCfg),cfg);
+s = hil_stream_isar_rf(rv_isar_build_scene(cfg.simCfg),cfg,struct('rcsCacheCapacityBytes',512*2^20));
 scan = s.getRcsCacheStats();
 tc.verifyEqual(scan.capacityBytes,512*2^20);
 % 静止 TIME_SCALE 每发为 6 400 000 个发射点和 1 279 个卷积延伸点。

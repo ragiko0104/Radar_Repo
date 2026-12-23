@@ -264,6 +264,106 @@ result = rv_isar_run(cfg,opts);
 verifyLessThan(testCase,phaseError,0.005);
 end
 
+function test_processing_velocity_defaults(testCase)
+%TEST_PROCESSING_VELOCITY_DEFAULTS 验证处理速度缺省、为空或等于目标速度时结果完全相同。
+%
+% 功能说明：对两种运动学模型逐项精确比较完整参考结构，覆盖 G5 随动重建。
+% 输入参数：testCase - 1×1 matlab.unittest.TestCase，当前测试实例。
+% 输出参数：无。
+cfg = point_scene(3468);
+cfg.isar.postprocess.timeWindowMode = "MOVING_PULSE";
+cfg.isar.priorAccelerationMps2 = -80;
+s = isarpath_build_scene(rv_isar_build_scene(cfg));
+t = s.pulseTimeSec;
+p = s.sharedParameters;
+shifts = (0:numel(t)-1).';
+for mode = ["MODEL_CV","MODEL_CA"]
+    prior = s.priors;
+    original = isarpath_prior_phase(s.cfg,prior,t,p,shifts,mode);
+    prior.processingVelocityMps = [];
+    verifyEqual(testCase,isarpath_prior_phase(s.cfg,prior,t,p,shifts,mode),original);
+    prior.processingVelocityMps = single(prior.velocityMps);
+    verifyEqual(testCase,isarpath_prior_phase(s.cfg,prior,t,p,shifts,mode),original);
+end
+end
+
+function test_processing_velocity_windows(testCase)
+%TEST_PROCESSING_VELOCITY_WINDOWS 验证 G3 和随动 G5 使用锁存速度。
+%
+% 功能说明：锁存速度为零时，色散补偿应等价于关闭，G5 重建应与实际截窗一致。
+% 输入参数：testCase - 1×1 matlab.unittest.TestCase，当前测试实例。
+% 输出参数：无。
+cfg = point_scene(3468);
+for partial = [false,true]
+    if partial, cfg.isar.lo = struct('fL',cfg.isar.fL,'Tr',80e-6); end
+    s = isarpath_build_scene(rv_isar_build_scene(cfg));
+    t = s.pulseTimeSec;
+    p = s.sharedParameters;
+    prior = s.priors;
+    prior.processingVelocityMps = 0;
+    actual = isarpath_prior_phase(s.cfg,prior,t,p,0,"MODEL_CV");
+
+    hardware = s.priors;
+    hardware.velocityMps = 0;
+    [~,centers] = isarpath_form_hrrp([],s.cfg,hardware,t,p);
+    p.dispersionCompensationEnabled = false;
+    expected = isarpath_prior_phase(s.cfg,s.priors,t,p,0,"MODEL_CV",centers);
+    verifyEqual(testCase,actual,expected);
+end
+end
+
+function test_processing_velocity_mode_a(testCase)
+%TEST_PROCESSING_VELOCITY_MODE_A 验证 Mode A 单点回波的 MODEL_CA 残余多普勒。
+%
+% 功能说明：用偏低 60 m/s 的锁存速度分别生成连续和量化本振并执行 G2/G3，在同一距离门
+%           比较解耦前后的慢时间谱峰，物理轨迹始终使用真实速度。
+% 输入参数：testCase - 1×1 matlab.unittest.TestCase，当前测试实例。
+% 输出参数：无。
+trueVelocityMps = 3000;
+latchedVelocityMps = trueVelocityMps - 60;
+cfg = point_scene(trueVelocityMps);
+cfg.isar.Na = 32;
+cfg.isar.postprocess.timeWindowMode = "MOVING_PULSE";
+cfg.isar.postprocess.cropWindowMode = "FIXED_FIRST_PULSE";
+cfg.isar.postprocess.dispersionCompensationEnabled = true;
+cfg.isar.postprocess.rcmcSearchRadiusBins = 192;
+cfg.isar.postprocess.phaseCompensationMode = "MODEL_CA";
+hardware = struct('rangeM',cfg.targets.R0,'velocityMps',latchedVelocityMps);
+for mode = ["MOVING_CONTINUOUS","MOVING_QUANTIZED_400MHZ"]
+    cfg.isar.postprocess.loTrackingMode = mode;
+    s = isarpath_build_scene(rv_isar_build_scene(cfg),hardware);
+    t = s.pulseTimeSec;
+    p = s.sharedParameters;
+    beat = isarpath_dechirp(isarpath_generate_echo(s),s);
+    segment = isarpath_window_and_dispersion(beat.total,s.cfg,s.priors,t,p);
+    [h,centers] = isarpath_form_hrrp(segment,s.cfg,s.priors,t,p);
+    [aligned,shifts] = isarpath_align_profiles(h,p);
+    [~,gate] = max(abs(aligned(1,:)));
+
+    prior = s.priors;
+    prior.velocityMps = trueVelocityMps;
+    coupled = isarpath_phase_compensate(aligned(:,gate),p,s.cfg,prior,t,shifts,centers);
+    prior.processingVelocityMps = latchedVelocityMps;
+    decoupled = isarpath_phase_compensate(aligned(:,gate),p,s.cfg,prior,t,shifts,centers);
+
+    % 仅对该距离门补零，谱峰栅格约 0.008 Hz，足以分辨 0.05 Hz 的残差。
+    p.slowTimeZeroPaddingFactor = 4096;
+    spectrum = isarpath_azimuth_fft([coupled,decoupled],p);
+    [~,peak] = max(spectrum,[],1);
+    nfft = size(spectrum,1);
+    peakHz = (peak-1-nfft/2)/(nfft*s.cfg.Ta);
+    fprintf('Mode A MODEL_CA %s coupled %+.4f Hz, decoupled %+.4f Hz\n',mode,peakHz);
+    if mode == "MOVING_CONTINUOUS"
+        verifyLessThan(testCase,abs(peakHz(2)),0.10);
+    else
+        expectedHz = 2*prior.beatOffsetHz*(latchedVelocityMps-trueVelocityMps)/s.cfg.propagationSpeed;
+        verifyEqual(testCase,peakHz(1),expectedHz,'AbsTol',0.5);
+        % 400 MHz 本振量化和整数 RCMC 会留下亚 bin 距离残差。
+        verifyLessThan(testCase,abs(peakHz(2)),0.25);
+    end
+end
+end
+
 function test_rcs_stream_and_delay(testCase)
 cfg = rcs_demo_lowspeed_config();
 cfg.isar.Na = 3;

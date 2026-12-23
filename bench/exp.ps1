@@ -54,7 +54,7 @@ param(
     [double]$EpochSec = 0,
     [ValidateSet('zxt4','rcs10')][string]$TargetModel = 'zxt4',
     [ValidateNotNullOrEmpty()][string]$LibraryDir, [ValidateNotNullOrEmpty()][string]$FromCacheDir,
-    [ValidateSet('spin','coneSpin','swingSpin','coneSwingSpin')][string]$MicroMotionMode = 'coneSwingSpin',
+    [ValidateSet('spin','coneSpin','swingSpin','coneSwingSpin','perTarget')][string]$MicroMotionMode = 'coneSwingSpin',
     [switch]$CompactZeroRuns, [double]$SpinHz, [double]$PrecessionHz, [double]$PrecessionAngleDeg,
     [double]$SwingHz, [double]$SwingMinDeg, [double]$SwingMaxDeg,
     [ValidateRange(1,256)][int]$MaxThreads, [switch]$Foreground,
@@ -202,7 +202,9 @@ zxt4 / rcs10 用 -EpochSec 指定单帧 RV 起始历元（秒，非负，默认 
 紧凑库单帧自动用 Sequence，循环也只支持 Sequence。每批至少 3 帧，重叠量从 0 到每批帧数减 1，容量按共享零段和有效段核算。
 @awg-cache 离线生成波形库，独立于采集会话；默认后台 BelowNormal、半数逻辑核，-Foreground 前台等待。
 .\exp.ps1 awg-cache start -LibraryDir 目录 -TargetModel zxt4 -MicroMotionMode coneSwingSpin -TargetsJson .\profiles\targets_h3_varvel10.json [-Epochs "0:0.2:2"] [-MaxThreads 8]
-rcs10 请另选目录。微动模式为 spin、coneSpin、swingSpin 或 coneSwingSpin（默认）。
+rcs10 请另选目录。微动模式为 spin、coneSpin、swingSpin、coneSwingSpin（默认）或 perTarget。
+.\exp.ps1 awg-cache start -LibraryDir 目录 -MicroMotionMode perTarget -TargetsJson .\profiles\targets_multimode10_110km.json -Epochs "0:0.1:1.7" -CompactZeroRuns
+perTarget 要求每个目标在 microMotion 中指定 bodyRotationMode，不能同时使用下列六个全局微动参数。
 .\exp.ps1 awg-cache start -LibraryDir 目录 -TargetIndices 5 -Epochs "0:0.1:1.8" -CompactZeroRuns -SpinHz 1 -PrecessionHz 1.5 -PrecessionAngleDeg 8 -SwingHz 2.5 -SwingMinDeg -6 -SwingMaxDeg 6
 六个微动数值均可省略，默认沿用工程配置。自旋频率和进动半角非负，进动与摆动频率为正，摆动上限须大于等于下限。紧凑库复用全零段，保留双标记。
 .\exp.ps1 awg-cache status -LibraryDir 目录
@@ -1164,6 +1166,12 @@ if ($ShowGui -and $Receiver -ne 'viewer') { throw 'ShowGui requires -Receiver vi
 if ($ShowGui -and $NoIsarRender) { throw 'ShowGui conflicts with NoIsarRender' }
 if ($TargetsJson -and $TargetIndices) { throw 'TargetsJson conflicts with TargetIndices' }
 if ($Command -eq 'awg-cache') {
+    if ($MicroMotionMode -eq 'perTarget') {
+        if (!$TargetsJson) { throw 'perTarget requires -TargetsJson with microMotion.bodyRotationMode for each target' }
+        foreach ($name in 'SpinHz','PrecessionHz','PrecessionAngleDeg','SwingHz','SwingMinDeg','SwingMaxDeg') {
+            if ($PSBoundParameters.ContainsKey($name)) { throw "perTarget conflicts with -$name" }
+        }
+    }
     . "$PSScriptRoot\lib\BenchAwgCache.ps1"
     Invoke-AwgCache -BuildOptions $PSBoundParameters
     return

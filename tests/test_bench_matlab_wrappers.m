@@ -36,6 +36,10 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             defaults = fullfile(fileparts(which('bench_apply_targets_config')),'..','profiles','targets_default10.json');
             [standard,summary] = bench_apply_targets_config(sim,struct('targetsJson',defaults));
             tc.verifyEqual(summary.targetCount,10);
+            tc.verifyEqual(standard.isar,sim.isar);
+            tc.verifyEqual(fieldnames(summary),{'targetCount';'targets'});
+            tc.verifyEqual(fieldnames(summary.targets), ...
+                {'id';'R0_m';'v_radial_mps';'a_radial_mps2';'v_Mach';'a_g'});
             tc.verifyEqual(standard.targets.R0,sim.targets.R0);
             tc.verifyEqual(standard.targets.v_Mach,sim.targets.v_Mach,'AbsTol',1e-13);
             tc.verifyEqual(standard.targets.a_g,sim.targets.a_g,'AbsTol',1e-13);
@@ -62,6 +66,98 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             custom = bench_apply_targets_config(sim,struct('targetsJson',file));
             tc.verifyEqual(custom.targets.a_g,[0;2]);
             tc.verifySize(custom.targets.v_Mach,[2 1]);
+        end
+
+        function test_multimode10_profile(tc)
+            profiles = fullfile(fileparts(which('bench_apply_targets_config')),'..','profiles');
+            file = fullfile(profiles,'targets_multimode10_110km.json');
+            [sim,summary] = bench_apply_targets_config(rv_isar_default_config(),struct('targetsJson',file));
+            doc = jsondecode(fileread(file,'Encoding','UTF-8'));
+            tc.verifyEqual(summary.targetCount,10);
+            tc.verifyEqual([summary.targets.id],0:9);
+            tc.verifyEqual(sim.targets.R0,[10050;11550;13050;14550;16050;114050;115550;117050;118550;120050]);
+            tc.verifyEqual(max(sim.targets.R0)-min(sim.targets.R0),110000);
+            speeds = [3468 3505.78 3543.56 3581.33 3619.11 3656.89 3694.67 3732.44 3770.22 3808];
+            accels = [-150 -145 -140 -135 -130 -125 -120 -115 -110 -101];
+            tc.verifyEqual([summary.targets.v_radial_mps],speeds,'AbsTol',1e-12);
+            tc.verifyEqual([summary.targets.a_radial_mps2],accels,'AbsTol',1e-12);
+            tc.verifyEqual([doc.targets.v_Mach],speeds/(340*cosd(45)),'AbsTol',1e-13);
+            tc.verifyEqual([doc.targets.a_g],accels/(10*cosd(45)),'AbsTol',1e-13);
+            modes = ["spin" "coneSpin" "coneSpin" "swingSpin" "swingSpin" repmat("coneSwingSpin",1,5)];
+            spin = [10 10 12 10 12 10 10 10 10 10];
+            precession = [0 1 1.8 0 0 1 1.3 0.9 1.6 1.1];
+            halfAngle = [0 7 5.5 0 0 7.5 6.5 6 5.5 7];
+            swing = [0 0 0 1.5 2.2 1.8 2.5 2 2.8 2.3];
+            amplitude = [0 0 0 11.5 11.5 4 4.5 5 4 4.5];
+            tc.verifySize(sim.isar.perTargetMicroMotion,[10 1]);
+            for k = 1:10
+                expected = struct('bodyRotationMode',char(modes(k)),'spinFrequencyHz',spin(k));
+                if precession(k)>0
+                    expected.precessionFrequencyHz = precession(k);
+                    expected.precessionHalfAngleDeg = halfAngle(k);
+                end
+                if swing(k)>0
+                    expected.swingFrequencyHz = swing(k);
+                    expected.swingAngleMinDeg = -amplitude(k);
+                    expected.swingAngleMaxDeg = amplitude(k);
+                end
+                tc.verifyEqual(sim.isar.perTargetMicroMotion{k},expected);
+                tc.verifyEqual(summary.targets(k).microMotion,expected);
+            end
+        end
+
+        function test_per_target_cli_preview(tc)
+            % 仅预演，核对启动脚本最终交给 bench_awg_cache_build 的参数。
+            tc.assumeTrue(ispc,'台架 CLI 需要 Windows PowerShell。');
+            bench = fileparts(fileparts(which('bench_apply_targets_config')));
+            profile = fullfile(bench,'profiles','targets_multimode10_110km.json');
+            library = fullfile(tc.folder,'cache preview');
+            cmd = sprintf(['powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%s" ' ...
+                'awg-cache start -DryRun -LibraryDir "%s" -TargetsJson "%s" ' ...
+                '-MicroMotionMode perTarget -CompactZeroRuns -Epochs "0:0.1:1.7"'], ...
+                fullfile(bench,'exp.ps1'),library,profile);
+            [status,output] = system(cmd);
+            tc.assertEqual(status,0,output);
+            token = regexp(output,'MATLAB JSON ([^\r\n]+)','tokens','once');
+            tc.assertNotEmpty(token,output);
+            job = jsondecode(token{1});
+            tc.verifyEqual(job.bodyRotationMode,'perTarget');
+            tc.verifyTrue(job.compactZeroRuns);
+            tc.verifyNumElements(job.frameEpochsSec,18);
+            tc.verifyFalse(isfolder(library));
+        end
+
+        function test_partial_target_micro_motion(tc)
+            file = fullfile(tc.folder,'mixed.json');
+            write_text(file,['[{"R0_m":10050,"v_Mach":1},{"R0_m":11550,"v_radial_mps":2,' ...
+                '"microMotion":{"bodyRotationMode":"constantBodyRate","omegaBody_B":[0,1,2]}}]']);
+            [sim,summary] = bench_apply_targets_config(rv_isar_default_config(),struct('targetsJson',file));
+            tc.verifyEqual(sim.isar.perTargetMicroMotion,{struct(); ...
+                struct('bodyRotationMode','constantBodyRate','omegaBody_B',[0 1 2])});
+            tc.verifyEqual({summary.targets.microMotion}.',sim.isar.perTargetMicroMotion);
+            decoded = jsondecode(jsonencode(summary));
+            tc.verifyClass(decoded.targets,'struct');
+            tc.verifyEqual(decoded.targets(1).microMotion,struct());
+            rows = summary.targets;
+            rows(2).microMotion = struct();
+            [reset,legacy] = bench_apply_targets_config(sim,struct('customTargets',rows));
+            tc.verifyFalse(isfield(reset.isar,'perTargetMicroMotion') || isfield(legacy.targets,'microMotion'));
+        end
+
+        function test_invalid_target_micro_motion(tc)
+            sim = rv_isar_default_config();
+            cfg.customTargets = struct('R0_m',10050,'v_Mach',1);
+            invalid = {42,struct('badKey',1),repmat(struct(),2,1),struct('bodyRotationMode',"perTarget"), ...
+                struct('bodyRotationMode',["spin","coneSpin"]),struct('spinFrequencyHz',-1), ...
+                struct('spinFrequencyHz',NaN),struct('swingFrequencyHz',"1"), ...
+                struct('precessionFrequencyHz',[1 2]),struct('precessionHalfAngleDeg',90), ...
+                struct('swingAngleMinDeg',-90),struct('swingAngleMaxDeg',90), ...
+                struct('swingAngleMinDeg',6),struct('swingAngleMinDeg',2,'swingAngleMaxDeg',1), ...
+                struct('omegaBody_B',[0 Inf 0]),struct('omegaBody_B',[1 2])};
+            for k = 1:numel(invalid)
+                cfg.customTargets.microMotion = invalid{k};
+                tc.verifyError(@() bench_apply_targets_config(sim,cfg),'bench:TargetMicroMotion');
+            end
         end
 
         function test_invalid_targets(tc)

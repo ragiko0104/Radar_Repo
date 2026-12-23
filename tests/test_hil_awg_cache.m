@@ -46,6 +46,142 @@ tc.verifyEqual([profile.targets.v_Mach],speeds/(sim.constants.Mach*cosd(45)),'Ab
 tc.verifyEqual([profile.targets.a_g],accels/(sim.constants.g*cosd(45)),'AbsTol',1e-13);
 end
 
+function test_multimode10_cache(tc)
+%TEST_MULTIMODE10_CACHE 核对逐目标真值、紧凑建库、断点及模拟回放。
+% 功能说明：用同一份十目标档案检查波形源和清单，改变单项参数应拒绝续建。
+% 输入参数：tc 为标量测试用例。
+% 输出参数：无。
+temporary = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+folder = fullfile(string(temporary.Folder),'multimode');
+cfg = struct('libraryDir',folder,'targetsJson',fullfile(tc.TestData.profiles,'targets_multimode10_110km.json'), ...
+    'bodyRotationMode',"perTarget",'frameEpochsSec',0.1,'compactZeroRuns',true,'useMock',true,'fixedPeakScale',32);
+[sim,summary] = bench_apply_targets_config(rv_isar_default_config(),cfg);
+sim.isar.Na = 1;
+sim.isar.bodyRotationMode = cfg.bodyRotationMode;
+sim.switches.runMode = "both";
+hilCfg = hil_default_config(struct('simCfg',sim,'tx',struct('waveformType',"composite_rf",'frameEpochsSec',0.1)));
+scene = rv_isar_build_scene(hilCfg.simCfg);
+stream = hil_stream_composite_rf(scene,hilCfg,struct('fixedPeakScale',cfg.fixedPeakScale));
+settings = stream.isarScene.microMotion;
+tc.verifyEqual(settings.mode,"perTarget");
+tc.verifySize(settings.perTarget,[10 1]);
+for k = 1:10
+    motion = summary.targets(k).microMotion;
+    target = stream.isarScene.targetsISAR(k);
+    meta = target.metadata.isarMicroMotion;
+    kin = target.centerStateFcn(target,stream.isarScene.radarState,stream.isarScene.pulseTimeSec);
+    tc.verifyEqual(stream.isarScene.scattererState{k}.kinematics.C_IB,kin.C_IB,'AbsTol',1e-12);
+    tc.verifyEqual(rmfield(meta,'truth'),settings.perTarget(k));
+    tc.verifyEqual(meta.mode,string(motion.bodyRotationMode));
+    tc.verifyEqual(meta.pivot,"bodyOrigin");
+    tc.verifyEqual(meta.truth.mode,meta.mode);
+    for name = string(fieldnames(rmfield(motion,'bodyRotationMode'))).'
+        tc.verifyEqual(meta.(name),motion.(name));
+    end
+    tc.verifyEqual([meta.truth.spinFrequencyHz meta.truth.coningFrequencyHz meta.truth.swingFrequencyHz], ...
+        [meta.spinFrequencyHz meta.precessionFrequencyHz meta.swingFrequencyHz],'AbsTol',1e-12);
+    tc.verifyEqual(rad2deg([meta.truth.coningHalfAngleRad meta.truth.swingAngleMinRad meta.truth.swingAngleMaxRad]), ...
+        [meta.precessionHalfAngleDeg meta.swingAngleMinDeg meta.swingAngleMaxDeg],'AbsTol',1e-12);
+end
+
+bench_awg_cache_build(cfg);
+manifestPath = fullfile(folder,'waveform_library.json');
+cache = jsondecode(fileread(manifestPath));
+tc.verifyEqual(cache.bodyRotationMode,'perTarget');
+tc.verifyEqual(cache.storageFormat,'compact_zero_runs');
+tc.verifyEqual(cache.targets,jsondecode(jsonencode(summary.targets)));
+tc.verifyEqual(cache.frames.status,'completed');
+changed = rmfield(cfg,'targetsJson');
+changed.customTargets = summary.targets;
+changed.customTargets(9).microMotion.swingFrequencyHz = 2.9;
+tc.verifyError(@() bench_awg_cache_build(changed),'bench:CacheMismatch');
+tc.verifyEqual(jsondecode(fileread(manifestPath)),cache);
+verify_compact_resume(tc,cfg,cache,1);
+resumed = bench_awg_cache_build(rmfield(cfg,'bodyRotationMode'));
+tc.verifyEqual(resumed.targets,cache.targets);
+result = bench_awg_tx(struct('useMock',true,'fromCacheDir',folder,'epochSec',0.1));
+tc.verifyEqual(result.bodyRotationMode,"perTarget");
+tc.verifyEqual(result.targets,cache.targets);
+tc.verifyTrue(result.upload.compactZeroRuns);
+tc.verifyEqual(result.upload.logicalTotalSamples,cache.frameSamplesAwg);
+tc.verifyEqual(result.upload.totalBytesSent,cache.frames.activeBytes+2*cache.zeroTileSamples);
+cache.targets(3).microMotion = rmfield(cache.targets(3).microMotion,'bodyRotationMode');
+writelines(string(jsonencode(cache)),manifestPath,'Encoding','UTF-8');
+tc.verifyError(@() bench_awg_cache_build(cfg),'bench:CacheMismatch');
+tc.verifyError(@() bench_awg_tx(struct('useMock',true,'fromCacheDir',folder,'epochSec',0.1)), ...
+    'bench:CacheFormat');
+end
+
+function test_multimode10_rcs_aspect(tc)
+%TEST_MULTIMODE10_RCS_ASPECT 校验十目标微动期间的 FEKO 查表视角裕度。
+% 功能说明：按台架初始姿态加载逐目标微动，检查各慢时间点距表边界至少 0.5°。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无。
+file = fullfile(tc.TestData.profiles,'targets_multimode10_110km.json');
+[sim,summary] = bench_apply_targets_config(rv_isar_default_config(),struct('targetsJson',file));
+sim.isar.bodyRotationMode = "perTarget";
+sim.scatterer.modelTypes = "rcs_cone";
+sim.scatterer.overrides.initialAttitudeYprRad = [-3*pi/4,pi/2,0];
+scene = rv_isar_build_scene(sim);
+targets = isar_apply_micro_motion(scene.targets,scene.cfgISAR);
+tc.assertNumElements(targets,10);
+slowTimeSec = (0:0.05:1.85).';
+for k = 1:numel(targets)
+    [~,kin] = rcs_eval_aspect_gain(targets(k),scene.radarState,slowTimeSec);
+    tc.verifySize(kin.phiDeg,size(slowTimeSec));
+    marginDeg = min(kin.phiDeg-33,57-kin.phiDeg);
+    tc.verifyGreaterThanOrEqual(marginDeg,0.5-1e-10,sprintf('T%d',summary.targets(k).id));
+end
+end
+
+function test_per_target_overrides(tc)
+%TEST_PER_TARGET_OVERRIDES 检查继承、混合恒角速度、同模式及错误配置。
+% 功能说明：分别用 cell 和结构数组覆盖，同时检查空覆盖仍走全局路径。
+% 输入参数：tc 为标量测试用例。
+% 输出参数：无。
+sim = rv_isar_default_config();
+sim.targets.targetIndices = [1 2];
+sim.isar.bodyRotationMode = "coneSpin";
+sim.isar.spinFrequencyHz = 3;
+scene = rv_isar_build_scene(sim);
+cfg = scene.cfgISAR;
+[~,globalSettings] = isar_apply_micro_motion(scene.targets,cfg);
+cfg.perTargetMicroMotion = {};
+[~,emptySettings] = isar_apply_micro_motion(scene.targets,cfg);
+tc.verifyEqual(emptySettings,globalSettings);
+tc.verifyFalse(isfield(emptySettings,'perTarget'));
+cfg.perTargetMicroMotion = struct('spinFrequencyHz',{4;5});
+[~,settings] = isar_apply_micro_motion(scene.targets,cfg);
+tc.verifyEqual(settings.mode,"coneSpin");
+tc.verifyEqual([settings.perTarget.spinFrequencyHz],[4 5]);
+tc.verifyEqual([settings.perTarget.precessionHalfAngleDeg],repmat(cfg.precessionHalfAngleDeg,1,2));
+cfg.perTargetMicroMotion = {struct('bodyRotationMode',"constantBodyRate",'omegaBody_B',[0;0;2*pi]);struct()};
+[targets,settings] = isar_apply_micro_motion(scene.targets,cfg);
+tc.verifyEqual(settings.mode,"perTarget");
+tc.verifyEqual([settings.perTarget.spinFrequencyHz],[1 3]);
+tc.verifyEqual(targets(1).metadata.isarMicroMotion.truth.omegaBody_B,[0 0 2*pi]);
+tc.verifyEqual(targets(2).metadata.isarMicroMotion.mode,"coneSpin");
+direct = sim.isar;
+direct.perTargetMicroMotion = {struct('bodyRotationMode',"constantBodyRate");struct()};
+[~,fallback] = isar_apply_micro_motion(scene.targets,direct);
+tc.verifyEqual(fallback.perTarget(1).omegaBody_B,[0 6*pi 0]);
+id = 'RadarProject:ISARMotion:PerTarget';
+cfg.bodyRotationMode = "perTarget";
+tc.verifyError(@() isar_apply_micro_motion(scene.targets,cfg),id);
+cfg.perTargetMicroMotion = {struct('bodyRotationMode',"spin")};
+tc.verifyError(@() isar_apply_micro_motion(scene.targets,cfg),id);
+cfg.perTargetMicroMotion = [];
+tc.verifyError(@() isar_apply_micro_motion(scene.targets,cfg),id);
+temporary = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+build = struct('libraryDir',temporary.Folder,'useMock',true,'bodyRotationMode',"perTarget");
+tc.verifyError(@() bench_awg_cache_build(build),'bench:CacheConfig');
+build.customTargets = struct('R0_m',{10050,11550},'v_Mach',1,'microMotion',{struct('bodyRotationMode','spin'),struct()});
+tc.verifyError(@() bench_awg_cache_build(build),'bench:CacheConfig');
+build.customTargets(2).microMotion.bodyRotationMode = 'coneSpin';
+build.spinFrequencyHz = 0;
+tc.verifyError(@() bench_awg_cache_build(build),'bench:CacheConfig');
+end
+
 function test_fixed_peak_no_scan(tc)
 %TEST_FIXED_PEAK_NO_SCAN 禁止固定缩放回退至任何峰值扫描。
 % 功能说明：将扫描回调设为报错函数，分别检查两种归一化模式。
@@ -62,6 +198,41 @@ for mode = ["exactScan","marginEstimate"]
     hilCfg = hil_default_config(struct('simCfg',sim,'tx',struct('normalizationMode',mode)));
     stream = hil_stream_composite_rf(scene,hilCfg,options);
     tc.verifyEqual(stream.peakScale,3.25);
+end
+end
+
+function test_first_frame_scan_reuse(tc)
+%TEST_FIRST_FRAME_SCAN_REUSE 对照固定除数逐字节检查首帧的两种存储格式。
+% 功能说明：用单个静止 RCS 目标缩短合成时间，降低全库余量以同时验证削波计数。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase。
+% 输出参数：无。
+temporary = tc.applyFixture(matlab.unittest.fixtures.TemporaryFolderFixture);
+root = string(temporary.Folder);
+cfg = struct('useMock',true,'targetModel',"rcs10",'frameEpochsSec',0, ...
+    'customTargets',struct('R0_m',10050,'v_Mach',0),'headroomScale',0.9);
+for format = ["raw","compact_zero_runs"]
+    cfg.compactZeroRuns = format=="compact_zero_runs";
+    cfg.libraryDir = fullfile(root,format);
+    log = evalc('scanned = bench_awg_cache_build(cfg);');
+    tc.verifyEqual(count(log,'RF exactScan complete:'),1);
+    tc.verifyEqual(scanned.storageFormat,format);
+    tc.verifyEqual(scanned.peakScale,scanned.frames.maxAbsRaw*cfg.headroomScale,'RelTol',1e-12);
+    tc.verifyGreaterThan(scanned.frames.clippedSamples,0);
+
+    fixedCfg = cfg;
+    fixedCfg.libraryDir = fullfile(root,format+"_fixed");
+    fixedCfg.fixedPeakScale = scanned.peakScale;
+    log = evalc('fixed = bench_awg_cache_build(fixedCfg);');
+    tc.verifyFalse(contains(log,'exactScan'));
+    tc.verifyEqual(scanned.frames.clippedSamples,fixed.frames.clippedSamples);
+    tc.verifyEqual(scanned.frames.maxAbsRaw,fixed.frames.maxAbsRaw,'RelTol',1e-12);
+    compare_bytes(tc,fullfile(cfg.libraryDir,scanned.frames.fileName), ...
+        fullfile(fixedCfg.libraryDir,fixed.frames.fileName));
+    if cfg.compactZeroRuns
+        tc.verifyLessThan(scanned.frames.activeBytes,scanned.frameBytes);
+        compare_bytes(tc,fullfile(cfg.libraryDir,scanned.frames.runsFileName), ...
+            fullfile(fixedCfg.libraryDir,fixed.frames.runsFileName));
+    end
 end
 end
 
@@ -178,37 +349,7 @@ changed = cfg;
 changed.minZeroRunTiles = 13;
 tc.verifyError(@() bench_awg_cache_build(changed),'bench:CacheMismatch');
 
-state = cache.frames(2);
-bin = fullfile(folder,state.fileName);
-part = bin+".part";
-indexPath = fullfile(folder,state.runsFileName);
-statePath = fullfile(folder,'frame_0002_0p1000s.state.json');
-original = jsondecode(fileread(indexPath));
-state.status = 'running';
-state.completedChunks = floor(cache.totalChunks/2);
-limit = state.completedChunks*cache.chunkSamples;
-last = find(cumsum([original.runs.samples])>=limit,1);
-prefix = original.runs(1:last);
-prefix(end).samples = limit-sum([prefix(1:end-1).samples]);
-if strcmp(prefix(end).kind,'zero')
-    prefix(end).loopCount = prefix(end).samples/cache.zeroTileSamples;
-end
-active = strcmp({prefix.kind},'active');
-state.activeSamples = sum([prefix(active).samples]);
-state.bytesWritten = 2*state.activeSamples;
-state.activeBytes = state.bytesWritten;
-state.activeSegments = nnz(active);
-state.compressionRatio = state.activeSamples/cache.frameSamplesAwg;
-state.runs = num2cell(prefix);
-write_dirty_prefix(bin,part,state.bytesWritten);
-delete(bin);
-delete(indexPath);
-writelines(string(jsonencode(state)),statePath,'Encoding','UTF-8');
-log = evalc('bench_awg_cache_build(cfg);');
-tc.verifyEqual(count(log,'AWG cache frame '),cache.totalChunks-state.completedChunks);
-tc.verifyFalse(isfile(part) || isfile(statePath));
-tc.verifyEqual(jsondecode(fileread(indexPath)),original);
-tc.verifyEqual(dir(bin).bytes,original.activeBytes);
+[original,indexPath] = verify_compact_resume(tc,cfg,cache,2);
 tx = struct('fromCacheDir',folder,'sessionDir',root,'useMock',true,'cyclicSequence',true, ...
     'framesPerBatch',3,'overlapFrames',0,'playbackMode',"arb");
 tc.verifyError(@() bench_awg_tx(tx),'bench:AwgConfig');
@@ -240,6 +381,45 @@ bad = original;
 bad.runs(1).fileOffsetBytes = 2;
 writelines(string(jsonencode(bad)),indexPath,'Encoding','UTF-8');
 tc.verifyError(@() bench_awg_tx(single),'hil:CacheRuns');
+end
+
+function [original,indexPath] = verify_compact_resume(tc,cfg,cache,index)
+%VERIFY_COMPACT_RESUME 模拟紧凑帧部分写入后续建。
+% 功能说明：截取前半段并附加脏尾，核对实际重写块数、载荷长度和索引。
+% 输入参数：tc 为测试用例，cfg 和 cache 为配置与清单，index 为一基帧号。
+% 输出参数：original 为原始段索引，indexPath 为索引文件路径。
+folder = cfg.libraryDir;
+state = cache.frames(index);
+bin = fullfile(folder,state.fileName);
+part = bin+".part";
+indexPath = fullfile(folder,state.runsFileName);
+statePath = replace(bin,".cbin",".state.json");
+original = jsondecode(fileread(indexPath));
+state.status = 'running';
+state.completedChunks = floor(cache.totalChunks/2);
+limit = state.completedChunks*cache.chunkSamples;
+last = find(cumsum([original.runs.samples])>=limit,1);
+prefix = original.runs(1:last);
+prefix(end).samples = limit-sum([prefix(1:end-1).samples]);
+if strcmp(prefix(end).kind,'zero')
+    prefix(end).loopCount = prefix(end).samples/cache.zeroTileSamples;
+end
+active = strcmp({prefix.kind},'active');
+state.activeSamples = sum([prefix(active).samples]);
+state.bytesWritten = 2*state.activeSamples;
+state.activeBytes = state.bytesWritten;
+state.activeSegments = nnz(active);
+state.compressionRatio = state.activeSamples/cache.frameSamplesAwg;
+state.runs = num2cell(prefix);
+write_dirty_prefix(bin,part,state.bytesWritten);
+delete(bin);
+delete(indexPath);
+writelines(string(jsonencode(state)),statePath,'Encoding','UTF-8');
+log = evalc('bench_awg_cache_build(cfg);');
+tc.verifyEqual(count(log,'AWG cache frame '),cache.totalChunks-state.completedChunks);
+tc.verifyFalse(isfile(part) || isfile(statePath));
+tc.verifyEqual(jsondecode(fileread(indexPath)),original);
+tc.verifyEqual(dir(bin).bytes,original.activeBytes);
 end
 
 function compare_expanded_sequence(tc,snap,paths,frameBytes)

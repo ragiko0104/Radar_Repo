@@ -2,13 +2,14 @@ function library = bench_awg_cache_build(cfg)
 %BENCH_AWG_CACHE_BUILD 离线生成按历元分帧、可逐块接续的双标记波形库。
 %
 % 功能说明：
-%   只扫描第一帧，固定全库归一化除数。每块小端 int16 关闭文件后再
+%   只扫描第一帧，复用扫描流写首帧，固定全库归一化除数。每块小端 int16 关闭文件后再
 %   原子提交断点；重启核对库配置和断点，丢弃未提交尾部。不连接仪器。
 %
 % 输入参数：
 %   cfg - UTF-8 JSON 文件路径或 1×1 struct。必填 libraryDir。targetModel
 %         默认 zxt4，可选 rcs10；bodyRotationMode 默认 coneSwingSpin，也可
-%         为 spin、coneSpin、swingSpin。frameEpochsSec 为严格递增非负秒向量
+%         为 spin、coneSpin、swingSpin 或 perTarget。perTarget 要求逐目标
+%         给出模式且不能传全局微动标量。frameEpochsSec 为严格递增非负秒向量
 %         （默认 0:0.2:2）。targetsJson、targetIndices、customTargets 任选
 %         一种，默认全部目标。headroomScale 默认 1.20，fixedPeakScale 默认
 %         []，非空时直接指定正有限除数。maxThreads 默认 []（不限制），
@@ -33,6 +34,7 @@ if ~isstruct(cfg)
     cfg = jsondecode(fileread(cfg,'Encoding','UTF-8'));
 end
 validateattributes(cfg,{'struct'},{'scalar'});
+modeSpecified = isfield(cfg,'bodyRotationMode');
 defaults = struct('libraryDir',"",'targetModel',"zxt4",'bodyRotationMode',"coneSwingSpin", ...
     'frameEpochsSec',0:0.2:2,'targetsJson',"",'targetIndices',[],'customTargets',[], ...
     'spinFrequencyHz',[],'precessionFrequencyHz',[],'precessionHalfAngleDeg',[], ...
@@ -52,7 +54,7 @@ mustBeTextScalar(cfg.bodyRotationMode);
 model = string(cfg.targetModel);
 motion = string(cfg.bodyRotationMode);
 mustBeMember(model,["zxt4","rcs10"]);
-mustBeMember(motion,["spin","coneSpin","swingSpin","coneSwingSpin"]);
+mustBeMember(motion,["spin","coneSpin","swingSpin","coneSwingSpin","perTarget"]);
 validateattributes(cfg.frameEpochsSec,{'numeric'},{'real','finite','vector','nonempty','nonnegative','increasing'});
 epochs = double(cfg.frameEpochsSec(:));
 validateattributes(cfg.useMock,{'logical'},{'scalar'});
@@ -69,12 +71,16 @@ if ~isempty(cfg.maxThreads)
     previousThreads = maxNumCompThreads(cfg.maxThreads);
     threadGuard = onCleanup(@() maxNumCompThreads(previousThreads));
 end
-[sim,summary] = bench_apply_targets_config(rv_isar_default_config(),cfg);
+sim = rv_isar_default_config();
 fields = ["spinFrequencyHz","precessionFrequencyHz","precessionHalfAngleDeg", ...
     "swingFrequencyHz","swingAngleMinDeg","swingAngleMaxDeg"];
+hasGlobalOverride = false;
 for name = fields
     defaultMotion.(name) = sim.isar.(name);
     if ~isempty(cfg.(name))
+        assert(motion~="perTarget",'bench:CacheConfig', ...
+            'perTarget 模式不能同时指定全局 %s，请在各目标的 microMotion 中设置。',name);
+        hasGlobalOverride = true;
         validateattributes(cfg.(name),{'numeric'},{'real','finite','scalar'},mfilename,char(name));
         sim.isar.(name) = double(cfg.(name));
     end
@@ -84,6 +90,15 @@ assert(params.spinFrequencyHz>=0 && params.precessionHalfAngleDeg>=0 && ...
     params.precessionFrequencyHz>0 && params.swingFrequencyHz>0 && ...
     params.swingAngleMaxDeg>=params.swingAngleMinDeg,'bench:CacheConfig', ...
     '自旋频率与进动半角须非负，进动和摆动频率须为正，摆动上限须不低于下限。');
+% 先落实全局值，使只覆盖一侧摆角的目标按实际上下限校验。
+[sim,summary] = bench_apply_targets_config(sim,cfg);
+allModes = isfield(sim.isar,'perTargetMicroMotion') && ...
+    all(cellfun(@(m) isfield(m,'bodyRotationMode'),sim.isar.perTargetMicroMotion));
+if ~modeSpecified && ~hasGlobalOverride && allModes
+    motion = "perTarget";
+end
+assert(motion~="perTarget" || allModes,'bench:CacheConfig', ...
+    'perTarget 要求每个目标在 microMotion 中指定有效的 bodyRotationMode。');
 sim.switches.runMode = "both";
 sim.isar.bodyRotationMode = motion;
 if model=="rcs10"
@@ -150,11 +165,13 @@ try
         else
             check_stop(stopPath);
             hilCfg.tx.frameEpochsSec = epochs(index);
+            scanStream = [];
             if isempty(library.peakScale)
                 assert(index==1 && ~isfile(partPath) && ~isfile(statePath),'bench:CacheScale','缺少全库缩放。');
                 publish_progress(progressPath,progress,library,timer,written);
                 fprintf('AWG cache exactScan: %s\n',binPath);
-                library.peakScale = first_peak(scene,hilCfg,stopPath)*double(cfg.headroomScale);
+                [peak,scanStream] = first_peak(scene,hilCfg,stopPath);
+                library.peakScale = peak*double(cfg.headroomScale);
                 validateattributes(library.peakScale,{'double'},{'real','finite','scalar','positive'});
                 publish_json(manifestPath,library);
                 progress.scanSec = toc(timer);
@@ -165,7 +182,9 @@ try
             publish_json(manifestPath,library);
             publish_progress(progressPath,progress,library,timer,written);
             check_stop(stopPath);
-            if frame.completedChunks<plan.numChunks
+            if ~isempty(scanStream) && frame.completedChunks==0
+                stream = scanStream;
+            elseif frame.completedChunks<plan.numChunks
                 stream = hil_stream_composite_rf(scene,hilCfg,struct('fixedPeakScale',library.peakScale));
             end
             for chunk = frame.completedChunks+1:plan.numChunks
@@ -182,6 +201,7 @@ try
                 fprintf('AWG cache frame %d/%d chunk %d/%d bytes=%d clipped=%d\n', ...
                     index,numel(epochs),chunk,plan.numChunks,frame.bytesWritten,frame.clippedSamples);
             end
+            clear stream scanStream  % 释放闭包持有的脉冲缓存，再为下一帧查询可用内存。
             if cfg.compactZeroRuns
                 assert(isfile(partPath) && file_bytes(partPath)==frame.activeBytes, ...
                     'bench:CacheSize','有效段文件长度不符：%s',partPath);
@@ -236,13 +256,13 @@ else
 end
 end
 
-function peak = first_peak(scene,hilCfg,stopPath)
-%FIRST_PEAK 扫描首帧并释放扫描阶段的缓存。
-% 功能说明：去掉流的默认余量，返回首帧未归一化峰值。
+function [peak,scanStream] = first_peak(scene,hilCfg,stopPath)
+%FIRST_PEAK 扫描首帧并保留带脉冲缓存的流。
+% 功能说明：去掉流的默认余量，保留原流供首帧写块时复用。
 % 输入参数：scene、hilCfg 为标量场景与 HIL 配置，stopPath 为停止标记路径。
-% 输出参数：peak 为正有限 double 标量，原始波形幅度。
-scan = hil_stream_composite_rf(scene,hilCfg,struct('scanProgressFcn',@() check_stop(stopPath)));
-peak = scan.peakScale/hilCfg.tx.peakHeadroom;
+% 输出参数：peak 为正有限 double 标量，原始波形幅度。scanStream 为 1×1 struct。
+scanStream = hil_stream_composite_rf(scene,hilCfg,struct('scanProgressFcn',@() check_stop(stopPath)));
+peak = scanStream.peakScale/hilCfg.tx.peakHeadroom;
 end
 
 function library = open_library(folder,manifestPath,header,defaultMotion)
@@ -260,10 +280,13 @@ if isfile(manifestPath)
     library = jsondecode(fileread(manifestPath,'Encoding','UTF-8'));
     expected = jsondecode(jsonencode(header));
     if ~isfield(library,'storageFormat'), library.storageFormat = 'raw'; end
-    if strcmp(library.storageFormat,'raw') && ~isfield(library,'microMotionParams')
+    if strcmp(library.storageFormat,'raw') && ~isfield(library,'microMotionParams') && ...
+            ~isfield(header.targets,'microMotion')
         % 旧版原始库只能以工程默认微动接续，禁止用覆盖值补写历史参数。
         library.microMotionParams = defaultMotion;
     end
+    % targets 的每个外层结构体字段一致，嵌套覆盖的字段可不同。
+    % 两侧均按同一 JSON 解码规则比较，保留目标顺序、空覆盖及所有微动真值。
     for name = string(fieldnames(expected)).'
         assert(isfield(library,name) && isequaln(library.(name),expected.(name)), ...
             'bench:CacheMismatch','已有波形库的 %s 不一致，请改用新目录。',name);
@@ -402,8 +425,12 @@ function [frame,runs] = append_chunk(partPath,frame,runs,stream,chunk,hilCfg,hea
 [analog,offset,count] = stream.getChunk(chunk);
 assert(offset==frame.completedChunks*header.chunkSamples && numel(analog)==count && ...
     count==min(header.chunkSamples,header.frameSamplesAwg-offset),'bench:CacheOffset','波形块不连续。');
+% 扫描流按自身余量归一化。先还原原始峰值，再按全库除数统计削波和量化。
+frame.maxAbsRaw = max(frame.maxAbsRaw,max(abs(analog))*stream.peakScale);
+if stream.peakScale ~= frame.peakScale
+    analog = analog .* (stream.peakScale / frame.peakScale);
+end
 packed = hil_build_marker_chunk(analog,offset,stream.plan,hilCfg);
-frame.maxAbsRaw = max(frame.maxAbsRaw,max(abs(analog))*frame.peakScale);
 frame.clippedSamples = frame.clippedSamples+nnz(abs(analog)>1);
 frame.completedChunks = chunk;
 if header.storageFormat=="compact_zero_runs"

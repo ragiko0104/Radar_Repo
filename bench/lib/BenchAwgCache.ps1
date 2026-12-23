@@ -49,7 +49,7 @@ function Test-CacheIdentity {
 function Start-CacheBuild {
     param([string]$Folder,[string]$JobPath,$BuildOptions = @{})
     $profileData = Import-BenchProfile $Profile
-    $motion = @('spin','coneSpin','swingSpin','coneSwingSpin') -eq $MicroMotionMode
+    $motion = @('spin','coneSpin','swingSpin','coneSwingSpin','perTarget') -eq $MicroMotionMode
     $times = if ($Epochs) { ConvertTo-BenchEpochs $Epochs } else { ConvertTo-BenchEpochs '0:0.2:2' }
     if (@($times)[0] -lt 0) { throw 'Epochs must be nonnegative' }
     $config = @{libraryDir=$Folder; targetModel=$TargetModel.ToLowerInvariant(); bodyRotationMode=$motion[0]; frameEpochsSec=@($times)}

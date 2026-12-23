@@ -19,7 +19,10 @@ function reference = isarpath_prior_phase(cfg, prior, t, p, shifts, mode, cropCe
 %   prior  - 1×1 struct，单目标运动先验，使用：
 %              .epochSec          1×1 double，先验参考时刻 (s)
 %              .rangeM            1×1 double，参考时刻斜距 (m)
-%              .velocityMps       1×1 double，参考时刻径向速度 (m/s)
+%              .velocityMps       1×1 double，MODEL_CV / MODEL_CA 参考时刻目标径向速度 (m/s)
+%              .processingVelocityMps 可选有限实数标量，.2 板处理 G2 时域截窗、G3 色散
+%                                补偿和 G5 频窗所用的锁存速度 (m/s)。缺省或为空时
+%                                使用 .velocityMps，不改变目标运动学轨迹。
 %              .accelerationMps2  1×1 double，径向加速度 (m/s^2，仅 MODEL_CA 使用)
 %              .loStartSec        1×1 double，局部本振起始时刻 (s)
 %              .loStartSecPerPulse 可选 Na×1 double，逐脉冲实际起点 (s，不含附加时延)
@@ -39,11 +42,20 @@ function reference = isarpath_prior_phase(cfg, prior, t, p, shifts, mode, cropCe
 %     .method               1×1 string，相位求值方法标识字符串
 %     .accelerationUsedMps2 1×1 double，本次计算实际采用的径向加速度 (m/s^2)
 
-%% 1. 解析先验加速度（MODEL_CV 强制为 0，MODEL_CA 使用 prior.accelerationMps2）
+%% 1. 分别解析目标运动学先验和硬件处理速度
 accelerationMps2 = 0;
 if string(mode) == "MODEL_CA"
     accelerationMps2 = prior.accelerationMps2;
 end
+
+procVelocityMps = prior.velocityMps;
+if isfield(prior,'processingVelocityMps') && ~isempty(prior.processingVelocityMps)
+    validateattributes(prior.processingVelocityMps,{'numeric'},{'scalar','real','finite'}, ...
+        mfilename,'prior.processingVelocityMps');
+    procVelocityMps = double(prior.processingVelocityMps);
+end
+procPrior = prior;
+procPrior.velocityMps = procVelocityMps;
 
 pulseOffsetSec = t(:) - prior.epochSec;
 hasStarts = isfield(prior,'loStartSecPerPulse') && ~isempty(prior.loStartSecPerPulse);
@@ -63,7 +75,7 @@ end
 foldBeat = moving || fixedCrop || partial;
 txDelay = 0;
 if partial
-    [segmentStartIndex, fWindowHz, loStart] = isarpath_partial_window(cfg,prior,t,p);
+    [segmentStartIndex, fWindowHz, loStart] = isarpath_partial_window(cfg,procPrior,t,p);
 elseif moving
     loStart = prior.loStartSec + zeros(size(pulseOffsetSec));
     if hasStarts
@@ -87,7 +99,7 @@ if ~partial
         ones(size(pulseOffsetSec));
     if p.timeWindowMode == "MOVING_PULSE"
         segmentStartIndex = round( ...
-            (prior.loStartSec + 2 * prior.velocityMps * pulseOffsetSec / cfg.propagationSpeed - ...
+            (prior.loStartSec + 2 * procVelocityMps * pulseOffsetSec / cfg.propagationSpeed - ...
             p.timeMarginSamples / cfg.fs_scope) * cfg.fs_scope) + 1;
     end
 end
@@ -136,19 +148,19 @@ dispersionCycles = zeros(size(pulseOffsetSec));
 dispersionHz     = zeros(size(pulseOffsetSec));
 if p.dispersionCompensationEnabled && partial
     % 与 G3 一致，radar.doppler_dispersion_cmp 内部固定 c = 3e8 m/s。
-    dispersionScale = 2 * prior.velocityMps / 3e8;
+    dispersionScale = 2 * procVelocityMps / 3e8;
     if prior.beatOffsetHz < 0, dispersionScale = -dispersionScale; end
     dispersionCycles = dispersionScale * (cfg.kr * localWindowTimeSec.^2 + fWindowHz .* localWindowTimeSec);
     dispersionHz = dispersionScale * (2 * cfg.kr * localWindowTimeSec + fWindowHz);
 elseif p.dispersionCompensationEnabled
-    dispersionScale  = 2 * prior.velocityMps / cfg.propagationSpeed;
+    dispersionScale  = 2 * procVelocityMps / cfg.propagationSpeed;
     dispersionCycles = dispersionScale * (cfg.kr * localWindowTimeSec.^2 + cfg.fL * localWindowTimeSec);
     dispersionHz     = dispersionScale * (2 * cfg.kr * localWindowTimeSec + cfg.fL);
 end
 
 %% 6. 扣除随动截取中心 + RCMC 对齐对应的 FFT 坐标相位，生成单位模值复补偿因子
 if nargin < 7 || isempty(cropCenterBins)
-    [~,cropCenterBins] = isarpath_form_hrrp([],cfg,prior,t,p);
+    [~,cropCenterBins] = isarpath_form_hrrp([],cfg,procPrior,t,p);
 else
     validateattributes(cropCenterBins,{'numeric'},{'vector','numel',numel(t),'finite','real','integer'});
     cropCenterBins = cropCenterBins(:);

@@ -18,6 +18,10 @@ function stream = hil_stream_isar_rf(scene, hilCfg, options)
 %             相干幅度（无量纲），默认全 1。fixedPeakScale 默认 []，传正有限
 %             标量时直接用作归一化除数，不扫描峰值。scanProgressFcn 默认 []，
 %             非空时在每个扫描块前调用无参函数，可用于检查取消请求。
+%             rcsCacheCapacityBytes 为可选正有限数值标量（字节），优先于
+%             环境变量 HIL_RCS_CACHE_MIB（MiB）。默认按 Windows 可用物理
+%             内存的 15% 取整至 MiB，限制在 512 MiB 至 12 GiB，其他平台
+%             或查询失败时使用 512 MiB。
 %
 % 输出参数：
 %   stream - 1×1 struct，含 plan、isarScene、peakScale、numChunks。
@@ -165,7 +169,7 @@ end
 scanLength = 131072;
 exactScan = strcmp(tx.normalizationMode, 'exactScan');
 if any(isRcs)
-    [rf.readRcs, getRcsCacheStats] = rcs_pulse_cache();
+    [rf.readRcs, getRcsCacheStats] = rcs_pulse_cache(options);
     if ~isfield(rf,'aspectEpochSec'), rf.aspectEpochSec = rf.epochSec; end
     % 每个连续交集内按目标扫描一次，避免长脉冲缓存淘汰后每 131072 点重算。
     scanLength = plan.chunkSamples;
@@ -420,16 +424,46 @@ else
 end
 end
 
-function [read, getStats] = rcs_pulse_cache()
+function capacityBytes = rcs_cache_capacity(options)
+%RCS_CACHE_CAPACITY 确定单个 RCS 流的样点缓存预算。
+% 功能说明：依次使用显式配置、有效环境变量和宿主可用物理内存。
+% 输入参数：options - 1×1 struct，rcsCacheCapacityBytes 可选，单位为字节。
+% 输出参数：capacityBytes - 1×1 double，正有限缓存容量（字节）。
+if isfield(options,'rcsCacheCapacityBytes')
+    validateattributes(options.rcsCacheCapacityBytes,{'numeric'}, ...
+        {'real','scalar','finite','positive'},mfilename,'options.rcsCacheCapacityBytes');
+    capacityBytes = double(options.rcsCacheCapacityBytes);
+    return
+end
+capacityBytes = str2double(getenv('HIL_RCS_CACHE_MIB')) * 2^20;
+if isreal(capacityBytes) && isfinite(capacityBytes) && capacityBytes > 0
+    return
+end
+capacityBytes = 512 * 2^20;
+if ispc
+    try
+        [~,systemView] = memory();
+        availableBytes = double(systemView.PhysicalMemory.Available);
+        validateattributes(availableBytes,{'double'},{'real','scalar','finite','nonnegative'});
+        autoMiB = floor(0.15 * availableBytes / 2^20);
+        capacityBytes = min(12*1024, max(512, autoMiB)) * 2^20;
+    catch
+        % 内存查询不可用时保留 512 MiB 的默认容量。
+    end
+end
+end
+
+function [read, getStats] = rcs_pulse_cache(options)
 %RCS_PULSE_CACHE 创建流私有的稀疏脉冲读取器。
-% 功能说明：FIFO 缓存最多 256 发、512 MiB 的 single 样点，单发超限时仅保留该发。
-% 输入参数：无。
+% 功能说明：按字节预算和条目数进行 FIFO 淘汰，单发超限时仅保留该发。
+% 输入参数：options - 1×1 struct，缓存容量设置见 rcs_cache_capacity。
 % 输出参数：read(req) 返回实射频样点及公共算子的有符号支撑，淘汰后按原请求重建。
 %           getStats() 返回命中、未命中次数和样点缓存占用、上限（字节）。
 keys = [];
 entries = {};
 sampleCount = 0;
-capacityBytes = 512 * 2^20;
+capacityBytes = rcs_cache_capacity(options);
+maxEntries = max(256, floor(capacityBytes / 2^20));
 hits = 0;
 misses = 0;
 read = @get_pulse;
@@ -468,7 +502,7 @@ getStats = @get_stats;
         end
         misses = misses + 1;
         pulse = echo.pulses{1};
-        while ~isempty(keys) && (numel(keys) >= 256 || 4*(sampleCount + numel(pulse)) > capacityBytes)
+        while ~isempty(keys) && (numel(keys) >= maxEntries || 4*(sampleCount + numel(pulse)) > capacityBytes)
             sampleCount = sampleCount - numel(entries{1}.pulse);
             keys(1) = [];
             entries(1) = [];
