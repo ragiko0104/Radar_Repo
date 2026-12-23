@@ -12,19 +12,20 @@ function out = isar_identify_tip_mode(t, y, cfg, opts)
 %       H2  swing             A, fsw, psiW                  k = 5
 %       H3  precession+swing  all six                       k = 8
 %
-%   The four empirical F statistics each compare three added parameters:
+%   The first four empirical F statistics compare three added parameters.
+%   The joint test compares all six motion parameters against H0.
 %
 %       precession present?   F1 = ((RSS0 - RSS1)/3) / (RSS1/(n-5))
 %       swing alone?          F2 = ((RSS0 - RSS2)/3) / (RSS2/(n-5))
 %       swing given prec.?    F3 = ((RSS1 - RSS3)/3) / (RSS3/(n-8))
 %       prec. given swing?    F4 = ((RSS2 - RSS3)/3) / (RSS3/(n-8))
+%       joint motion?        F03 = ((RSS0 - RSS3)/6) / (RSS3/(n-8))
 %
 %   By default each comparison uses CFG.parsimonyF. CFG.swingPromotionF
-%   can override the F3 cutoff for promoting H1 to H3. The structure is
-%   then H3 if precession and swing, H1 if precession only, H2 if the
-%   swing-only model beats the static one and precession is absent, H0
-%   otherwise. With n >= 18, F3 above threshold and F4 at or below
-%   threshold select H2 first. The full ladder requires n > 8.
+%   can override the F3 cutoff for either promotion to H3. With n >= 18,
+%   F3 above threshold and F4 at or below threshold select H2 first.
+%   Only when both single-component tests fail can F03, F3 and F4
+%   jointly promote H0 to H3. The full ladder requires n > 8.
 %
 %   Why F and not BIC or a fixed amplitude threshold: the tracks are close to
 %   deterministic, so BIC over-selects on sub-0.1 Hz extraction artefacts, and
@@ -81,6 +82,7 @@ F3 = ((rss1 - rss3) / 3) / max(rss3 / (n - 8), realmin);
 % better than H1 even when there is no precession), which makes F1 fire on a
 % pure-swing scene.
 F4 = ((rss2 - rss3) / 3) / max(rss3 / (n - 8), realmin);
+F03 = ((rss0 - rss3) / 6) / max(rss3 / (n - 8), realmin);
 swingAlone = F2 > thr;
 precessionGivenSwing = F4 > thr;
 % Downgrade gate. Measured behaviour: a pure-swing scene gives F1 ~ 8e3 (>>
@@ -108,6 +110,9 @@ elseif F1 > thr
     end
 elseif swingAlone
     chosen = 3;
+elseif F03 > thr && F3 > swingPromotionF && F4 > thr
+    % Comparable tones can each mask the other in the single-mode residuals.
+    chosen = 4;
 else
     chosen = 1;
 end
@@ -120,14 +125,14 @@ out.precession = chosen == 2 || chosen == 4;
 out.fits = fits;
 out.ladder = struct('rssH0', rss0, 'rssH1', rss1, 'rssH2', rss2, ...
     'rssH3', rss3, 'Fprecession', F1, 'FswingAlone', F2, ...
-    'FswingGivenPrecession', F3, 'FprecessionGivenSwing', F4, ...
+    'FswingGivenPrecession', F3, 'FprecessionGivenSwing', F4, 'Fjoint', F03, ...
     'threshold', thr, 'swingPromotionF', swingPromotionF, 'downgradeEnabled', gateReliable);
 out.rssH1 = rss1;
 out.rssH3 = rss3;
 out.Fstat = F3;
 if verbose
     fprintf(['  ladder: F_prec %.1f  F_swingOnly %.1f  F_swingOnPrec %.1f' ...
-        '  F_precOnSwing %.1f  -> %s\n'], F1, F2, F3, F4, out.mode);
+        '  F_precOnSwing %.1f  F_joint %.1f  -> %s\n'], F1, F2, F3, F4, F03, out.mode);
 end
 end
 

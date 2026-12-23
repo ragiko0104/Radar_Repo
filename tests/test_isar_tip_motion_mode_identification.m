@@ -140,14 +140,43 @@ conservative.swingPromotionF = 40;
 idHistorical = isar_identify_tip_mode(track.receiveMidpointSec, track.extractedTipPeakHz, conservative);
 assert(idHistorical.model == "H1" && ~idHistorical.swing);
 check_experiment_scoring(tTrack, y2, y3, y);
+check_joint_promotion(cfg);
 fprintf('test_isar_tip_motion_mode_identification passed.\n');
+end
+
+function check_joint_promotion(cfg)
+%CHECK_JOINT_PROMOTION 验证两个异频分量互相掩蔽时的联合晋级及静态反例。
+% 功能说明：用 18 帧等幅多普勒双频轨迹复现两个单项检验同时未过门限的情形。
+% 输入参数：cfg 为标量识别配置结构。
+% 输出参数：无，判决或统计量不符时抛出断言。
+t = (0:17).' * 0.1;
+stream = RandStream('mt19937ar','Seed',0);
+noise = 5*randn(stream,size(t));
+% 小角度下多普勒幅度正比于角度乘频率，6°×1 Hz 与 4°×1.5 Hz 相当。
+y = isar_tip_motion_doppler(t,[1,6,4,1.5,1.2,0],cfg) + noise;
+id = isar_identify_tip_mode(t,y,cfg,struct('verbose',true));
+L = id.ladder;
+thr = cfg.parsimonyF;
+assert(isfield(L,'Fjoint') && L.Fprecession<=thr && L.FswingAlone<=thr);
+assert(L.Fjoint>thr && L.FswingGivenPrecession>thr && L.FprecessionGivenSwing>thr);
+expectedF = (L.rssH0/L.rssH3-1)*(numel(t)-8)/6;
+assert(abs(L.Fjoint-expectedF)<1e-12*expectedF && id.Fstat==L.FswingGivenPrecession);
+assert(id.model=="H3" && id.swing && id.precession);
+strict = cfg;
+strict.swingPromotionF = realmax;
+blocked = isar_identify_tip_mode(t,y,strict);
+assert(blocked.model=="H0" && blocked.ladder.Fjoint>thr && ~blocked.swing && ~blocked.precession);
+for track = [zeros(size(t)),noise]
+    quiet = isar_identify_tip_mode(t,track,cfg);
+    assert(quiet.model=="H0" && quiet.ladder.Fjoint<=thr && ~quiet.swing && ~quiet.precession);
+end
 end
 
 function check_experiment_scoring(t, precession, swing, composite)
 % Deliberately mismatched truth rows exercise full-mode scoring at the CSV entry.
 folder = tempname;
 mkdir(fullfile(folder, 'group1'));
-cleanup = onCleanup(@() rmdir(folder, 's')); %#ok<NASGU>
+cleanup = onCleanup(@() rmdir(folder, 's'));
 caseId = ["R1_a"; "R1_b"; "R1_c"];
 truth = table(caseId, ones(3,1), ["spin"; "combined"; "precession"], ...
     [0; 1.7; 2.7], [0; 3; 6.3], [0; 5; 0], [0; 1; 0], ...

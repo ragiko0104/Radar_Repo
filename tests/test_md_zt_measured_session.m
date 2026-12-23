@@ -77,6 +77,9 @@ end
 write_logs(tmp,t,ids,aTrue,delay,bias);
 opts = struct('targetIds',0,'associationGateM',100,'rcmcShifts',{shifts});
 full = md_zt_eval_measured_session(tmp,opts);
+assert(full.sessionInfo.wireIdOffset==0 && full.sessionInfo.wireIdAlignmentSource=="direct");
+assert(full.sessionInfo.phaseCompensationMode=="MODEL_CA" && ...
+    ~full.sessionInfo.useFittedVelocityPrior && full.sessionInfo.tipGateReference=="prior");
 T = full.summaryTable;
 tr = full.perTarget;
 assert(isscalar(tr) && T.numFrames==11 && T.status=="OK");
@@ -122,6 +125,11 @@ assert(isempty(primary.identification) && primary.accelerationSource=="velocity_
     abs(primary.aHat-aTrue)<1e-10 && isnan(short.summaryTable.rangeFitRmsM(1)));
 assert(max(abs(primary.tracksHz-referenceHz(1:2)))<1e-4);
 assert(all(cellfun(@(im) max(im(:))==1,primary.isarImages)) && numel(primary.varianceIsarImages)==2);
+varianceOpts = pairOpts;
+varianceOpts.phaseCompensationMode = "VARIANCE_UNIT";
+variance = md_zt_eval_measured_session(pairDir,varianceOpts);
+assert(variance.sessionInfo.phaseCompensationMode=="VARIANCE_UNIT" && ...
+    isequal(variance.perTarget(1).isarImages,primary.varianceIsarImages));
 
 % 只传 BIN 和显式首脉冲时刻，以及内存结构数组 / 逐历元 count，均应可用。
 bareDir = fullfile(tmp,'bins'); mkdir(bareDir);
@@ -129,6 +137,7 @@ copyfile(fullfile(pairDir,'cpi_*.bin'),bareDir);
 pairOpts.frameEpochsSec = t(1:2)+delay;
 pairOpts.rcmcSearchRadiusBins = 0;
 bare = md_zt_eval_measured_session(bareDir,pairOpts);
+assert(bare.sessionInfo.wireIdOffset==0 && bare.sessionInfo.wireIdAlignmentSource=="direct");
 idx = bare.sessionInfo.captureIndex;
 assert(~any(idx.viewerLogged) && isequal(idx.udpFrame,udpFrames) && isequal(idx.rxUnixNs,stamps));
 assert(~any(bare.perTarget(1).fitRecord.isCount) && ...
@@ -158,11 +167,193 @@ check_empty_gate(board);
 check_cycle_boundaries();
 check_cyclic_fallbacks(tmp);
 check_cyclic_sessions(tmp,board);
+check_wire_offset(tmp,board);
+check_peak_reference(board);
+check_fitted_velocity(board);
 fprintf(['PASS test_md_zt_measured_session: legacy 11-frame a=%.12g, absErr=%.3g m/s^2, ', ...
     'velocitySlope=%.12g m/s^2, rangeRMS=%.3g m, peakMaxErr=%.3g Hz, mode=%s; ', ...
     'pair a=%.12g m/s^2, status=%s; receiver timestamps %s, %s ns\n'], ...
     tr.aHat,abs(tr.aHat-aTrue),T.velSlopeAccelMps2,T.rangeFitRmsM, ...
     max(abs(tr.tracksHz-referenceHz)),T.selectedMode,primary.aHat,primary.status,stamps(1),stamps(2));
+end
+
+function check_wire_offset(tmp,board)
+%CHECK_WIRE_OFFSET 检查独立计数器的全槽匹配和回卷剔除。
+% 功能说明：九条 RV 记录的前八条外推到下一 CPI，仅回卷时外推描述符与场景不符。
+% 输入参数：tmp 为临时根目录，board 为板端配置结构。
+% 输出参数：无，关联、解卷或时间戳校验错误时抛出断言。
+folder = fullfile(tmp,'wire_offset');
+mkdir(folder);
+phase = [5:8,0:4].';
+dt = 0.1;
+delay = board.rv.Na*board.rv.Ta;
+cpi = (10455:10462).';
+wire = cpi+22204;
+lines = strings(size(cpi));
+names = strings(size(cpi));
+iq = zeros(32,1024,2);
+iq(:,513,:) = 100;
+csv = strings(1+2*numel(phase),1);
+csv(1) = "rx_unix_ns,frame_id,sequence,proc_latency_cycles,proc_latency_us,target_index,range_m,vel_mps,r_q5,v_q5";
+for k = 1:numel(phase)
+    rv = [10000+10*phase(k),100;16000-5*phase(k),-50];
+    src = wire(1)+k-2;
+    stamp = int64(1700000000)*int64(1000000000)+int64(k*33000000);
+    for j = 1:2
+        csv(2*k+j-1) = sprintf('%d,%d,%d,2400,12,%d,%d,%d,%d,%d', ...
+            stamp,src,k,j-1,rv(j,:),32*rv(j,:));
+    end
+    if k>numel(cpi), continue; end
+    q = extrapolate(rv,dt+delay);
+    entry = struct('rv_frame_id',src,'hrrp_frame_id',src+1,'dt_sec',dt+delay, ...
+        'targets_q5',q,'hrrp_tx_unix_ns',stamp+1000000,'lo_ticks_10',k+(1:10));
+    lines(k) = jsonencode(entry);
+    names(k) = sprintf('cpi_%08x_frame_%08x_%d.bin',cpi(k),700+k,stamp+3000000);
+    write_bin(fullfile(folder,names(k)),cpi(k),q,iq);
+end
+writelines(csv,fullfile(folder,'rv_frames.csv'));
+writelines(flipud(lines),fullfile(folder,'frame_manifest.jsonl'));
+opts = struct('cyclicMode',"auto",'cyclicEpochStepSec',dt);
+result = md_zt_eval_measured_session(folder,opts);
+info = result.sessionInfo;
+c = result.cyclicInfo;
+keep = [5:8,1:3].';
+assert(info.wireIdOffset==22204 && info.wireIdAlignmentSource=="manifest_q5_offset" && ...
+    ~info.timing.pairedByIndex && isequal(info.timing.hrrpFrameIds,wire(keep)));
+assert(c.detected && c.cycleLength==9 && c.excludedWrapFrameIds==wire(4) && ...
+    c.excludedWrapCpis==cpi(4) && isequal(c.selectedCpis,cpi(keep)));
+assert(isequal(info.captureIndex.cpi,cpi(keep)) && all(result.summaryTable.numFrames==7));
+assert(all(result.perTarget(1).fitRecord.isCount) && height(result.perTarget(1).fitRecord)==9);
+for k = 1:numel(keep)
+    assert(isequal(info.hrrpFrames(k).lo_ticks_10(:),keep(k)+(1:10).'));
+end
+
+% 单帧候选中依次混入第二槽相差一格、晚发 1 ns、早发恰好 0.5 s 的伪匹配。
+one = fullfile(tmp,'wire_single');
+mkdir(one);
+copyfile(fullfile(folder,names(end)),one);
+rxNs = entry.hrrp_tx_unix_ns+2000000;
+rows = repmat(entry,4,1);
+for k = 2:4
+    rows(k).rv_frame_id = entry.rv_frame_id+k;
+    rows(k).hrrp_frame_id = entry.hrrp_frame_id+k;
+end
+rows(2).targets_q5(2,2) = rows(2).targets_q5(2,2)+1;
+rows(3).hrrp_tx_unix_ns = sprintf('%d',rxNs+1);
+rows(4).hrrp_tx_unix_ns = sprintf('%d',rxNs-500000000);
+manifestPath = fullfile(one,'frame_manifest.jsonl');
+writelines(arrayfun(@(r) string(jsonencode(r)),rows),manifestPath);
+singleOpts = struct('frameEpochsSec',0);
+matched = md_zt_eval_measured_session(one,singleOpts);
+assert(matched.sessionInfo.wireIdOffset==22204 && matched.sessionInfo.timing.hrrpFrameIds==wire(end));
+rows(3).hrrp_tx_unix_ns = sprintf('%d',rxNs);
+writelines(arrayfun(@(r) string(jsonencode(r)),rows),manifestPath);
+ambiguous = md_zt_eval_measured_session(one,singleOpts);
+assert(ambiguous.sessionInfo.wireIdOffset==0 && ambiguous.sessionInfo.wireIdAlignmentSource=="direct");
+singleOpts.hrrpFrameIds = rows(3).hrrp_frame_id;
+manual = md_zt_eval_measured_session(one,singleOpts);
+assert(manual.sessionInfo.wireIdAlignmentSource=="explicit" && ...
+    manual.sessionInfo.timing.hrrpFrameIds==singleOpts.hrrpFrameIds);
+end
+
+function check_peak_reference(board)
+%CHECK_PEAK_REFERENCE 验证双散射体在距速和公共相位抖动下的聚焦与锥尖提取。
+% 功能说明：将等能量双频锥尖置于主峰高 bin 侧，另测低 bin 侧的裁剪和空门。
+% 输入参数：board 为板端配置结构。
+% 输出参数：无，轨迹、诊断量或判决不符时抛出断言。
+w = board.isar;
+w.kr = (w.fH-w.fL)/w.Tr;
+w.propagationSpeed = 3e8;
+p = isarpath_settings(w);
+dr = p.rangeBinSpacingM;
+t = (0:17).'*0.1;
+local = (0:w.Na-1).'*w.Ta;
+cfg = isar_tip_motion_cfg(struct('lambdaM',2*w.propagationSpeed/(w.fL+w.fH), ...
+    'dwellSec',w.Na*w.Ta,'prfHz',1/w.Ta));
+tipHz = isar_tip_motion_doppler(t,[1,6,4,1.5,1.2,0],cfg);
+stream = RandStream('mt19937ar','Seed',47);
+rangeErrorM = 3*(-1).^(1:numel(t)).';
+% ±30 m/s 在本波形下恰好折叠到整倍 PRF，加入中间速度以覆盖非零折叠多普勒。
+velocityErrorMps = 30*cos(2*pi*(0:numel(t)-1).'/8);
+baseBin = 513-round(rangeErrorM/dr);
+tipBin = baseBin+35;
+frames = cell(size(t));
+for k = 1:numel(t)
+    common = exp(1i*(2*pi*(2*velocityErrorMps(k)/cfg.lambdaM+123)*local + ...
+        0.7*randn(stream,size(local))));
+    iq = 0.01*ones(w.Na,p.hrrfBins);
+    iq(:,baseBin(k)) = 8*common;
+    iq(:,tipBin(k)) = common.*exp(2i*pi*tipHz(k)*local);
+    frames{k} = struct('iq',iq,'cpi',k,'epochSec',t(k),'rangeM',10000+80*t(k)+rangeErrorM(k), ...
+        'velocityMps',80+velocityErrorMps(k));
+end
+opts = struct('phaseCompensationMode',"DOMINANT",'tipGateReference',"peak", ...
+    'tipGateSearchBoundsM',[31.2,34.8]*dr,'tipGateRangeOffsetM',2*dr,'gateHalfWidthBins',0);
+result = md_zt_eval_measured_session(struct('hrrpFrames',{frames}),opts);
+tr = result.perTarget;
+meta = tr.frameMetadata;
+assert(result.sessionInfo.phaseCompensationMode=="DOMINANT" && result.sessionInfo.tipGateReference=="peak");
+assert(isequal(meta.basePeakBin,baseBin) && isequal(meta.tipGateSearchBins,baseBin+[33,37]));
+assert(all(meta.tipGateHit) && isequal(meta.tipRangeBin,tipBin) && max(abs(tr.tracksHz-tipHz))<0.05);
+assert(all(abs(meta.hrrpSnrDb-20*log10(800))<1e-10) && all(abs(meta.tipRelDb+20*log10(8))<0.1));
+assert(tr.identification.model=="H3" && tr.identification.ladder.Fjoint>cfg.parsimonyF);
+for k = 1:numel(t)
+    im = tr.isarImages{k};
+    [~,row] = max(im(:,baseBin(k)));
+    assert(result.sessionInfo.dopplerHz(row)==0 && ...
+        abs(meta.tipRelDb(k)-20*log10(max(im(:,tipBin(k)))))<1e-10);
+end
+fprintf('DOMINANT + peak: %d gates, max error %.4g Hz, mode %s\n',numel(t),max(abs(tr.tracksHz-tipHz)),tr.identification.model);
+
+% 零幅参考脉冲不应污染其他脉冲或整幅图像。
+f = frames{1};
+f.iq(:) = 0;
+f.iq(2:end,5) = 8i;
+f.iq(:,2) = 1i;
+opts.tipGateRangeOffsetM = 0;
+opts.tipGateSearchBoundsM = [-10,-2]*dr;
+low = md_zt_eval_measured_session(struct('hrrpFrames',f),opts);
+assert(isequal(low.perTarget.frameMetadata.tipGateSearchBins,[1,3]) && ...
+    low.perTarget.tipRangeBin==2 && all(isfinite(low.perTarget.isarImages{1}),'all'));
+opts.tipGateSearchBoundsM = [-10,-6]*dr;
+miss = md_zt_eval_measured_session(struct('hrrpFrames',f),opts);
+assert(all(isnan(miss.perTarget.frameMetadata.tipGateSearchBins)) && ...
+    isnan(miss.perTarget.frameMetadata.tipRelDb) && ~miss.perTarget.frameMetadata.tipGateHit);
+opts.tipGateSearchBoundsM = [];
+wide = md_zt_eval_measured_session(struct('hrrpFrames',f),opts);
+assert(isequal(wide.perTarget.frameMetadata.tipGateSearchBins,[1,p.hrrfBins]) && wide.perTarget.tipRangeBin==5);
+end
+
+function check_fitted_velocity(board)
+%CHECK_FITTED_VELOCITY 验证 MODEL_CA 按距离曲线导数恢复首脉冲速度。
+% 功能说明：用不同时刻的 RV 拟合距离，成像时校验锥尖频率及原始锁存速度。
+% 输入参数：board 为板端配置结构。
+% 输出参数：无，断言失败即报错。
+w = board.isar;
+w.kr = (w.fH-w.fL)/w.Tr;
+w.propagationSpeed = 3e8;
+p = isarpath_settings(w);
+p.timeWindowMode = "MOVING_PULSE";
+local = (0:w.Na-1).'*w.Ta;
+rvTime = (0:4).'/4;
+t = rvTime+0.025;
+a = 8;
+r = @(s) 10000+80*s+0.5*a*s.^2;
+v = 80+a*t;
+noisy = v+30*(-1).^(1:numel(t)).';
+data.rvMeasurements = struct('epochSec',rvTime,'rangeM',r(rvTime),'velocityMps',noisy);
+rec = struct('t',t,'rangeM',r(t),'velocityMps',v,'mode',"measured");
+for k = 1:numel(t)
+    prior = isar_cone_processing_prior(rec,k,a,20e6,w);
+    ref = isarpath_prior_phase(w,prior,t(k)+local,p,zeros(w.Na,1),"MODEL_CA");
+    iq = zeros(w.Na,p.hrrfBins);
+    iq(:,513) = exp(2i*pi*37*local).*conj(ref.phaseCorrection);
+    data.hrrpFrames(k) = struct('iq',iq,'epochSec',t(k),'cpi',k,'rangeM',r(t(k)),'velocityMps',noisy(k));
+end
+result = md_zt_eval_measured_session(data,struct('useFittedVelocityPrior',true));
+tr = result.perTarget;
+assert(result.sessionInfo.useFittedVelocityPrior && tr.accelerationSource=="range_quadratic" && ...
+    all(tr.fitRecord.isCount) && isequal(tr.velocityMps,noisy) && max(abs(tr.tracksHz-37))<0.05);
 end
 
 function check_cycle_boundaries()
