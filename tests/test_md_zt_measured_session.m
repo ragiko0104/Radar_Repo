@@ -172,6 +172,7 @@ check_wire_offset(tmp,board);
 check_peak_reference(board);
 check_fitted_velocity(board);
 check_fixed_crop_fit(board);
+check_adc_delay(board);
 fprintf(['PASS test_md_zt_measured_session: legacy 11-frame a=%.12g, absErr=%.3g m/s^2, ', ...
     'velocitySlope=%.12g m/s^2, rangeRMS=%.3g m, peakMaxErr=%.3g Hz, mode=%s; ', ...
     'pair a=%.12g m/s^2, status=%s; receiver timestamps %s, %s ns\n'], ...
@@ -473,6 +474,96 @@ assert(ols.sessionInfo.rangeFitMethod=="ols" && abs(ols.perTarget.aHat-expected)
 fprintf('Mode A G6 max %d bins, RMS %.4g Hz, outliers RMS %.4g Hz, accel errors %.4g / %.4g m/s^2 (robust / OLS)\n', ...
     max(maxShift),errHz,robustHz,abs(tr.aHat-a),abs(expected-a));
 check_range_fit_guards(data.hrrpFrames(1));
+end
+
+function check_adc_delay(board)
+%CHECK_ADC_DELAY 验证模式 A 公共窗延时补偿消除整数步进切换处的多普勒阶跃。
+% 功能说明：合成带公共延时的纯进动 HRRP，在锥尖等频的相邻帧切换步进，
+%   在 MODEL_CA 下对比公共延时补偿前后的阶跃，核验 G6 位移、先验搜索门和识别结果。
+% 输入参数：board 为 1×1 struct，含板端 ISAR 波形。
+% 输出参数：无，频率、距离门、模式或延时记录不符时断言失败。
+w = board.isar;
+w.kr = (w.fH-w.fL)/w.Tr;
+w.propagationSpeed = 3e8;
+p = isarpath_settings(w);
+p.timeWindowMode = "MOVING_PULSE";
+p.loTrackingMode = "MOVING_QUANTIZED_400MHZ";
+p.cropWindowMode = "FIXED_FIRST_PULSE";
+m = (0:w.Na-1).';
+local = m*w.Ta;
+t = (0:19).'/10;
+a = -40;
+v0 = 3612.5;
+rec = struct('t',t,'rangeM',10050+v0*t+0.5*a*t.^2,'velocityMps',v0+a*t,'mode',"measured");
+step = round(2*rec.velocityMps*w.Ta/w.propagationSpeed*p.loQuantizationHz);
+cfg = isar_tip_motion_cfg(struct('lambdaM',2*w.propagationSpeed/(w.fL+w.fH), ...
+    'dwellSec',w.Na*w.Ta,'prfHz',1/w.Ta));
+tipHz = isar_tip_motion_doppler(t,[1.05,8,0,1,-pi/8,0],cfg);
+% 1.25 s 时速度跨过 9.5 tick/脉冲，恰逢进动多普勒极大值。
+k0 = find(step(1:end-1)==10 & step(2:end)==9);
+assert(isscalar(k0) && abs(tipHz(k0+1)-tipHz(k0))<1e-10);
+maxShift = zeros(size(t));
+tipBin = zeros(size(t));
+for k = 1:numel(t)
+    prior = isar_cone_processing_prior(rec,k,a,20e6,w);
+    init = round(prior.loStartSec*p.loQuantizationHz)-38;
+    prior.loStartSecPerPulse = (init+m*step(k))/p.loQuantizationHz;
+    prior.tauTxSec = 0.50e-6;
+    prior.tauRefSec = 95e-9+prior.tauTxSec;
+    % 逐脉冲查询共享模型的绝对整数门，评估时不提供 G6 位移。
+    one = prior;
+    bins = zeros(w.Na,1);
+    for j = 1:w.Na
+        one.loStartSecPerPulse = prior.loStartSecPerPulse(j);
+        gate = isarpath_prior_phase(w,one,t(k)+local(j),p,0,"MODEL_CA",1);
+        bins(j) = round(gate.fixedGateOffsetHz/p.frequencyBinSpacingHz);
+    end
+    shifts = bins-bins(1);
+    maxShift(k) = max(abs(shifts));
+    ref = isarpath_prior_phase(w,prior,t(k)+local,p,shifts,"MODEL_CA");
+    centre = floor(p.hrrfBins/2)+1+round(ref.fixedGateOffsetHz/p.frequencyBinSpacingHz);
+    tipBin(k) = centre-35;
+    iq = zeros(w.Na,p.hrrfBins);
+    iq(:,centre) = 8*conj(ref.phaseCorrection);
+    iq(:,tipBin(k)) = conj(ref.phaseCorrection).*exp(2i*pi*tipHz(k)*local);
+    data.hrrpFrames(k) = struct('iq',iq,'epochSec',t(k),'cpi',k,'rangeM',rec.rangeM(k), ...
+        'velocityMps',rec.velocityMps(k),'lo_offset_us',-0.095,'lo_init_ticks_10',[init,zeros(1,9)], ...
+        'lo_step_ticks_10',[step(k),zeros(1,9)]);
+end
+
+% 两组使用同一批 HRRP 和相同的距离拟合，仅改变公共窗延时。
+opts = struct('phaseCompensationMode',"MODEL_CA",'adcDelayUs',0, ...
+    'tipGateSearchBoundsM',[-37.25,-32.75]*p.rangeBinSpacingM);
+control = md_zt_eval_measured_session(data,opts);
+rawJumpHz = abs(diff(control.perTarget.tracksHz(k0:k0+1)));
+assert(rawJumpHz>50,'未补偿公共窗延时的阶跃仅为 %.4g Hz。',rawJumpHz);
+
+opts.adcDelayUs = single(0.50);
+result = md_zt_eval_measured_session(data,opts);
+tr = result.perTarget;
+meta = tr.frameMetadata;
+assert(isa(result.sessionInfo.adcDelayUs,'double') && result.sessionInfo.adcDelayUs==0.50);
+assert(all(meta.loSource=="manifest_step2x10" & meta.loTrackingMode=="MOVING_QUANTIZED_400MHZ" & ...
+    meta.cropWindowMode=="FIXED_FIRST_PULSE" & ...
+    abs(meta.tauRefSec-95e-9)<1e-20 & meta.rcmcShiftSource=="model_fixed_crop"));
+assert(isequal(meta.rcmcMaxAbsShiftBins,maxShift) && all(meta.tipGateHit) && ...
+    isequal(meta.tipRangeBin,tipBin) && isequal(meta.tipGateSearchBins,tipBin+[-2,2]));
+jumpHz = abs(diff(tr.tracksHz(k0:k0+1)));
+rmsHz = sqrt(mean((tr.tracksHz-tipHz).^2));
+assert(jumpHz<0.05 && rmsHz<0.05 && tr.identification.model=="H1", ...
+    '补偿后阶跃 %.4g Hz，锥尖 RMS %.4g Hz，模式 %s。',jumpHz,rmsHz,tr.identification.model);
+
+% 无步进表的固定本振配随动截窗不加公共延时。若误加到回波，-18 MHz 会翻为正拍频。
+f = struct('rangeM',9000,'velocityMps',0,'cpi',1,'epochSec',0,'iq',zeros(w.Na,p.hrrfBins));
+f.iq(:,658) = 1;
+opts.frequencyBiasHz = -18e6;
+baseline = md_zt_eval_measured_session(struct('hrrpFrames',f),rmfield(opts,'adcDelayUs'));
+legacy = md_zt_eval_measured_session(struct('hrrpFrames',f),opts);
+assert(baseline.sessionInfo.adcDelayUs==0 && isequal(baseline.perTarget.tracksHz,legacy.perTarget.tracksHz));
+assert(isequal(legacy.perTarget.frameMetadata.tipGateSearchBins,[656,660]) && ...
+    legacy.perTarget.tipRangeBin==658 && abs(legacy.perTarget.tracksHz)<0.05);
+fprintf('Mode A 0.50 us, step 10 -> 9: %.4g -> %.4g Hz, RMS %.4g Hz, mode %s\n', ...
+    rawJumpHz,jumpHz,rmsHz,tr.identification.model);
 end
 
 function check_range_fit_guards(frame)

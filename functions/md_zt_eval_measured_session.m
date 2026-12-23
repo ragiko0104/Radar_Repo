@@ -32,6 +32,8 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     显式连续模式及缺少有效 tick 的显式移动模式按锁存速度生成逐脉冲起点。
 %     loOffsetUs 覆盖 step2x10 每帧的 lo_offset_us (µs，缺省 0)。
 %     tauRefSec (s) 显式给定时优先于 -loOffsetUs*1e-6，两项默认均为 []。
+%     adcDelayUs 为 RF 与 LO 相对板端 G2 截窗零点的公共到达延时 (µs)，
+%     有限实标量，默认 0。正值表示两路均延后到达。
 %     phaseCompensationMode 默认 "MODEL_CA"，可选 "VARIANCE_UNIT"（方差特显点）
 %     或 "DOMINANT"（逐脉冲消除本帧最强距离列的相位）。
 %     useFittedVelocityPrior 默认 false，为 true 且距离二次拟合可辨时，
@@ -54,6 +56,7 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     perTarget 中 tracksHz、isarImages 与 tFrames 逐帧对应。距离二次拟合可辨时，
 %     rangeFitRmsM 为全点残差 RMS (m)，perTarget.rangeFitInlierCount 为有效点数。
 %     两点用速度斜率，单点按匀速成像并标注来源。
+%     sessionInfo.adcDelayUs 为公共延时 (µs，double 标量)，不计入帧元数据的 tauRefSec。
 %     sessionInfo.hrrpFrames(k).slotMetadata 按描述符列出清单来源、实际相位来源、
 %     两种模式、逐脉冲起点 (cell，每项 Na×1 s 或 []) 和另加的 tauRefSec (s)。
 %     burst 仅归档，自动模式沿用标量。loError 为真时禁用清单步进表。
@@ -102,6 +105,9 @@ validateattributes(rangeOffset,{'numeric'},{'scalar','real','finite'},mfilename,
 clockHz = opt(options,'loClockHz',400e6);
 validateattributes(clockHz,{'numeric'},{'scalar','real','positive','finite'},mfilename,'options.loClockHz');
 p.loQuantizationHz = double(clockHz);
+adcDelayUs = opt(options,'adcDelayUs',0);
+validateattributes(adcDelayUs,{'numeric'},{'scalar','real','finite'},mfilename,'options.adcDelayUs');
+options.adcDelayUs = double(adcDelayUs);
 for name = ["loOffsetUs","tauRefSec"]
     value = opt(options,name,[]);
     if ~isempty(value)
@@ -148,6 +154,7 @@ if cycleApplied
     idCfg = set_sample_step(idCfg,cyclicInfo.epochStepSec);
 end
 info.loClockHz = p.loQuantizationHz;
+info.adcDelayUs = options.adcDelayUs;
 info.phaseCompensationMode = p.phaseCompensationMode;
 info.useFittedVelocityPrior = options.useFittedVelocityPrior;
 info.rangeFitMethod = options.rangeFitMethod;
@@ -935,6 +942,7 @@ rcmcMaxAbsShiftBins = zeros(n,1);
 needRef = p.phaseCompensationMode=="MODEL_CA" || (~isempty(gateBounds) && o.tipGateReference=="prior");
 searchBins = repmat([1,p.hrrfBins],n,1);
 integrationBins = nan(n,2);
+adcDelaySec = o.adcDelayUs*1e-6;
 for j = 1:n
     k = kList(j);
     s = slots(k);
@@ -945,7 +953,9 @@ for j = 1:n
     % G2 截窗以描述符的未量化参考起点定位；硬件 tick 只描述去斜用的 LO。
     loStartSec(j) = prior.loStartSec;
     prior.loStartSecPerPulse = meta.loStartSecPerPulse{1};
-    prior.tauRefSec = meta.tauRefSec;
+    % RF 与 LO 同步延后，G2 零点和清单中的本振偏置保持原值。
+    prior.tauTxSec = adcDelaySec;
+    prior.tauRefSec = meta.tauRefSec+adcDelaySec;
     pFrame = p;
     pFrame.loTrackingMode = meta.loTrackingMode;
     pFrame.cropWindowMode = meta.cropWindowMode;
@@ -1163,7 +1173,13 @@ function signedHz = signed_beat_hz(w,prior,p,dt,midSec)
 % 输出参数：signedHz 为 N×1 double，色散补偿前的拍频 (Hz)。
 modelTime = dt+midSec;
 rangeM = prior.rangeM+prior.velocityMps*modelTime+0.5*prior.accelerationMps2*modelTime.^2;
-arrivalSec = 2*rangeM/w.propagationSpeed;
+% 与 isarpath_prior_phase 的同带宽分支一致，固定本振配随动截窗时两路均不加延时。
+foldBeat = p.loTrackingMode~="FIXED_FIRST_PULSE" || p.cropWindowMode=="FIXED_FIRST_PULSE";
+txDelaySec = 0;
+if foldBeat && isfield(prior,'tauTxSec') && ~isempty(prior.tauTxSec)
+    txDelaySec = prior.tauTxSec;
+end
+arrivalSec = txDelaySec+2*rangeM/w.propagationSpeed;
 velocityMps = prior.velocityMps+prior.accelerationMps2*modelTime;
 if p.loTrackingMode=="FIXED_FIRST_PULSE"
     loStartSec = round(prior.loStartSec*w.fs)/w.fs;
