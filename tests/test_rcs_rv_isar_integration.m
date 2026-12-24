@@ -2,7 +2,7 @@ function tests = test_rcs_rv_isar_integration
 %TEST_RCS_RV_ISAR_INTEGRATION 验证散射表数据、逐脉冲低速回波与 RV/ISAR 链路。
 %
 % 功能说明：
-%   检查数据归一化、缓存、理想点对照、共享表三种运行模式、混排及延迟契约。
+%   检查数据归一化、视角插值、缓存、理想点对照、共享表三种运行模式、混排及延迟契约。
 %
 % 输入参数：
 %   无。使用 runtests 运行此文件。
@@ -74,6 +74,132 @@ verifyEqual(testCase, ds.gainPhi(element), sqrt(4*pi) .* ...
     complex(tbl.('Re(Ephi)')(row), tbl.('Im(Ephi)')(row)));
 verifyEqual(testCase, abs(ds.gainTheta(element)).^2, tbl.('RCS(theta)')(row), ...
     'RelTol', 2e-7);
+end
+
+function test_scatterer_aligned_grid(testCase)
+%TEST_SCATTERER_ALIGNED_GRID 验证默认视角插值在全部原始格点还原复增益。
+% 功能说明：按 1°/s 扫描工作簿的 121 个视角，逐频点检查幅度和相位。
+% 输入参数：testCase - 1×1 matlab.unittest.TestCase。
+% 输出参数：无。
+ds = rcs_load_dataset();
+[target, radarState] = aspect_scan(ds);
+verifyEqual(testCase, target.metadata.rcs.aspectInterpMethod, "scattererAligned");
+[gain, kin] = rcs_eval_aspect_gain(target, radarState, 33:0.2:57);
+verifyEqual(testCase, kin.phiDeg, ds.phiDeg, 'AbsTol', 1e-12);
+verifyLessThan(testCase, max(abs(gain - ds.gainTheta), [], 'all'), 1e-12);
+end
+
+function test_scatterer_aligned_unit_gain(testCase)
+%TEST_SCATTERER_ALIGNED_UNIT_GAIN 验证零距离散射在大跨度插值下保持恒等。
+% 功能说明：只保留 33° 和 57° 两列单位频响，在 45° 检查复增益。
+% 输入参数：testCase - 1×1 matlab.unittest.TestCase。
+% 输出参数：无。
+ds = struct('frequencyHz', 12e9:50e6:18e9, 'phiDeg', [33,57], 'gain', ones(121,2));
+[target, radarState] = aspect_scan(ds);
+gain = rcs_eval_aspect_gain(target, radarState, 45);
+verifySize(testCase, gain, [121,1]);
+verifyLessThan(testCase, max(abs(gain - 1)), 1e-12);
+end
+
+function test_scatterer_aligned_midpoints(testCase)
+%TEST_SCATTERER_ALIGNED_MIDPOINTS 检查原表 0.2° 间隔内的近反相衰落。
+% 功能说明：以相邻两格的平均功率为参考，逐频点检查中点低于参考 12 dB 的情况。
+% 输入参数：testCase - 1×1 matlab.unittest.TestCase。
+% 输出参数：无。
+ds = rcs_load_dataset();
+[target, radarState] = aspect_scan(ds);
+querySec = (ds.phiDeg(1:end-1) + ds.phiDeg(2:end)) / 2;
+gain = rcs_eval_aspect_gain(target, radarState, querySec);
+left = ds.gainTheta(:,1:end-1);
+right = ds.gainTheta(:,2:end);
+threshold = 10^(-12/10) * (abs(left).^2 + abs(right).^2) / 2;
+verifyTrue(testCase, any(abs((left + right) / 2).^2 < threshold, 'all'));
+verifyTrue(testCase, all(abs(gain).^2 >= threshold, 'all'));
+end
+
+function test_scatterer_aligned_held_out_angles(testCase)
+%TEST_SCATTERER_ALIGNED_HELD_OUT_ANGLES 用真实工作簿的留出角验证 RV 功率与 ISAR 相干性。
+% 功能说明：只用奇数列建 0.4° 表，以偶数列为真值，按视角统计窄带功率和宽带距离像误差。
+% 输入参数：testCase - 1×1 matlab.unittest.TestCase。
+% 输出参数：无。
+ds = rcs_load_dataset();
+coarse = struct('frequencyHz', ds.frequencyHz, 'phiDeg', ds.phiDeg(1:2:end), ...
+    'gainTheta', ds.gainTheta(:,1:2:end));
+querySec = ds.phiDeg(2:2:end);
+truth = ds.gainTheta(:,2:2:end);
+[target, radarState] = aspect_scan(coarse, "scattererAligned");
+aligned = rcs_eval_aspect_gain(target, radarState, querySec);
+linearTarget = aspect_scan(coarse, "complexLinear");
+linear = rcs_eval_aspect_gain(linearTarget, radarState, querySec);
+
+rv = ds.frequencyHz >= 12.50e9 & ds.frequencyHz <= 12.60e9;
+powerRv = @(gain) mean(abs(gain(rv,:)).^2, 1);
+errDb = 10 * log10(powerRv(aligned) ./ powerRv(truth));
+linearErrDb = 10 * log10(powerRv(linear) ./ powerRv(truth));
+verifyLessThan(testCase, sqrt(mean(errDb.^2)), 0.3);
+verifyGreaterThan(testCase, min(errDb), -0.5);
+verifyGreaterThan(testCase, sqrt(mean(linearErrDb.^2)), 4);
+
+hTruth = ifft(truth, [], 1);
+hAligned = ifft(aligned, [], 1);
+rho = abs(dot(hTruth, hAligned, 1)) ./ (vecnorm(hTruth) .* vecnorm(hAligned));
+verifyGreaterThan(testCase, median(rho), 0.99);
+end
+
+function test_scatterer_aligned_cache_update(testCase)
+%TEST_SCATTERER_ALIGNED_CACHE_UPDATE 检查原位修改频响后的缓存失效。
+% 功能说明：同一非格点重复查询，再按 HIL 的用法直接放大目标表。
+% 输入参数：testCase - 1×1 matlab.unittest.TestCase。
+% 输出参数：无。
+[target, radarState] = aspect_scan(rcs_load_dataset());
+gain = rcs_eval_aspect_gain(target, radarState, 45.1);
+verifyGreaterThan(testCase, norm(gain), 0);
+verifyEqual(testCase, rcs_eval_aspect_gain(target, radarState, 45.1), gain);
+target.metadata.rcs.dataset.gainTheta = 1000 * target.metadata.rcs.dataset.gainTheta;
+scaled = rcs_eval_aspect_gain(target, radarState, 45.1);
+verifyEqual(testCase, scaled, 1000 * gain, 'AbsTol', 1e-12);
+end
+
+function test_aspect_fallback_and_nearest(testCase)
+%TEST_ASPECT_FALLBACK_AND_NEAREST 检查退化表回退及最近邻行为。
+% 功能说明：用非格点对比短表、异常频率轴及无效几何的查询结果。
+% 输入参数：testCase - 1×1 matlab.unittest.TestCase。
+% 输出参数：无。
+ds = rcs_load_dataset();
+[target, radarState] = aspect_scan(ds, "complexLinear");
+linear = rcs_eval_aspect_gain(target, radarState, 33.05);
+nearest = aspect_scan(ds, "nearest");
+verifyEqual(testCase, rcs_eval_aspect_gain(nearest, radarState, 33.05), ds.gainTheta(:,1));
+
+short = struct('frequencyHz', ds.frequencyHz(1:7), 'phiDeg', ds.phiDeg, ...
+    'gainTheta', ds.gainTheta(1:7,:));
+verifyEqual(testCase, rcs_eval_aspect_gain(aspect_scan(short), radarState, 33.05), ...
+    linear(1:7), 'AbsTol', 1e-12);
+% 构造器要求连续 DFT 栅格，直接修改已构造目标以覆盖查表层保护。
+target.metadata.rcs.aspectInterpMethod = "scattererAligned";
+target.metadata.rcs.dataset.frequencyHz(end) = ds.frequencyHz(end) + 1;
+verifyEqual(testCase, rcs_eval_aspect_gain(target, radarState, 33.05), linear);
+target.metadata.rcs.dataset.frequencyHz = flipud(ds.frequencyHz);
+verifyEqual(testCase, rcs_eval_aspect_gain(target, radarState, 33.05), linear);
+target.metadata.rcs.dataset.frequencyHz = ds.frequencyHz;
+target.metadata.rcs.dataset.geometry.lengthM = 0;
+verifyEqual(testCase, rcs_eval_aspect_gain(target, radarState, 33.05), linear);
+% 视角超过 90° 时锥尖在锥底之后，整表应由未移相分支还原。
+target.metadata.rcs.dataset = ds;
+target.metadata.rcs.dataset.phiDeg = ds.phiDeg + 60;
+verifyEqual(testCase, rcs_eval_aspect_gain(target, radarState, 93.05), linear, 'AbsTol', 1e-12);
+end
+
+function [target, radarState] = aspect_scan(ds, method)
+%ASPECT_SCAN 构造每秒转动一度的定点目标和静止雷达。
+% 功能说明：锥轴初始指向雷达，0 至 180 s 内时刻数值等于视角度数。
+% 输入参数：ds - 1×1 struct，内存复增益表。method - 可选 string 标量，默认沿用构造器配置。
+% 输出参数：target、radarState - 1×1 struct，目标和雷达状态，位置单位 m，速度单位 m/s。
+motion = struct('type', "yawScan", 'yawRateRadps', pi/180);
+opts = struct('dataset', ds, 'initialAttitudeYprRad', [0,0,0]);
+if nargin >= 2 && ~isempty(method), opts.aspectInterpMethod = method; end
+target = rcs_build_target(motion, opts);
+radarState = struct('position_I', [0,-1,0], 'velocity_I', [0,0,0]);
 end
 
 function test_path_cache_and_modified_workbook(testCase)
