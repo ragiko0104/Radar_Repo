@@ -380,6 +380,92 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:invalidType');
         end
 
+        function test_md_frequency_bias(tc)
+            %TEST_MD_FREQUENCY_BIAS 验证显式偏置优先级及数值校验。
+            % 功能说明：直接传入 Hz 行向量，覆盖会话记录并归档为 double 列向量。
+            % 输入参数：tc 为测试实例，frequencyBiasHz 单位为 Hz。
+            % 输出参数：无，检查输出、JSON 及非法输入的错误标识。
+            mkdir(fullfile(tc.folder,'logs'));
+            write_text(fullfile(tc.folder,'logs','capture_meta.json'),'{"bias_khz":"50000"}');
+            hz = [18 30 42 54 66]*1e6;
+            cfg = struct('sessionDir',tc.folder,'evalFcn',@mock_md,'frequencyBiasHz',single(hz));
+            out = bench_eval_md_zt(cfg);
+            tc.verifyEqual(out.options.frequencyBiasHz,hz.');
+            saved = jsondecode(fileread(out.jsonPath));
+            tc.verifyEqual(saved.options.frequencyBiasHz,hz.');
+            cfg.frequencyBiasHz = [1 0];
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedPositive');
+            cfg.frequencyBiasHz = [1 Inf];
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedFinite');
+            cfg.frequencyBiasHz = 1i;
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedReal');
+            cfg.frequencyBiasHz = ones(2);
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:expectedVector');
+            cfg.frequencyBiasHz = '18000000';
+            tc.verifyError(@() bench_eval_md_zt(cfg),'MATLAB:invalidType');
+        end
+
+        function test_md_capture_bias(tc)
+            %TEST_MD_CAPTURE_BIAS 验证单会话采集偏置的继承与缺省行为。
+            % 功能说明：从 kHz 字符串还原循环表，拒绝损坏的采集记录。
+            % 输入参数：tc 为测试实例。
+            % 输出参数：无，检查评估选项、工作区和错误标识。
+            cfg = struct('sessionDir',tc.folder,'evalFcn',@mock_md);
+            mkdir(fullfile(tc.folder,'logs'));
+            path = fullfile(tc.folder,'logs','capture_meta.json');
+            write_text(path,'{"max_cpi_frames":15}');
+            out = bench_eval_md_zt(cfg);
+            tc.verifyFalse(isfield(out.options,'frequencyBiasHz'));
+            write_text(path,'{"bias_khz":"18000,30000,42000,54000,66000"}');
+            out = bench_eval_md_zt(cfg);
+            tc.verifyEqual(out.options.frequencyBiasHz,[18;30;42;54;66]*1e6);
+            saved = load(out.workspaceMatPath,'options');
+            tc.verifyEqual(saved.options.frequencyBiasHz,out.options.frequencyBiasHz);
+            for bad = {'0','100001','1.5','1,,2','1,',strjoin(string(1:17),',')}
+                write_text(path,jsonencode(struct('bias_khz',bad{1})));
+                tc.verifyError(@() bench_eval_md_zt(cfg),'bench:BiasKhz');
+            end
+        end
+
+        function test_md_batch_bias(tc)
+            %TEST_MD_BATCH_BIAS 验证合并时各输入会话的偏置一致性。
+            % 功能说明：合成两批单帧数据，检查缺省、部分缺失、数值一致及槽序冲突。
+            % 输入参数：tc 为测试实例。
+            % 输出参数：无，检查评估器实参、合并结果及错误标识。
+            dirs = fullfile(tc.folder,["a","b"]);
+            for batchDir = dirs
+                mkdir(fullfile(batchDir,'logs'));
+                write_bin(fullfile(batchDir,'cpi_23.bin'),zeros(32,1024));
+            end
+            cfg = struct('sessionDir',tc.folder,'sessionDirs',dirs,'epochStepSec',0.2, ...
+                'evalFcn',@(~,opts) mock_md(tc.folder,opts));
+            paths = fullfile(dirs,'logs','capture_meta.json');
+            write_text(paths(1),'{}');
+            out = bench_eval_md_zt(cfg);
+            tc.verifyFalse(isfield(out.options,'frequencyBiasHz'));
+            write_text(paths(2),'{"bias_khz":"18000,30000"}');
+            tc.verifyError(@() bench_eval_md_zt(cfg),'bench:BiasMismatch');
+            write_text(paths(1),'{"bias_khz":"018000, 30000"}');
+            cfg.evalFcn = @check_bias;
+            out = bench_eval_md_zt(cfg);
+            tc.verifyEqual(out.options.frequencyBiasHz,[18e6;30e6]);
+            write_text(paths(2),'{"bias_khz":"30000,18000"}');
+            tc.verifyError(@() bench_eval_md_zt(cfg),'bench:BiasMismatch');
+            cfg.frequencyBiasHz = [18e6;30e6];
+            out = bench_eval_md_zt(cfg);
+            tc.verifyEqual(out.mergedFrameCount,2);
+
+            function output = check_bias(source,opts)
+                %CHECK_BIAS 检查合并后传给评估器的频率偏置。
+                % 功能说明：验证两帧共用同一偏置表，再返回模拟摘要。
+                % 输入参数：source 为内存会话，opts 为评估选项，频率单位为 Hz。
+                % 输出参数：output 为含摘要表的标量结构。
+                tc.verifyNumElements(source.hrrpFrames,2);
+                tc.verifyEqual(opts.frequencyBiasHz,[18e6;30e6]);
+                output = mock_md(tc.folder,opts);
+            end
+        end
+
         function test_md_doppler_carrier(tc)
             %TEST_MD_DOPPLER_CARRIER 验证可选等效多普勒载频。
             % 功能说明：留空时保留上游默认值，非空时须为有限正实标量。

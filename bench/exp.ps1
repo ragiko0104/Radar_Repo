@@ -123,11 +123,13 @@ SSH 可先用 capture start -MaxCpiFrames 1，接收器退出后保留 relay。�
 .\exp.ps1 dds -SilenceMs 1.2 -Subframes 32 [-ModelFile 路径]
 .\exp.ps1 dds -CycleMode single -Mode B
 @dds-push 独立向 .1 下发真值本振表，保存 lo_pushed_table.json。保持 B12 暂停。
+可用 -BiasKhz "18000,30000,42000,54000,66000" 指定循环偏置（1..16 项，每项 1..100000 kHz）。
 .\exp.ps1 dds-push [-TargetsJson 路径] [-LoOffsetUs -0.095]
 @lo-eval 默认将衰减后的本振临时接入 UXR CH2（DSOZ592A），40 GSa/s，背侧 AUX 负沿 0.4 V。可用 -CaptureMat 离线重算。
 采样率可选 40、50、64、80、128、160 GSa/s。更改采样率时请核对实际采样率、存储深度和采集时长。
 .\exp.ps1 lo-eval [-Channel 1..2] -SampleRateGSa 40 -CaptureDurationMs 1.0 -TimebaseDelayMs 1.2 -PushedTableJson 路径 [-NoPlots]
 @dryrun 接收 RV 数据并验证打包，不向 .1 或 .2 发包。
+-BiasKhz 接受 1..16 个逗号分隔的整数（1..100000 kHz），按槽循环计算本振时延。
 .\exp.ps1 dryrun -MaxFrames 3 -DtSec 0 -RangeOffsetM -90 -LoOffsetUs -0.095
 .\exp.ps1 dryrun -TargetsJson .\motion.json -RvMatchGateM 500 -RvErrorInterval 1
 .\bench\exp.ps1 dryrun -CalibrationJson .\bench\profiles\selftest_calibration.json -DryRun
@@ -141,6 +143,7 @@ SSH 可先用 capture start -MaxCpiFrames 1，接收器退出后保留 relay。�
 .\exp.ps1 rv-error -RangeOffsetM -90 -LoOffsetUs -0.095 -DryRun
 真值缺省取会话或 default10。按 t=0 比较，距离和本振两种校准建议不要同时应用。
 @capture 先启动接收器，随后启动中继。单帧用 -DtSec 0，多帧可改用 -UseSchedule。
+start 可用 -BiasKhz "18000,30000,42000,54000,66000" 指定循环偏置（1..16 项，每项 1..100000 kHz），保存到 logs\capture_meta.json。
 实采中继自动追加 --drop-stale-backlog --high-priority，验包子命令 dryrun 不追加。
 .\exp.ps1 capture start -Receiver viewer -SavePng -MaxCpiFrames 10 -MaxRvFrames 0
 .\exp.ps1 capture wait -WithUxr -WithIla -AutoStop
@@ -212,6 +215,8 @@ perTarget 要求每个目标在 microMotion 中指定 bodyRotationMode，不能�
 .\exp.ps1 awg-cache stop -LibraryDir 目录
 停止时保留块断点；进程退出后原样重跑 start 接续。完成标志 AWG_CACHE_DONE。
 @eval-md MD_ZT 多历元评估，默认从计划匹配时间，-Epochs 可指定各 CPI 的 ISAR 时刻。
+-BiasKhz 接受 1..16 个逗号分隔的整数（1..100000 kHz），优先于各输入会话 logs\capture_meta.json 的 bias_khz。
+省略时各批偏置须一致，全部缺省时沿用 MD_ZT 默认值 20000,45000 kHz。
 默认 -TargetIds auto 按实测目标评估。可用 -TargetsJson 路径覆盖归档真值。
 -TipGateBounds "[]" 关闭距离门。-LoOffsetUs 显式传入本振偏移，默认使用帧清单。
 -AdcDelayUs <us> 扣除 .2 FPGA G2 截窗零点与实板 RF/LO 到达之间的公共硬件时延（有限实数，单位 µs，MD_ZT 默认 0）。实板参考值为 0.50 µs。
@@ -256,7 +261,7 @@ selftest_hrrp、single_zxt4、single_rcs10、multiframe 用 -CalibrationJson 自
 普通采集预设支持 -Receiver、-NoIsarRender、-SavePng、-ViewerPhaseComp、-ComputeBackend。预设需保存 BIN，不支持 -NoSaveBin。
 #>
 if ($Command -eq 'help') {
-    foreach ($name in 'TipLeverM','AdcDelayUs','DopplerCarrierGHz','EpochSec','Stop','PlaybackMode','CyclicSequence','OverlapFrames','CompensateRvDelay','LibraryDir','FromCacheDir','MicroMotionMode','MaxThreads','Foreground',
+    foreach ($name in 'BiasKhz','TipLeverM','AdcDelayUs','DopplerCarrierGHz','EpochSec','Stop','PlaybackMode','CyclicSequence','OverlapFrames','CompensateRvDelay','LibraryDir','FromCacheDir','MicroMotionMode','MaxThreads','Foreground',
         'CompactZeroRuns','SpinHz','PrecessionHz','PrecessionAngleDeg','SwingHz','SwingMinDeg','SwingMaxDeg','CycleEcho','CycleFrames') {
         if ($PSBoundParameters.ContainsKey($name)) { throw "Invalid option -$name for help" }
     }
@@ -272,6 +277,10 @@ function Invoke-Tool {
     Write-Host "$File $(Join-BenchArguments $Arguments)"
     if ($DryRun) { return }
     if (![IO.File]::Exists($File)) { throw "Tool not found: $File" }
+    if ([IO.Path]::GetExtension($File) -in '.bat','.cmd') {
+        # cmd.exe also splits unquoted batch arguments on commas, semicolons and equals signs.
+        $Arguments = $Arguments -replace '^([^"]*[,;=][^"]*)$', '"$1"'
+    }
     # Native stderr is diagnostic output. Check the actual native exit code separately.
     $writer = $null
     $previousPreference = $ErrorActionPreference
@@ -746,6 +755,7 @@ function Start-Capture {
         $rx += @('--phase-comp',$ViewerPhaseComp.ToLowerInvariant(),'--compute-backend',$ComputeBackend.ToLowerInvariant())
     }
     $tx = Get-BenchRelayArguments $p $cfg $Session $relay
+    $tx += $relayBiasArgs
     $jobs = [ordered]@{receiver=$rx; relay=$tx}
     $started = @()
     try {
@@ -780,6 +790,7 @@ function Start-Capture {
             $captureMeta = [ordered]@{
                 max_cpi_frames=$MaxCpiFrames; receiver=$Receiver; mode=$cfg.Mode; started_at=[datetime]::UtcNow.ToString('o')
             }
+            if ($BiasKhz) { $captureMeta.bias_khz = $BiasKhz }
             Write-BenchText "$logs\capture_meta.json" (ConvertTo-Json -InputObject $captureMeta)
         }
     } catch {
@@ -953,6 +964,7 @@ function Invoke-DdsPush {
     if ([IO.File]::Exists($path)) { throw "Existing LO table: $path. Use a new session." }
     Assert-FreePorts @($p.Dds.HostPort)
     $argv = Get-BenchLoPushArguments $p $cfg $Session $TargetsJson $LoOffsetUs
+    $argv += $relayBiasArgs
     $out = Invoke-Tool $p.Python $argv "$logs\dds_push_$stamp.log"
     if ($DryRun) { return }
     if ($out -cnotmatch '\bLO_PUSH_PASS\b') { throw "Missing LO_PUSH_PASS. Check $logs" }
@@ -1032,12 +1044,12 @@ $allowed = @{
     init='Tag TargetsJson TargetIndices'; preflight='SkipJtag SkipInstruments Preset'; boot='Target Image SkipUartCheck BootSettleSec UartWatchSec'
     bias='Com'; arm="Target RcmcRadius DelayUs Samples BiasKhz $scaleOptions"; dds='ModelFile SilenceMs Subframes CycleMode'
     'fft-scale'="$scaleOptions CheckIla WatchMs FailOnOverflow Interactive GrabFrames NoSaveBin SavePng ViewerPhaseComp ComputeBackend AllowWithoutRelay RunMatlabEval"
-    'dds-push'='TargetsJson LoOffsetUs'
+    'dds-push'='TargetsJson LoOffsetUs BiasKhz'
     'lo-eval'='TargetsJson Channel SampleRateGSa CaptureDurationMs TimebaseDelayMs PushedTableJson CaptureMat NoPlots'
     'eval-latency'=''
-    dryrun="MaxFrames DtSec $liveOptions"
+    dryrun="MaxFrames DtSec BiasKhz $liveOptions"
     'rv-error'="RvCsv JsonOut $rvOptions"
-    'capture start'="$receiverOptions NoSaveBin $liveOptions DtSec UseSchedule MaxCpiFrames MaxRvFrames CyclicPlayback EpochStepSec"
+    'capture start'="$receiverOptions NoSaveBin $liveOptions DtSec BiasKhz UseSchedule MaxCpiFrames MaxRvFrames CyclicPlayback EpochStepSec"
     'capture wait'='MaxCpiFrames WaitTimeoutSec WithUxr WithIla AutoStop NoPlots CycleEcho CycleFrames'
     'capture status'=''; 'capture logs'='Service Stream Tail Follow'; 'capture stop'='Service'
     ila='Target Image TimeoutSec Immediate'; uxr='Channels Assess Waveform AllowWithoutRelay Process TargetsJson NoPlots CycleEcho CycleFrames'
@@ -1045,7 +1057,7 @@ $allowed = @{
     awg='Waveform Background TargetsJson PlaybackMode'
     'awg-cache start'='LibraryDir TargetModel MicroMotionMode TargetsJson TargetIndices Epochs MaxThreads Foreground CompactZeroRuns SpinHz PrecessionHz PrecessionAngleDeg SwingHz SwingMinDeg SwingMaxDeg'
     'awg-cache status'='LibraryDir'; 'awg-cache stop'='LibraryDir'; 'awg-cache logs'='LibraryDir Tail Follow Stream'
-    'eval-md'='Sessions BatchFrameSelection TrackGateM EpochStepSec TargetIds TipGateBounds TipGateOffset PhaseComp TipGateRef TipLeverM UseFittedVelocity HrrpFrameIds Epochs RcmcRadius LoOffsetUs AdcDelayUs DopplerCarrierGHz NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
+    'eval-md'='Sessions BatchFrameSelection TrackGateM EpochStepSec TargetIds TipGateBounds TipGateOffset PhaseComp TipGateRef TipLeverM UseFittedVelocity HrrpFrameIds Epochs RcmcRadius LoOffsetUs BiasKhz AdcDelayUs DopplerCarrierGHz NoPlots TargetsJson CyclicMode CyclicEpochStepSec CyclicStrategy ExpectedCycleLength'
     'run-preset'="Preset Tag ColdBoot SkipAwg NoEval RcmcRadius DelayUs WaitTimeoutSec Yes TargetIndices $receiverOptions $liveOptions"
 }
 $supportsEpochSec = $Command -eq 'awg' -and $Waveform -in 'zxt4','rcs10'
@@ -1137,16 +1149,20 @@ if ($Command -eq 'fft-scale') {
 }
 if ($StatusOnly -and ($hasScaleWrite -or $BiasKhz)) { throw '-StatusOnly conflicts with scale writes, -ClearOverflow or -BiasKhz' }
 if ($Target -eq 'count' -and ($hasScaleWrite -or $BiasKhz)) { throw 'FFT scales, -ClearOverflow and -BiasKhz require hrrp' }
+$relayBiasArgs = @()
 if ($BiasKhz) {
-    $biasValues = $BiasKhz.Split(',')
-    if ($biasValues.Count -notin 1,16) { throw '-BiasKhz requires one value or 16 comma-separated integers' }
-    $BiasKhz = @(foreach ($item in $biasValues) {
+    $biasItems = $BiasKhz.Split(',')
+    if ($Command -eq 'arm' -and $biasItems.Count -notin 1,16) { throw '-BiasKhz requires one value or 16 comma-separated integers' }
+    if ($biasItems.Count -gt 16) { throw '-BiasKhz requires 1..16 comma-separated integers' }
+    $biasValues = @(foreach ($item in $biasItems) {
         $khz = 0
         if ($item.Trim() -notmatch '^[0-9]+$' -or ![int]::TryParse($item,[ref]$khz) -or $khz -lt 1 -or $khz -gt 100000) {
             throw '-BiasKhz requires integers in 1..100000'
         }
         $khz
-    }) -join ','
+    })
+    $BiasKhz = $biasValues -join ','
+    $relayBiasArgs = @('--bias-khz',$BiasKhz)
 }
 if ($CalibrationJson) {
     $calibrationConfig = Read-BenchCalibrationConfig (Get-BenchPath $CalibrationJson)
@@ -1433,6 +1449,7 @@ switch ($Command) {
         if (!$DryRun) { [void][IO.Directory]::CreateDirectory($dir) }
         $relay.MaxFrames = $MaxFrames
         $argv = Get-BenchRelayArguments $p $cfg $dir $relay
+        $argv += $relayBiasArgs
         $out = Invoke-Tool $p.Python $argv "$dir\relay.log"
         if (!$DryRun) {
             $summary = Parse-BenchDryRunSummary $out $dir $MaxFrames
@@ -1515,6 +1532,7 @@ switch ($Command) {
             if (($options.targetIds | Measure-Object -Maximum).Maximum -gt 9) { throw 'TargetIds must be auto or 0..9' }
         }
         if ($PSBoundParameters.ContainsKey('LoOffsetUs')) { $options.loOffsetUs = $LoOffsetUs }
+        if ($BiasKhz) { $options.frequencyBiasHz = [double[]]@(foreach ($khz in $biasValues) { $khz * 1000 }) }
         if ($PSBoundParameters.ContainsKey('AdcDelayUs')) { $options.adcDelayUs = $AdcDelayUs }
         if ($PSBoundParameters.ContainsKey('DopplerCarrierGHz')) { $options.dopplerCarrierHz = $DopplerCarrierGHz * 1e9 }
         if ($PSBoundParameters.ContainsKey('PhaseComp')) { $options.phaseCompensationMode = $PhaseComp.ToUpperInvariant() }

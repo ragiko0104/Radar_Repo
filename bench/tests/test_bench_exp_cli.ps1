@@ -402,10 +402,13 @@ function Test-PresetTimeoutOffline {
 }
 
 function Test-CaptureStartOffline {
+    param([string]$BiasCsv)
     $dir = New-BenchSession $root B
     $path = "$dir\logs\capture_meta.json"
     # Load the CLI's own setup, then simulate both READY banners and port ownership locally.
-    . $cli capture start -Session $dir -MaxCpiFrames 15 -DryRun 6>$null
+    $extra = @{}
+    if ($BiasCsv) { $extra.BiasKhz = $BiasCsv }
+    . $cli capture start -Session $dir -MaxCpiFrames 15 @extra -DryRun 6>$null
     Assert-Result (![IO.File]::Exists($path)) 'capture start preview did not write metadata'
     $DryRun = $false
     $p.Python = "$dir\unused.exe"
@@ -426,6 +429,11 @@ function Test-CaptureStartOffline {
     $saved = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path))
     Assert-Result ([IO.File]::ReadAllBytes($path)[0] -eq 123 -and $saved.max_cpi_frames -eq 15 -and
         $saved.receiver -eq 'viewer' -and $saved.mode -eq 'B' -and [datetime]::Parse($saved.started_at)) 'capture metadata without BOM'
+    if ($BiasCsv) {
+        Assert-Result ($saved.bias_khz -is [string] -and $saved.bias_khz -eq $BiasCsv) 'capture bias CSV on disk'
+    } else {
+        Assert-Result ($saved.PSObject.Properties.Name -notcontains 'bias_khz') 'no implicit capture bias'
+    }
 }
 
 function Test-CaptureWaitOffline {
@@ -722,7 +730,7 @@ function Test-PushAndIlaOffline {
 
     # The stub accepts -batch, so exercise the real output reservation and JSON writer offline.
     $batchName = Split-Path -Leaf $dir
-    $null = & $cli eval-md -Profile $stubProfile -SessionRoot $root -Sessions $batchName,$one -BatchFrameSelection all -EpochStepSec 0.2 -TrackGateM 800
+    $null = & $cli eval-md -Profile $stubProfile -SessionRoot $root -Sessions $batchName,$one -BatchFrameSelection all -EpochStepSec 0.2 -TrackGateM 800 -BiasKhz '18000,30000,42000,54000,66000'
     $output = @(Get-ChildItem -LiteralPath $root -Directory -Filter 'eval_md_merged_*')
     Assert-Result ($output.Count -eq 1 -and (Resolve-BenchSession '' $root) -eq $dir) 'new merged directory preserves pointer'
     $json = Get-ChildItem -LiteralPath "$($output[0].FullName)\logs" -Filter 'matlab_cfg_eval-md_*.json'
@@ -730,6 +738,8 @@ function Test-PushAndIlaOffline {
     Assert-Result ($job.sessionDir -eq $output[0].FullName -and $job.sessionDirs.Count -eq 2 -and
         $job.sessionDirs[0] -eq $dir -and $job.sessionDirs[1] -eq $one -and $job.batchFrameSelection -eq 'all' -and
         $job.epochStepSec -eq 0.2 -and $job.associationGateM -eq 800) 'merged MATLAB config on disk'
+    Assert-Result ($job.frequencyBiasHz -is [array] -and ($job.frequencyBiasHz -join ',') -eq
+        '18000000,30000000,42000000,54000000,66000000') 'merged MATLAB bias in Hz on disk'
     Assert-Rejected { & $cli eval-md -Profile $stubProfile -Session $job.sessionDir -Sessions $dir -EpochStepSec 0.2 } 'already exists'
     $cyclicOutput = Join-Path $root 'cyclic_merge'
     $null = & $cli eval-md -Profile $stubProfile -SessionRoot $root -Session $cyclicOutput -Sessions $batchName,$one -BatchFrameSelection cyclic -CyclicStrategy merge_cycles -ExpectedCycleLength 4 -CyclicEpochStepSec 0.125
@@ -738,6 +748,50 @@ function Test-PushAndIlaOffline {
     Assert-Result ($job.batchFrameSelection -eq 'cyclic' -and $job.cyclicStrategy -eq 'merge_cycles' -and
         $job.expectedCycleLength -eq 4 -and $job.cyclicEpochStepSec -eq 0.125 -and
         $job.PSObject.Properties.Name -notcontains 'epochStepSec' -and (Resolve-BenchSession '' $root) -eq $dir) 'cyclic MATLAB config on disk'
+}
+
+function Test-BiasKhzPreviews {
+    $five = '18000,30000,42000,54000,66000'
+    $sixteen = (1..15 -join ',') + ',100000'
+    foreach ($cmd in 'capture','dryrun','dds-push','eval-md') {
+        $opt = @{}
+        if ($cmd -eq 'capture') { $opt.SubCommand = 'start' }
+        Assert-Preview help $cmd @{} @('-BiasKhz')
+        Assert-Preview $cmd '' $opt @() @('--bias-khz','"frequencyBiasHz"')
+        if ($cmd -eq 'eval-md') {
+            Assert-Preview $cmd '' @{BiasKhz=$five} @('"frequencyBiasHz":[18000000,30000000,42000000,54000000,66000000]') @('--bias-khz')
+            Assert-Preview $cmd '' @{BiasKhz='1'} @('"frequencyBiasHz":[1000]')
+            Assert-Preview $cmd '' @{BiasKhz=$sixteen} @('"frequencyBiasHz":[1000,2000,3000',',15000,100000000]')
+        } else {
+            foreach ($csv in '1','1,100000',$five,$sixteen) {
+                Assert-Preview $cmd '' ($opt + @{BiasKhz=$csv}) @('rv_hrrp_host_relay.py',"--bias-khz $csv")
+            }
+        }
+        foreach ($bad in '0','1,100001','1.5','-1','1,,2','1,',(1..17 -join ',')) {
+            Assert-Rejected { & $cli $cmd @opt -BiasKhz $bad -DryRun } 'BiasKhz'
+        }
+    }
+    Assert-Preview dryrun '' @{BiasKhz=' 018000, 30000 '} @('--bias-khz 18000,30000')
+    foreach ($action in 'wait','stop','status','logs') {
+        Assert-Rejected { & $cli capture $action -BiasKhz $five -DryRun } 'Invalid option -BiasKhz'
+    }
+    Assert-Rejected { & $cli arm -BiasKhz $five -DryRun } 'one value or 16'
+    Assert-Rejected { & $cli arm -Target count -BiasKhz 1 -DryRun } 'BiasKhz require hrrp'
+    Assert-Rejected { & $cli arm -StatusOnly -BiasKhz 1 -DryRun } 'StatusOnly.*BiasKhz'
+    Assert-Rejected { & $cli help eval-md -BiasKhz 1 } 'Invalid option -BiasKhz'
+}
+
+function Test-BiasKhzBatchOffline {
+    $csv = (@(18000,30000,42000,54000,66000) * 3 + 18000) -join ','
+    # Reuse the arm preview's actual argument list without running Vivado or checking ARP.
+    . $cli arm -Target hrrp -BiasKhz $csv -SessionRoot $preview -DryRun 6>$null
+    $DryRun = $false
+    $bat = "$root\mock vivado.bat"
+    $probe = @('@echo off',':next','if "%~1"=="" exit /b 0','echo %~1','shift','goto next')
+    Write-BenchText $bat ($probe -join [Environment]::NewLine)
+    $probeArgs = $argv + @('a;b','c=d')
+    $received = Invoke-Tool $bat $probeArgs 6>$null
+    Assert-Result ($argv -contains $csv -and $received -ceq ($probeArgs -join [Environment]::NewLine)) 'batch preserves 16 BiasKhz slots as one argument'
 }
 
 function Test-ImageAndFftPreviews {
@@ -1068,8 +1122,10 @@ try {
     $p = Import-BenchProfile
     Test-FftParsers
     Test-ImageAndFftPreviews
+    Test-BiasKhzPreviews
     $profileText = [IO.File]::ReadAllText("$bench\profiles\amd495_default.psd1")
     Test-FftOffline
+    Test-BiasKhzBatchOffline
     Test-SelfTestPreviews
     Test-CalibrationPreviews
     Test-AwgCacheOffline
@@ -1657,6 +1713,7 @@ try {
     Assert-Result ($stats.complete_cpi -eq 1 -and $stats.lo_error -eq 1 -and $stats.rv_frame_id -eq 3) 'capture stats'
 
     Test-CaptureStartOffline
+    Test-CaptureStartOffline '18000,30000,42000,54000,66000'
     Test-CaptureWaitOffline $payload
     Test-DetachedAwgOffline
     $record = Start-BenchManagedProcess $two relay "$PSHOME\powershell.exe" @('-NoProfile','-Command','Start-Sleep -Seconds 60')

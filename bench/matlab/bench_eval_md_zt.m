@@ -29,6 +29,9 @@ function result = bench_eval_md_zt(cfg)
 %         文本标量 "robust" 或 "ols"。两者留空时均沿用 MD_ZT 默认值。
 %         tipGateRangeOffsetM 默认 0 m。loOffsetUs（或 LoOffsetUs）为可选本振
 %         偏移 (µs)，默认 []，由评估器读取 frame_manifest.jsonl。
+%         frequencyBiasHz 为按槽循环的有限正实数向量 (Hz)。省略或留空时
+%         读取各输入会话 logs/capture_meta.json 的 bias_khz，须全部一致
+%         或全部缺省。全部缺省时沿用 MD_ZT 默认值 [20e6; 45e6] Hz。
 %         adcDelayUs 为 .2 FPGA G2 截窗零点至实板 RF/LO 到达的公共时延
 %         (µs)，须为有限实标量。省略或留空时不传，沿用 MD_ZT 默认值 0。
 %         dopplerCarrierHz 为识别用软件等效多普勒载频 (Hz，有限正实标量)，
@@ -40,6 +43,7 @@ function result = bench_eval_md_zt(cfg)
 % 输出参数：
 %   result - 标量 struct，含 options、逐目标 summary 结构数组及 csvPath、
 %            jsonPath、pngPaths，有轨迹时含 tipCsvPath，可含 cyclicInfo。
+%            options.frequencyBiasHz 记录显式或继承的 N×1 double 偏置表 (Hz)。
 %            sessionMeta 和 identificationDetails 记录实际采用的参数与逐目标模型比较。
 %            sessionMeta.tipLeverM 记录显式指定的力臂 (m)，未指定时为 NaN。
 %            sessionMeta.adcDelayUs 优先记录评估器返回的时延 (µs)，
@@ -76,6 +80,7 @@ if merge
 else
     mustBeTextScalar(cfg.sessionDir);
     assert(isfolder(cfg.sessionDir),'bench:Session','会话目录不存在。');
+    dirs = string(cfg.sessionDir);
 end
 if ~isfield(cfg,'targetIds'), cfg.targetIds = 'auto'; end
 if ~isfield(cfg,'cyclicMode'), cfg.cyclicMode = 'off'; end
@@ -124,6 +129,17 @@ opts = struct('targetIds',ids,'cyclicMode',mode,'cyclicStrategy',strategy, ...
     'cyclicEpochStepSec',cfg.cyclicEpochStepSec,'expectedCycleLength',cfg.expectedCycleLength, ...
     'tipGateSearchBoundsM',cfg.tipGateSearchBoundsM,'loOffsetUs',cfg.loOffsetUs, ...
     'tipGateRangeOffsetM',cfg.tipGateRangeOffsetM,'enablePlot',~cfg.noPlots,'figureVisible','off');
+if isfield(cfg,'frequencyBiasHz') && ~isempty(cfg.frequencyBiasHz)
+    validateattributes(cfg.frequencyBiasHz,{'numeric'},{'vector','real','finite','positive'});
+    opts.frequencyBiasHz = double(cfg.frequencyBiasHz(:));
+else
+    biasHz = read_capture_bias(dirs(1));
+    for b = 2:numel(dirs)
+        assert(isequal(biasHz,read_capture_bias(dirs(b))),'bench:BiasMismatch', ...
+            '会话 %s 和 %s 的 bias_khz 不一致或部分缺失，请核对采集配置。',dirs(1),dirs(b));
+    end
+    if ~isempty(biasHz), opts.frequencyBiasHz = biasHz; end
+end
 if isfield(cfg,'adcDelayUs') && ~isempty(cfg.adcDelayUs)
     validateattributes(cfg.adcDelayUs,{'numeric'},{'scalar','real','finite'});
     opts.adcDelayUs = double(cfg.adcDelayUs);
@@ -321,6 +337,29 @@ payload.identificationDetails = num2cell(result.identificationDetails);
 payload.isarGalleryPngPaths = cellstr(result.isarGalleryPngPaths);
 fprintf(fid,'%s\n',jsonencode(payload));
 fprintf('EVAL_MD_DONE %s\n',result.jsonPath);
+end
+
+function biasHz = read_capture_bias(folder)
+%READ_CAPTURE_BIAS 读取单次采集记录的循环中频偏置。
+% 功能说明：校验逗号分隔的 1..16 个整数 (1..100000 kHz)，按槽序换算为 Hz。
+% 输入参数：folder 为输入会话目录标量 string。
+% 输出参数：biasHz 为 N×1 double (Hz)，元数据文件或字段缺失时为 []。
+biasHz = [];
+path = fullfile(folder,'logs','capture_meta.json');
+if ~isfile(path), return; end
+try
+    meta = jsondecode(fileread(path,'Encoding','UTF-8'));
+catch err
+    error('bench:CaptureMeta','无法读取 %s，%s',path,err.message);
+end
+assert(isstruct(meta) && isscalar(meta),'bench:CaptureMeta','%s 须为 JSON 对象。',path);
+if ~isfield(meta,'bias_khz'), return; end
+csv = meta.bias_khz;
+assert(ischar(csv) && isrow(csv) && ~isempty(regexp(csv,'^\s*[0-9]+\s*(,\s*[0-9]+\s*){0,15}$','once')), ...
+    'bench:BiasKhz','%s 的 bias_khz 须为 1..16 个逗号分隔的整数字符串。',path);
+khz = str2double(split(string(csv),','));
+assert(all(khz>=1 & khz<=100000),'bench:BiasKhz','%s 的 bias_khz 超出 1..100000 kHz。',path);
+biasHz = khz(:)*1000;
 end
 
 function ids = checked_ids(value)
