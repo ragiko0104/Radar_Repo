@@ -3,6 +3,7 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %
 % 功能说明：
 %   在各自的物理历元关联 count 观测和锁存描述符，用距离二次拟合加速度。
+%   至少有三个独立 count 历元时，距离和速度拟合均只用 count 观测。
 %   可按先验或实测散射点补偿板内已对齐的 HRRP，按相对距离限定锥尖搜索与积分。
 %
 % 输入参数：
@@ -46,6 +47,8 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     在 peak 模式下正向指向高 bin，负向指向低 bin。
 %     tipGateRangeOffsetM 为加到距离窗两端的物理偏心 (m)，正值向远距，默认 0。
 %     slowTimeZeroPaddingFactor 默认 8。idCfg 可覆盖识别参数。
+%     rejectTrackOutliers 为 logical 标量，默认 true。至少有 10 个有效峰时，
+%     识别前剔除偏离 Theil-Sen 趋势超过 max(165 Hz, 2.5 倍残差 MAD) 的跳点。
 %     dopplerCarrierHz 为识别用等效多普勒载频 (Hz，有限正实标量)，默认 []，
 %     沿用波形中心频率对应的波长。G6 跟踪锥尖时可设为 12e9，仅调整识别波长。
 %     可单独指定 idCfg.lambdaM (m)。两项均非空时保留显式波长，若与载频换算
@@ -58,7 +61,10 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     目录输入的 sessionInfo.captureIndex 按 CPI 列出 BIN、UDP 外层帧号、
 %     主机接收时间（十进制纳秒字符串，保留全部有效位）和 viewer 日志匹配标志。
 %     wireIdOffset、wireIdAlignmentSource 记录帧号偏移量及关联依据。
-%     perTarget 中 tracksHz、isarImages 与 tFrames 逐帧对应。距离二次拟合可辨时，
+%     perTarget 中 tracksHz、isarImages 与 tFrames 逐帧对应，保留被剔除的原始峰值。
+%     summaryTable.numFrames 为有效内点数，少于 9 帧时跳过识别。
+%     perTarget.fitRecord 记录实际拟合输入。count 历元不足时以锁存值补缺，
+%     有公共锚点时将补点距离对齐到 count 基准。距离二次拟合可辨时，
 %     rangeFitRmsM 为全点残差 RMS (m)，perTarget.rangeFitInlierCount 为有效点数。
 %     两点用速度斜率，单点按匀速成像并标注来源。
 %     sessionInfo.adcDelayUs 为公共延时 (µs，double 标量)，不计入帧元数据的 tauRefSec。
@@ -71,7 +77,8 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     rcmcShiftSource ("explicit" / "model_fixed_crop" / "zero")、rcmcMaxAbsShiftBins (bin)、
 %     一基闭区间搜索门与积分门、选中 bin 及命中标志。basePeakBin 为主峰列，
 %     hrrpSnrDb 为主峰与幅度中位数之比，tipRelDb 为锥尖相对全图峰值 (dB)。
-%     无有效门内能量时峰值及 tipRelDb 为 NaN。
+%     dopplerFocusDb 为选中距离列的多普勒峰中比 (dB)，trackOutlier 为 N×1 logical
+%     野值标记。未提取到峰值时 tipRelDb 和 dopplerFocusDb 为 NaN，野值标记为 false。
 
 if nargin < 2 || isempty(options), options = struct(); end
 validateattributes(options, {'struct'}, {'scalar'});
@@ -100,6 +107,8 @@ options.rcmcShifts = opt(options,'rcmcShifts',[]);
 useFitted = opt(options,'useFittedVelocityPrior',false);
 validateattributes(useFitted,{'logical','numeric'},{'scalar','binary'},mfilename,'options.useFittedVelocityPrior');
 options.useFittedVelocityPrior = logical(useFitted);
+options.rejectTrackOutliers = opt(options,'rejectTrackOutliers',true);
+validateattributes(options.rejectTrackOutliers,{'logical'},{'scalar'},mfilename,'options.rejectTrackOutliers');
 p.slowTimeZeroPaddingFactor = opt(options,'slowTimeZeroPaddingFactor',p.slowTimeZeroPaddingFactor);
 half = opt(options,'gateHalfWidthBins',cfg.ca.gateHalfWidthBins);
 gateBounds = opt(options,'tipGateSearchBoundsM',[]);
@@ -179,6 +188,7 @@ info.loClockHz = p.loQuantizationHz;
 info.adcDelayUs = options.adcDelayUs;
 info.phaseCompensationMode = p.phaseCompensationMode;
 info.useFittedVelocityPrior = options.useFittedVelocityPrior;
+info.rejectTrackOutliers = options.rejectTrackOutliers;
 info.rangeFitMethod = options.rangeFitMethod;
 info.tipGateReference = options.tipGateReference;
 info.tipGateSearchBoundsM = double(gateBounds(:).');
@@ -910,6 +920,13 @@ end
 end
 
 function [out,row] = process_track(frames,slots,id,measured,w,p,fd,half,gateBounds,bias,idCfg,o)
+%PROCESS_TRACK 拟合单条航迹的平动参数并识别锥尖微动。
+% 功能说明：逐帧成像并保留原始峰值，仅在模式识别前筛选多普勒内点。
+% 输入参数：frames 为 K×1 帧结构，slots 为 K×1 槽号，id 为航迹号，measured 为
+%   M×4 count 记录 [历元 (s)、距离 (m)、速度 (m/s)、锚点帧下标]。w、p 为波形和
+%   成像配置，fd 为多普勒轴 (Hz)，half 为积分半宽 (bin)，gateBounds 为距离窗 (m)
+%   或 []，bias 为本振频偏向量 (Hz)，idCfg、o 为识别配置和会话选项。
+% 输出参数：out、row 为标量结构，分别保存逐帧诊断与拟合结果、目标摘要。
 kList = find(slots>0);
 [t,order] = sort([frames(kList).epochSec].');
 kList = kList(order);
@@ -920,12 +937,7 @@ for j = 1:n
     s = slots(kList(j));
     r(j) = f.rangeM(s); v(j) = f.velocityMps(s); wireIds(j) = f.targetId(s);
 end
-% 有 count 的帧只取 count，缺测帧以自身历元及锁存值补齐。
-useLatch = ~ismember(kList,measured(:,4));
-record = [measured(:,1:3);t(useLatch),r(useLatch),v(useLatch)];
-isCount = [true(size(measured,1),1);false(nnz(useLatch),1)];
-[record,order] = sortrows(record,1);
-isCount = isCount(order);
+[record,isCount] = track_fit_record(measured,kList,t,r,v);
 fitEpochSec = mean(record(:,1));
 x = record(:,1)-fitEpochSec;
 aVel = NaN; rmsM = NaN; inlierCount = NaN;
@@ -947,7 +959,7 @@ else
 end
 latched = struct('t',t,'rangeM',r,'velocityMps',v,'mode',"measured");
 if p.phaseCompensationMode=="MODEL_CA" && o.useFittedVelocityPrior && fitSource=="range_quadratic"
-    % 拟合以 count 与补缺记录的平均历元为原点，速度须在各 ISAR 首脉冲时刻求值。
+    % 拟合以入选记录的平均历元为原点，速度须在各 ISAR 首脉冲时刻求值。
     latched.velocityMps = coeff(2) + aHat*(t-fitEpochSec);
 end
 images = cell(n,1);
@@ -959,6 +971,7 @@ gateBins = nan(n,1);
 basePeakBin = nan(n,1);
 hrrpSnrDb = nan(n,1);
 tipRelDb = nan(n,1);
+dopplerFocusDb = nan(n,1);
 frameRows = cell(n,1);
 loStartSec = zeros(n,1);
 rcmcShiftSource = repmat("zero",n,1);
@@ -1029,7 +1042,9 @@ for j = 1:n
         [tracks(j),gateBins(j),integrationBins(j,:),peakRow] = extract_peak(total,fd,half,searchBins(j,:));
         if isfinite(gateBins(j))
             % 共享成像输出已按全图最大幅度归一化，取选中距离列和插值前的峰行。
-            tipRelDb(j) = 20*log10(images{j}(peakRow,gateBins(j)));
+            col = images{j}(:,gateBins(j));
+            tipRelDb(j) = 20*log10(col(peakRow));
+            dopplerFocusDb(j) = 20*log10(max(col)/max(median(col),eps));
         end
     end
     if doVariance
@@ -1054,14 +1069,23 @@ frameMetadata.tipRangeBin = gateBins;
 frameMetadata.tipGateSearchBins = searchBins;
 frameMetadata.tipGateIntegrationBins = integrationBins;
 frameMetadata.tipGateHit = ~isempty(gateBounds) & isfinite(gateBins);
+frameMetadata.dopplerFocusDb = dopplerFocusDb;
 good = isfinite(tracks);
+trackOutlier = false(n,1);
+if o.rejectTrackOutliers && nnz(good)>=10
+    trackOutlier(good) = detect_track_outliers(t(good),tracks(good));
+end
+frameMetadata.trackOutlier = trackOutlier;
+inlier = good & ~trackOutlier;
+numFrames = nnz(inlier);
 identification = [];
 mode = "";
 theta = nan(1,4);
 status = "INSUFFICIENT_FRAMES";
-if nnz(good)>=9
-    peaks = table(t(good),tracks(good),'VariableNames',{'slowTimeSec','extractedTipPeakHz'});
-    step = diff(peaks.slowTimeSec);
+if numFrames>=9
+    peaks = table(t(inlier),tracks(inlier),'VariableNames',{'slowTimeSec','extractedTipPeakHz'});
+    % 剔除跳点产生的空洞不改变原始采样步长及其对应的识别频带。
+    step = diff(t(good));
     if max(abs(step-median(step))) <= 1e-8*median(step)
         idCfg = set_sample_step(idCfg,median(step));
     end
@@ -1071,7 +1095,7 @@ if nnz(good)>=9
     theta = identification.selected.theta;
     status = "OK";
 end
-row = struct('targetIndex',id,'numFrames',nnz(good),'fittedAccelMps2',aHat, ...
+row = struct('targetIndex',id,'numFrames',numFrames,'fittedAccelMps2',aHat, ...
     'velSlopeAccelMps2',aVel,'rangeFitRmsM',rmsM,'selectedMode',mode, ...
     'fpHz',theta(1),'alphaDeg',theta(2),'swingAmpDeg',theta(3),'fwHz',theta(4),'status',status);
 out = struct('targetIndex',id,'tFrames',t,'cpi',[frames(kList).cpi].','targetId',wireIds, ...
@@ -1081,6 +1105,47 @@ out = struct('targetIndex',id,'tFrames',t,'cpi',[frames(kList).cpi].','targetId'
     'aHat',aHat,'accelerationSource',fitSource,'rangeFitInlierCount',inlierCount,'status',status,'fitRecord', ...
     table(record(:,1),record(:,2),record(:,3),isCount, ...
     'VariableNames',{'epochSec','rangeM','velocityMps','isCount'}));
+end
+
+function [record,isCount] = track_fit_record(measured,kList,t,r,v)
+%TRACK_FIT_RECORD 为距离二次拟合和速度斜率拟合选取同一组记录。
+% 功能说明：优先使用原始 count，避免将已去偏的锁存距离混入；不足三个独立
+%   历元时才补锁存记录，并用公共锚点的平均速度消除两个采样时刻间的位移。
+% 输入参数：measured 为 M×4 double [历元 (s)、距离 (m)、速度 (m/s)、锚点帧下标]，
+%   kList、t、r、v 为 N×1 double，依次为帧下标、锁存历元 (s)、距离 (m)、速度 (m/s)。
+% 输出参数：record 为按时间排序的 L×3 double [历元 (s)、距离 (m)、速度 (m/s)]，
+%   isCount 为 L×1 logical，标记原始 count 记录。
+record = measured(:,1:3);
+isCount = true(size(record,1),1);
+if numel(unique(measured(:,1)))<3
+    useLatch = ~ismember(kList,measured(:,4));
+    [shared,idx] = ismember(measured(:,4),kList);
+    biasM = 0;
+    if any(useLatch) && any(shared)
+        idx = idx(shared);
+        dtSec = t(idx)-measured(shared,1);
+        biasM = median(measured(shared,2)+0.5*(measured(shared,3)+v(idx)).*dtSec-r(idx));
+    end
+    record = [record;t(useLatch),r(useLatch)+biasM,v(useLatch)];
+    isCount = [isCount;false(nnz(useLatch),1)];
+end
+[record,order] = sortrows(record,1);
+isCount = isCount(order);
+end
+
+function outlier = detect_track_outliers(t,y)
+%DETECT_TRACK_OUTLIERS 用 Theil-Sen 直线和残差 MAD 标记锥尖多普勒跳点。
+% 功能说明：按时间先后枚举不同历元的点对，每对只计算一次斜率。阈值下限为 165 Hz。
+% 输入参数：t、y 为 N×1 double，分别为有效帧的互异历元 (s) 和峰频率 (Hz)，N≥10。
+% 输出参数：outlier 为 N×1 logical，true 表示该峰不参与模式识别。
+[i,j] = find(t < t.');
+slopeHzPerSec = median((y(j)-y(i))./(t(j)-t(i)));
+dtSec = t-median(t);
+c0Hz = median(y-slopeHzPerSec*dtSec);
+resHz = y-(c0Hz+slopeHzPerSec*dtSec);
+madHz = median(abs(resHz-median(resHz)));
+thrHz = max(165,2.5*madHz);
+outlier = abs(resHz)>thrHz;
 end
 
 function [coeff,rmsM,inlierCount] = fit_quadratic_range(x,r,nEpochs,method)

@@ -12,7 +12,7 @@ function [unwrapped, cyclicInfo] = md_zt_unwrap_cyclic_frames(rvFrames, options)
 %     loError（默认 false）。成对的 NaN 视为目标漏检，空观测不参加 RV 拟合。
 %   options - 标量 struct，必填正数 epochStepSec (s)。可选 strategy
 %     (默认 'best_cycle')、expectedCycleLength (默认 [])、associationGateM
-%     (默认 500 m，供漏检时配对)。
+%     (默认 500 m，单步前向预测残差的上限)。
 %
 % 输出参数：
 %   unwrapped - 标量 struct，frameIndices、rvIndices、isarIndices 为物理顺序的
@@ -222,23 +222,43 @@ end
 
 function stats = pair_motion(a,b,dt,gate)
 %PAIR_MOTION 计算两帧公共目标的中位距速变化与有符号历元差。
-% 功能说明：等数时按距离排序配对，漏检时优先匹配距离门内的预测位置。
+% 功能说明：优先匹配单步预测位置，命中稀少时检查回卷或缺帧的共同步数。
 % 输入参数：a、b 为 N×2 和 P×2 距速矩阵 (m、m/s)，dt 为秒，gate 为米。
 % 输出参数：stats 为 [最大预测位移幅度 非零预测数 速度差 步数 反向比例]。
-if size(a,1)~=size(b,1)
-    d = abs(a(:,1)+a(:,2)*dt-b(:,1).');
-    cost = d/max(1,gate);
-    cost(d>gate) = Inf;
-    pairs = matchpairs(cost,min(size(d))+1);
-    if isempty(pairs)
-        % 回卷位移可以远大于关联门。
-        pairs = matchpairs(d/max(1,max(d(:))),min(size(d))+1);
-    end
-    a = a(pairs(:,1),:);
-    b = b(pairs(:,2),:);
-end
-dr = b(:,1)-a(:,1);
+% 等数也可能漏检不同目标。单步容差与主流程的 1/4 步一致，低速时保留一格 Q5。
 pred = a(:,2)*dt;
+d = abs(a(:,1)+pred-b(:,1).');
+forwardGate = min(gate,max(1/32,0.25*abs(pred)));
+cost = d/max(1,gate);
+cost(d>forwardGate) = Inf;
+unmatched = min(size(d))+1;
+pairs = matchpairs(cost,unmatched);
+
+% 零速目标不能单独证明正向连续。稀疏命中仅在其他步数获得一一配对的多数支持时让位。
+movingRows = abs(pred)>=1/32;
+capacity = min(nnz(movingRows),size(b,1));
+if capacity>1 && 2*nnz(movingRows(pairs(:,1)))<=capacity
+    % 梯形积分给出每个候选对的有符号步数。先找共同跳变，再消除重复行列的票。
+    stepM = 0.5*(a(:,2)+b(:,2).')*dt;
+    stepM(~movingRows | abs(stepM)<1/32) = NaN;
+    candidateSteps = (b(:,1).'-a(:,1))./stepM;
+    nearInteger = abs(candidateSteps-round(candidateSteps))<0.25;
+    [jump,support] = mode(round(candidateSteps(nearInteger)));
+    if support>capacity/2 && jump~=1
+        cost = abs(candidateSteps-jump);
+        cost(~nearInteger | cost>=0.25) = Inf;
+        jumpPairs = matchpairs(cost,unmatched);
+        if size(jumpPairs,1)>capacity/2, pairs = jumpPairs; end
+    end
+end
+if isempty(pairs) || (capacity>0 && ~any(movingRows(pairs(:,1))))
+    % 无运动配对时允许超出前向门，覆盖单目标、速度过零和非整数跳变。
+    pairs = matchpairs(d/max(1,max(d(:))),unmatched);
+end
+a = a(pairs(:,1),:);
+b = b(pairs(:,2),:);
+dr = b(:,1)-a(:,1);
+pred = pred(pairs(:,1));
 meanStep = 0.5*(a(:,2)+b(:,2))*dt;
 moving = abs(meanStep)>1e-6;
 step = NaN;

@@ -1,4 +1,4 @@
-function test_md_zt_measured_session()
+function tests = test_md_zt_measured_session()
 %TEST_MD_ZT_MEASURED_SESSION 核验实测 HRRP、count 日志和双帧历元计划的闭环。
 %
 % 功能说明：
@@ -9,16 +9,36 @@ function test_md_zt_measured_session()
 %   用模式 A 单点回波检查测速抖动下拟合速度与板端锁存速度的分离。
 %   用缺失 G6 位移的模式 A 会话验证自动估计、搜索限幅和含离群点的距离拟合。
 %   对同一条进动叠加摆动轨迹验证等效多普勒载频对识别角度的影响。
+%   分别验证带静态偏置的 count 漏检、锥尖跳点剔除和逐帧多普勒聚焦度。
 %   验证循环移位、多周期择优和自定义负速度目标的 RV 与成像分流。全程使用临时目录。
 % 输入参数：
 %   无。无需 FPGA、仪器或已有采集文件。
 % 输出参数：
-%   无。通过时打印 PASS，失败时抛出断言。
+%   tests - 1×N matlab.unittest.Test，供 runtests 发现各用例。无输出调用时直接执行。
 
+tests = functiontests(localfunctions);
+if nargout==0
+    assertSuccess(run(tests));
+end
+end
+
+function setup(testCase)
+%SETUP 为每条用例加载项目路径，结束后恢复原路径。
+% 功能说明：允许单独运行循环解卷用例，并为完整流程保留共享工程根目录。
+% 输入参数：testCase 为标量 matlab.unittest.FunctionTestCase。
+% 输出参数：无，工程根目录存入 TestData。
 root = fileparts(fileparts(mfilename('fullpath')));
-savedPath = path;
-restorePath = onCleanup(@() path(savedPath));
+testCase.addTeardown(@path,path);
 run(fullfile(root,'startup_project.m'));
+testCase.TestData.rvIsarPathRoot = rv_isar_path_root;
+end
+
+function test_session_workflow(testCase)
+%TEST_SESSION_WORKFLOW 核验原有实测会话与采集计划的完整流程。
+% 功能说明：合成会话并依次检查解卷、成像、拟合与识别结果。
+% 输入参数：testCase 为标量 matlab.unittest.FunctionTestCase。
+% 输出参数：无，失败时抛出断言。
+rvIsarPathRoot = testCase.TestData.rvIsarPathRoot;
 tmp = tempname;
 mkdir(tmp);
 clean = onCleanup(@() rmdir(tmp,'s'));
@@ -104,7 +124,7 @@ for k = 1:numel(t)
 end
 
 % 同一份文件供 MATLAB 和 relay 使用。pair 模式只写计划，不打开仪器。
-schedule = export_pair(pairDir,t(1:2),firstId,rv_isar_path_root);
+schedule = export_pair(pairDir,t(1:2),firstId,rvIsarPathRoot);
 assert(isequal(schedule.epochs(:),t(1:2)) && isequal(schedule.epochs,schedule.epochs_sec));
 assert(schedule.isar_delay_s==delay && schedule.rv_duration_sec==delay && ...
     schedule.isar_delay_s==schedule.isar_delay_sec && ...
@@ -162,7 +182,7 @@ assert(all(inMemory.perTarget(1).fitRecord.isCount) && ...
     isequaln(inMemory.summaryTable,short.summaryTable) && ...
     inMemory.sessionInfo.rcmcSearchRadiusBins==0 && ...
     isequal(inMemory.perTarget(1).isarImages,primary.isarImages));
-check_batch_limits(tmp,rv_isar_path_root,t);
+check_batch_limits(tmp,rvIsarPathRoot,t);
 check_step2x10_tip_gate(tmp,board);
 check_lo_fallbacks();
 check_signed_gate(board);
@@ -181,6 +201,130 @@ fprintf(['PASS test_md_zt_measured_session: legacy 11-frame a=%.12g, absErr=%.3g
     'pair a=%.12g m/s^2, status=%s; receiver timestamps %s, %s ns\n'], ...
     tr.aHat,abs(tr.aHat-aTrue),T.velSlopeAccelMps2,T.rangeFitRmsM, ...
     max(abs(tr.tracksHz-referenceHz)),T.selectedMode,primary.aHat,primary.status,stamps(1),stamps(2));
+end
+
+function test_count_bias_dropout(testCase)
+%TEST_COUNT_BIAS_DROPOUT 验证 count 漏检时距离和速度拟合使用同一组观测。
+% 功能说明：用带 90 m 偏置的 CSV 和无偏锁存 BIN 模拟漏检，另检查短航迹补点。
+% 输入参数：testCase 为标量 matlab.unittest.FunctionTestCase。
+% 输出参数：无，拟合记录或加速度不符时断言失败。
+folder = tempname;
+mkdir(folder);
+testCase.addTeardown(@rmdir,folder,'s');
+cpi = (1:8).';
+rvTime = (cpi-1)/4;
+delaySec = 1/16;
+t = rvTime+delaySec;
+a = -16;
+rangeM = @(s) 10050+80*s+0.5*a*s.^2;
+velocityMps = @(s) 80+a*s;
+keep = cpi~=3;
+iq = zeros(32,1024);
+iq(:,513) = 1;
+for k = 1:numel(t)
+    % 漏检帧另加测速误差，确保速度斜率也排除了该锁存值。
+    q = 32*[rangeM(t(k)),velocityMps(t(k))+12*~keep(k)];
+    write_bin(fullfile(folder,sprintf('cpi_%04d.bin',k)),cpi(k),q,iq);
+end
+r = rangeM(rvTime)+90;
+v = velocityMps(rvTime);
+header = "rx_unix_ns,frame_id,sequence,proc_latency_cycles,proc_latency_us,target_index,range_m,vel_mps,r_q5,v_q5";
+rows = compose("%d,%d,%d,2400,12,0,%.12g,%.12g,%d,%d",cpi*33000000,cpi,cpi,r,v,32*r,32*v);
+writelines([header;rows(keep)],fullfile(folder,'rv_frames.csv'));
+opts = struct('frameEpochsSec',t,'isarDelaySec',delaySec,'phaseCompensationMode',"DOMINANT");
+result = md_zt_eval_measured_session(folder,opts);
+T = result.summaryTable;
+tr = result.perTarget;
+assert(T.rangeFitRmsM<1e-3 && abs(T.fittedAccelMps2-a)<1e-3 && abs(T.velSlopeAccelMps2-a)<1e-3);
+assert(isequal(tr.rangeM,rangeM(t)) && T.numFrames==numel(t) && ...
+    all(tr.fitRecord.isCount) && isequal(tr.fitRecord.epochSec,rvTime(keep)) && ...
+    isequal(tr.fitRecord.rangeM,r(keep)));
+
+% 三个独立历元恰好可辨，只有一两个历元时按公共锚点对齐后再补锁存距离。
+data.hrrpFrames = result.sessionInfo.hrrpFrames;
+for count = [3,2,1]
+    pick = find(keep,count);
+    data.rvMeasurements = struct('epochSec',rvTime(pick),'rangeM',r(pick),'velocityMps',v(pick));
+    short = md_zt_eval_measured_session(data,opts);
+    record = short.perTarget.fitRecord;
+    assert(nnz(record.isCount)==count);
+    if count==3
+        assert(all(record.isCount));
+    else
+        assert(height(record)==numel(t) && max(abs(record.rangeM-rangeM(record.epochSec)-90))<1e-8);
+    end
+    assert(short.summaryTable.rangeFitRmsM<1e-3 && abs(short.perTarget.aHat-a)<1e-3);
+end
+end
+
+function test_tip_track_outliers(~)
+%TEST_TIP_TRACK_OUTLIERS 核验含两个反向跳点的 H1 轨迹及多普勒聚焦度。
+% 功能说明：在带线性漂移的 14 帧纯进动上注入 ±400 Hz 跳点，对照关闭剔除和内点不足。
+% 输入参数：框架传入的标量 matlab.unittest.FunctionTestCase。
+% 输出参数：无，逐帧标记、模式或参数不符时断言失败。
+board = rv_isar_default_config();
+w = board.isar;
+w.kr = (w.fH-w.fL)/w.Tr;
+w.propagationSpeed = 3e8;
+p = isarpath_settings(w);
+t = (0:13).'*0.1;
+local = (0:w.Na-1).'*w.Ta;
+cfg = isar_tip_motion_cfg(struct('lambdaM',2*w.propagationSpeed/(w.fL+w.fH), ...
+    'dwellSec',w.Na*w.Ta,'prfHz',1/w.Ta));
+truth = [1.2,8,0,0,0.4,0];
+tipHz = isar_tip_motion_doppler(t,truth,cfg,300*(t-mean(t)));
+jumps = zeros(size(t));
+jumps([4,9]) = [400;-400];
+tipHz = tipHz+jumps;
+for k = 1:numel(t)
+    iq = zeros(w.Na,p.hrrfBins);
+    iq(:,513) = 8;
+    iq(:,548) = exp(2i*pi*tipHz(k)*local);
+    data.hrrpFrames(k) = struct('iq',iq,'cpi',k,'epochSec',t(k),'rangeM',10000,'velocityMps',0);
+end
+opts = struct('phaseCompensationMode',"DOMINANT",'tipGateReference',"peak", ...
+    'tipGateSearchBoundsM',[34,36]*p.rangeBinSpacingM,'gateHalfWidthBins',0);
+result = md_zt_eval_measured_session(data,opts);
+tr = result.perTarget;
+T = result.summaryTable;
+meta = tr.frameMetadata;
+assert(result.sessionInfo.rejectTrackOutliers && islogical(meta.trackOutlier) && ...
+    isequal(meta.trackOutlier,jumps~=0) && max(abs(tr.tracksHz-tipHz))<0.05);
+assert(T.numFrames==12 && numel(tr.identification.selected.residual)==12 && ...
+    T.status=="OK" && T.selectedMode=="H1" && abs(T.fpHz-truth(1))<0.01 && abs(T.alphaDeg-truth(2))<0.1);
+for k = 1:numel(t)
+    col = tr.isarImages{k}(:,548);
+    assert(abs(meta.dopplerFocusDb(k)-20*log10(max(col)/max(median(col),eps)))<1e-10);
+end
+
+opts.rejectTrackOutliers = false;
+raw = md_zt_eval_measured_session(data,opts);
+assert(~raw.sessionInfo.rejectTrackOutliers && ~any(raw.perTarget.frameMetadata.trackOutlier) && ...
+    isequal(raw.perTarget.tracksHz,tr.tracksHz) && raw.summaryTable.numFrames==14 && ...
+    numel(raw.perTarget.identification.selected.residual)==14 && raw.summaryTable.selectedMode=="H0");
+
+% 留下 10 个有效峰，空门在首个野值之前，检查剔除掩码回填到原始帧号。
+opts.rejectTrackOutliers = true;
+data.hrrpFrames = data.hrrpFrames(1:11);
+data.hrrpFrames(2).iq(:,548) = 0;
+short = md_zt_eval_measured_session(data,opts);
+meta = short.perTarget.frameMetadata;
+T = short.summaryTable;
+assert(isnan(meta.dopplerFocusDb(2)) && isequal(meta.trackOutlier,jumps(1:11)~=0));
+assert(T.numFrames==8 && T.status=="INSUFFICIENT_FRAMES" && T.selectedMode=="" && ...
+    isempty(short.perTarget.identification) && all(isnan([T.fpHz,T.alphaDeg,T.swingAmpDeg,T.fwHz])));
+
+% 大幅进动的正常峰值超过 165 Hz，应由 MAD 放宽阈值。剔除一帧后恰好可识别。
+data.hrrpFrames = data.hrrpFrames(1:10);
+wideHz = isar_tip_motion_doppler(t(1:10),[2,18,0,0,0,0],cfg);
+wideHz(6) = wideHz(6)+400;
+for k = 1:10
+    data.hrrpFrames(k).iq(:,548) = exp(2i*pi*wideHz(k)*local);
+end
+wide = md_zt_eval_measured_session(data,opts);
+assert(isequal(find(wide.perTarget.frameMetadata.trackOutlier),6) && ...
+    wide.summaryTable.numFrames==9 && wide.summaryTable.status=="OK" && ...
+    numel(wide.perTarget.identification.selected.residual)==9);
 end
 
 function check_wire_offset(tmp,board)
@@ -785,6 +929,94 @@ end
 [u,c] = md_zt_unwrap_cyclic_frames(f([8:11,1:7]),o);
 assert(c.numWraps==1 && c.wrapAfterIndices==4 && c.cycleLength==11 && ...
     isequal(c.selectedFrameIds,(0:10).') && isequal(find(u.wrapMismatched),5));
+
+% 零宽门内只有静止参照物时，仍要用运动目标判别回卷。
+o.associationGateM = 0;
+for k = 1:4
+    f(k).rangesM = [2000,4000+20*(k-1)];
+    f(k).velsMps = [0,100];
+end
+[u,c] = md_zt_unwrap_cyclic_frames(f([3 4 1 2]),o);
+assert(c.cycleLength==4 && isequal(c.wrapAfterIndices,2) && isequal(u.rvIndices,[3;4;1;2]));
+% 单目标从 1 m/s 减至 -5 m/s，位移反向但梯形积分恰为一步。
+f(1).rangesM = 4000; f(1).velsMps = 1;
+f(2).rangesM = 3999.6; f(2).velsMps = -5;
+[u,c] = md_zt_unwrap_cyclic_frames(f(1:2),o);
+assert(~c.detected && isequal(u.rvEpochsSec,[0;0.2]));
+end
+
+function test_equal_count_dropouts(~)
+%TEST_EQUAL_COUNT_DROPOUTS 验证 Batch 2 同为八目标、漏检槽不同的正向帧。
+% 功能说明：代入 82698、82699 的实板距离，检查六帧循环的唯一回卷与相位。
+% 输入参数：框架传入的标量 FunctionTestCase。
+% 输出参数：无，失败时抛出断言。
+f = dual_cluster_frames([9 10 5 6 7 8],82695);
+f(4).rangesM = [12194 13718 18288 116313 117836 119360 120884 122408];
+f(4).velsMps = f(4).velsMps([1 2 5:10]);
+f(5).rangesM = [12531 14058 15586 18641 116670 118198 119726 122782];
+f(5).velsMps = f(5).velsMps([1:3 5:8 10]);
+o = struct('epochStepSec',0.1);
+[u,c] = md_zt_unwrap_cyclic_frames(f,o);
+assert(c.cycleLength==6 && isequal(c.wrapAfterIndices,2) && isequal(find(u.wrapMismatched),3));
+assert(isequal(u.rvIndices,[3:6 1:2].') && isequal(u.rvEpochsSec,(0:5).'*0.1));
+
+% 跳过 0.7 s 且两端漏检槽不同，必须保留一个空历元。
+gap = f([4 6]);
+gap(2).rangesM([4 9]) = [];
+gap(2).velsMps([4 9]) = [];
+[u,c] = md_zt_unwrap_cyclic_frames(gap,o);
+assert(~c.detected && c.cycleLength==3 && isequal(u.rvEpochsSec,[0;0.2]));
+
+% 只保留一条真实公共轨迹，其余观测分属不同簇，不能强行按位置补齐。
+f(4).rangesM = f(4).rangesM(5:8);
+f(4).velsMps = f(4).velsMps(5:8);
+f(5).rangesM = f(5).rangesM([1:3 8]);
+f(5).velsMps = f(5).velsMps([1:3 8]);
+[u,c] = md_zt_unwrap_cyclic_frames(f(4:5),o);
+assert(~c.detected && isequal(u.rvEpochsSec,[0;0.1]));
+end
+
+function test_dense_cluster_wraps(~)
+%TEST_DENSE_CLUSTER_WRAPS 验证 Batch 4 的四帧双簇回卷和跨目标误配防护。
+% 功能说明：默认 500 m 关联门下，每次 1.8 s 到 1.5 s 均为八对九目标。
+% 输入参数：框架传入的标量 FunctionTestCase。
+% 输出参数：无，失败时抛出断言。
+ticks = repmat([17 18 15 16],1,3);
+f = dual_cluster_frames(ticks,1);
+for k = find(ticks==18 | ticks==15)
+    missing = 5;
+    if ticks(k)==18, missing = [5 6]; end
+    f(k).rangesM(missing) = [];
+    f(k).velsMps(missing) = [];
+end
+o = struct('epochStepSec',0.1);
+[u,c] = md_zt_unwrap_cyclic_frames(f,o);
+assert(c.cycleLength==4 && isequal(c.wrapAfterIndices,[2;6;10]));
+assert(isequal(find(u.wrapMismatched),[3;7;11]) && isequal(u.rvIndices,(7:10).') && ...
+    isequal(u.rvEpochsSec,(0:3).'*0.1) && isequal(u.isarIndices,(8:10).'));
+
+% 将一个相邻目标移至预测点附近，孤立的门内命中不能掩盖其余目标的回卷。
+f(3).rangesM(2) = f(2).rangesM(1)+f(2).velsMps(1)*o.epochStepSec;
+[~,c] = md_zt_unwrap_cyclic_frames(f,o);
+assert(c.cycleLength==4 && isequal(c.wrapAfterIndices,[2;6;10]));
+end
+
+function f = dual_cluster_frames(ticks,firstId)
+%DUAL_CLUSTER_FRAMES 构造簇内间距 1500 m 的十目标匀加速观测。
+% 功能说明：用实板场景的径向运动参数和约 90 m 的公共测距偏置生成基准帧。
+% 输入参数：ticks 为 1×N double 历元编号（步长 0.1 s），firstId 为起始帧号。
+% 输出参数：f 为 N×1 struct，含帧号、CPI、距离 (m) 和径向速度 (m/s)。
+range0M = [10050:1500:16050 114050:1500:120050]+90;
+vel0Mps = [3468 3505.78 3543.56 3581.33 3619.11 3656.89 3694.67 3732.44 3770.22 3808];
+accelMps2 = [-150 -145 -140 -135 -130 -125 -120 -115 -110 -101];
+f = repmat(struct('frameId',0,'cpi',0,'rangesM',[],'velsMps',[]),numel(ticks),1);
+for k = 1:numel(ticks)
+    t = ticks(k)*0.1;
+    f(k).frameId = firstId+k-1;
+    f(k).cpi = k;
+    f(k).rangesM = range0M+vel0Mps*t+0.5*accelMps2*t^2;
+    f(k).velsMps = vel0Mps+accelMps2*t;
+end
 end
 
 function check_cycle_gaps(f,o)
