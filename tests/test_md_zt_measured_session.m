@@ -10,6 +10,7 @@ function tests = test_md_zt_measured_session()
 %   用缺失 G6 位移的模式 A 会话验证自动估计、搜索限幅和含离群点的距离拟合。
 %   对同一条进动叠加摆动轨迹验证等效多普勒载频对识别角度的影响。
 %   分别验证带静态偏置的 count 漏检、锥尖跳点剔除和逐帧多普勒聚焦度。
+%   核验 H2 波谷毛刺的残差剔除，以及两种采样步长下高频 H3 的完整保留。
 %   验证循环移位、多周期择优和自定义负速度目标的 RV 与成像分流。全程使用临时目录。
 % 输入参数：
 %   无。无需 FPGA、仪器或已有采集文件。
@@ -262,28 +263,14 @@ function test_tip_track_outliers(~)
 % 功能说明：在带线性漂移的 14 帧纯进动上注入 ±400 Hz 跳点，对照关闭剔除和内点不足。
 % 输入参数：框架传入的标量 matlab.unittest.FunctionTestCase。
 % 输出参数：无，逐帧标记、模式或参数不符时断言失败。
-board = rv_isar_default_config();
-w = board.isar;
-w.kr = (w.fH-w.fL)/w.Tr;
-w.propagationSpeed = 3e8;
-p = isarpath_settings(w);
+[cfg,p,local] = tip_track_settings();
 t = (0:13).'*0.1;
-local = (0:w.Na-1).'*w.Ta;
-cfg = isar_tip_motion_cfg(struct('lambdaM',2*w.propagationSpeed/(w.fL+w.fH), ...
-    'dwellSec',w.Na*w.Ta,'prfHz',1/w.Ta));
 truth = [1.2,8,0,0,0.4,0];
 tipHz = isar_tip_motion_doppler(t,truth,cfg,300*(t-mean(t)));
 jumps = zeros(size(t));
 jumps([4,9]) = [400;-400];
 tipHz = tipHz+jumps;
-for k = 1:numel(t)
-    iq = zeros(w.Na,p.hrrfBins);
-    iq(:,513) = 8;
-    iq(:,548) = exp(2i*pi*tipHz(k)*local);
-    data.hrrpFrames(k) = struct('iq',iq,'cpi',k,'epochSec',t(k),'rangeM',10000,'velocityMps',0);
-end
-opts = struct('phaseCompensationMode',"DOMINANT",'tipGateReference',"peak", ...
-    'tipGateSearchBoundsM',[34,36]*p.rangeBinSpacingM,'gateHalfWidthBins',0);
+[data,opts] = tip_track_session(t,tipHz,p,local);
 result = md_zt_eval_measured_session(data,opts);
 tr = result.perTarget;
 T = result.summaryTable;
@@ -325,6 +312,87 @@ wide = md_zt_eval_measured_session(data,opts);
 assert(isequal(find(wide.perTarget.frameMetadata.trackOutlier),6) && ...
     wide.summaryTable.numFrames==9 && wide.summaryTable.status=="OK" && ...
     numel(wide.perTarget.identification.selected.residual)==9);
+end
+
+function test_tip_track_swing_glitch(~)
+%TEST_TIP_TRACK_SWING_GLITCH 验证 H2 波谷处未越过直线阈值的单帧毛刺。
+% 功能说明：将 12 GHz 下约 -80 Hz 的波谷改为 +144 Hz，检查回填及重拟合。
+% 输入参数：框架传入的标量 matlab.unittest.FunctionTestCase。
+% 输出参数：无，剔除位置、内点数或纯摆动参数不符时断言失败。
+[cfg,p,local] = tip_track_settings();
+cfg.lambdaM = 3e8/12e9;
+t = (0:59).'*0.0332;
+truth = [0,0,11.5,1.5,0,0.47];
+tipHz = isar_tip_motion_doppler(t,truth,cfg);
+k = 24;  % t = 0.7636 s
+assert(tipHz(k)<min(tipHz([k-1,k+1])) && abs(tipHz(k)+80)<3);
+% 毛刺距 Theil-Sen 直线约 147 Hz，距原波谷约 225 Hz。
+tipHz(k) = 144;
+[data,opts] = tip_track_session(t,tipHz,p,local);
+opts.dopplerCarrierHz = 12e9;
+opts.rejectTrackOutliers = true;
+result = md_zt_eval_measured_session(data,opts);
+tr = result.perTarget;
+T = result.summaryTable;
+assert(isequal(find(tr.frameMetadata.trackOutlier),k) && abs(tr.tracksHz(k)-144)<0.05, ...
+    '应只标记第 %d 帧并保留其原始峰值。',k);
+assert(T.numFrames==59 && numel(tr.identification.selected.residual)==59 && ...
+    T.selectedMode=="H2" && abs(T.fwHz-truth(4))<1e-3 && abs(T.swingAmpDeg-truth(3))<0.01, ...
+    '重拟合得到 %d 帧，模式 %s，摆频 %.6f Hz，摆幅 %.6f°。',T.numFrames,T.selectedMode,T.fwHz,T.swingAmpDeg);
+end
+
+function test_tip_track_clean_high_frequency(~)
+%TEST_TIP_TRACK_CLEAN_HIGH_FREQUENCY 验证高频双微动在疏密采样下均无误剔。
+% 功能说明：对同一 H3 轨迹分别取 18 帧和 60 帧，检查全部峰值和两个频率。
+% 输入参数：框架传入的标量 matlab.unittest.FunctionTestCase。
+% 输出参数：无，误剔或模式、频率不符时断言失败。
+[cfg,p,local] = tip_track_settings();
+truth = [1.6,6,5,2.8,0,0];
+for times = {(0:17).'*0.1,(0:59).'*0.0332}
+    t = times{1};
+    tipHz = isar_tip_motion_doppler(t,truth,cfg);
+    [data,opts] = tip_track_session(t,tipHz,p,local);
+    opts.rejectTrackOutliers = true;
+    result = md_zt_eval_measured_session(data,opts);
+    tr = result.perTarget;
+    T = result.summaryTable;
+    assert(~any(tr.frameMetadata.trackOutlier) && T.numFrames==numel(t), ...
+        '%d 帧干净 H3 轨迹只保留了 %d 帧。',numel(t),T.numFrames);
+    assert(T.selectedMode=="H3" && abs(T.fpHz-truth(1))<0.01 && abs(T.fwHz-truth(4))<0.01, ...
+        '%d 帧识别为 %s，进动频率 %.6f Hz，摆频 %.6f Hz。',numel(t),T.selectedMode,T.fpHz,T.fwHz);
+end
+end
+
+function [cfg,p,local] = tip_track_settings()
+%TIP_TRACK_SETTINGS 生成锥尖轨迹测试共用的波形参数。
+% 功能说明：按板端波形匹配合成轨迹和成像的载频、驻留时间与脉冲周期。
+% 输入参数：无。
+% 输出参数：cfg、p 为识别和成像配置标量结构，local 为 Na×1 double 脉冲时刻 (s)。
+board = rv_isar_default_config();
+w = board.isar;
+w.kr = (w.fH-w.fL)/w.Tr;
+w.propagationSpeed = 3e8;
+p = isarpath_settings(w);
+local = (0:w.Na-1).'*w.Ta;
+cfg = isar_tip_motion_cfg(struct('lambdaM',2*w.propagationSpeed/(w.fL+w.fH), ...
+    'dwellSec',w.Na*w.Ta,'prfHz',1/w.Ta));
+end
+
+function [data,opts] = tip_track_session(t,tipHz,p,local)
+%TIP_TRACK_SESSION 构造带固定参考点和锥尖谱线的内存会话。
+% 功能说明：按给定峰频逐帧合成 HRRP，将提取门限制在锥尖附近。
+% 输入参数：t、tipHz 为 N×1 double 历元 (s) 和峰频 (Hz)，p 为成像配置标量结构，
+%   local 为 Na×1 double 脉冲时刻 (s)。
+% 输出参数：data、opts 为实测评估所需的标量会话和选项结构。
+validateattributes(tipHz,{'double'},{'column','real','finite','numel',numel(t)});
+for k = 1:numel(t)
+    iq = zeros(numel(local),p.hrrfBins);
+    iq(:,513) = 8;
+    iq(:,548) = exp(2i*pi*tipHz(k)*local);
+    data.hrrpFrames(k) = struct('iq',iq,'cpi',k,'epochSec',t(k),'rangeM',10000,'velocityMps',0);
+end
+opts = struct('phaseCompensationMode',"DOMINANT",'tipGateReference',"peak", ...
+    'tipGateSearchBoundsM',[34,36]*p.rangeBinSpacingM,'gateHalfWidthBins',0);
 end
 
 function check_wire_offset(tmp,board)

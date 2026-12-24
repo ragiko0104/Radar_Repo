@@ -49,6 +49,8 @@ function result = md_zt_eval_measured_session(sessionDirOrData, options)
 %     slowTimeZeroPaddingFactor 默认 8。idCfg 可覆盖识别参数。
 %     rejectTrackOutliers 为 logical 标量，默认 true。至少有 10 个有效峰时，
 %     识别前剔除偏离 Theil-Sen 趋势超过 max(165 Hz, 2.5 倍残差 MAD) 的跳点。
+%     尚余至少 12 帧时，按初拟合中 RSS 最小模型的残差复查，阈值为
+%     max(75 Hz, 4.5 × 1.4826 × 残差 MAD)。最多再剔除 15%，仅重拟合一次。
 %     dopplerCarrierHz 为识别用等效多普勒载频 (Hz，有限正实标量)，默认 []，
 %     沿用波形中心频率对应的波长。G6 跟踪锥尖时可设为 12e9，仅调整识别波长。
 %     可单独指定 idCfg.lambdaM (m)。两项均非空时保留显式波长，若与载频换算
@@ -921,7 +923,7 @@ end
 
 function [out,row] = process_track(frames,slots,id,measured,w,p,fd,half,gateBounds,bias,idCfg,o)
 %PROCESS_TRACK 拟合单条航迹的平动参数并识别锥尖微动。
-% 功能说明：逐帧成像并保留原始峰值，仅在模式识别前筛选多普勒内点。
+% 功能说明：逐帧成像并保留原始峰值，依次按直线趋势和初拟合残差筛选多普勒内点。
 % 输入参数：frames 为 K×1 帧结构，slots 为 K×1 槽号，id 为航迹号，measured 为
 %   M×4 count 记录 [历元 (s)、距离 (m)、速度 (m/s)、锚点帧下标]。w、p 为波形和
 %   成像配置，fd 为多普勒轴 (Hz)，half 为积分半宽 (bin)，gateBounds 为距离窗 (m)
@@ -1075,7 +1077,6 @@ trackOutlier = false(n,1);
 if o.rejectTrackOutliers && nnz(good)>=10
     trackOutlier(good) = detect_track_outliers(t(good),tracks(good));
 end
-frameMetadata.trackOutlier = trackOutlier;
 inlier = good & ~trackOutlier;
 numFrames = nnz(inlier);
 identification = [];
@@ -1089,12 +1090,22 @@ if numFrames>=9
     if max(abs(step-median(step))) <= 1e-8*median(step)
         idCfg = set_sample_step(idCfg,median(step));
     end
-    identification = md_identify_tip_mode_batch(peaks, ...
-        struct('Cfg',idCfg,'DopplerBinHz',fd(2)-fd(1)));
+    idOptions = struct('Cfg',idCfg,'DopplerBinHz',fd(2)-fd(1));
+    identification = md_identify_tip_mode_batch(peaks,idOptions);
+    if o.rejectTrackOutliers && numFrames>=12
+        fitOutlier = detect_fit_outliers(identification.fits,numFrames);
+        if any(fitOutlier)
+            trackOutlier(inlier) = fitOutlier;
+            inlier = good & ~trackOutlier;
+            numFrames = nnz(inlier);
+            identification = md_identify_tip_mode_batch(peaks(~fitOutlier,:),idOptions);
+        end
+    end
     mode = identification.model;
     theta = identification.selected.theta;
     status = "OK";
 end
+frameMetadata.trackOutlier = trackOutlier;
 row = struct('targetIndex',id,'numFrames',numFrames,'fittedAccelMps2',aHat, ...
     'velSlopeAccelMps2',aVel,'rangeFitRmsM',rmsM,'selectedMode',mode, ...
     'fpHz',theta(1),'alphaDeg',theta(2),'swingAmpDeg',theta(3),'fwHz',theta(4),'status',status);
@@ -1146,6 +1157,23 @@ resHz = y-(c0Hz+slopeHzPerSec*dtSec);
 madHz = median(abs(resHz-median(resHz)));
 thrHz = max(165,2.5*madHz);
 outlier = abs(resHz)>thrHz;
+end
+
+function outlier = detect_fit_outliers(fits,numFrames)
+%DETECT_FIT_OUTLIERS 用初拟合残差检测直线趋势未能检出的锥尖跳点。
+% 功能说明：选 RSS 最小的候选以保留合法双微动，按绝对残差优先剔除最严重的跳点。
+% 输入参数：fits 为 1×4 cell，含 H0 至 H3 的初拟合结构及按内点顺序排列的残差 (Hz)。
+%   numFrames 为第一阶段保留的帧数，double 标量，至少 12。
+% 输出参数：outlier 为 numFrames×1 logical，标记第一阶段内点中的新增跳点。
+[~,best] = min(cellfun(@(fit) fit.rss,fits));
+resHz = fits{best}.residual;
+validateattributes(resHz,{'double'},{'real','finite','column','numel',numFrames});
+sigmaHz = 1.4826*median(abs(resHz-median(resHz)));
+thrHz = max(75,4.5*sigmaHz);
+limit = min(max(1,floor(0.15*numFrames)),numFrames-9);
+[largestHz,idx] = maxk(abs(resHz),limit);
+outlier = false(numFrames,1);
+outlier(idx(largestHz>thrHz)) = true;
 end
 
 function [coeff,rmsM,inlierCount] = fit_quadratic_range(x,r,nEpochs,method)
