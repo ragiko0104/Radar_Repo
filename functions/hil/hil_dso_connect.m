@@ -5,12 +5,14 @@ function dsoConn = hil_dso_connect(hilCfg, mockWaveform)
 %   真实会话和模拟器提供相同的文本和字节读取接口。模拟器保留输入记录
 %   的采样间隔和点数，按每次 DATA? 的起点与点数生成定长块及 LF。
 %   模拟器默认对 :ADER? 和 :PDER? 均返回 +1，表示采集和处理已完成。
+%   RTIM 下每次 :SINGle 选取下一列，重新设置模式后从首列开始，单列可复用。
 %
 % 输入参数：
 %   hilCfg       - 1×1 struct，使用 dso 的 visaAddress 或 ipAddress 与
 %                  interface（inst0/hislip0）、timeoutSec (s)、useMock。
 %   mockWaveform - 可选 1×1 struct。voltageV 为实数向量或 M×N 分段矩阵 (V)，
-%                  也可用 segments 元胞数组提供 N 段等长向量或含 voltageV 的结构。
+%                  segments 可为 M×N 电压矩阵 (V)，或含 N 段等长向量或
+%                  voltageV 结构的元胞数组。
 %                  segmentTimestampsSec 为 N 个时间戳 (s)，默认从 0 起间隔 33.2 ms。
 %                  xinc (s)、xorg (s)、xref (点)、yinc (V/码)、yorg (V)、
 %                  yref (码) 可直接给出，也可置于 preamble 子结构。
@@ -45,6 +47,7 @@ if mock
     mode = "RTIM";
     segmentCount = size(volts,2);
     segmentIndex = 1;
+    rtimShots = 0;
     segmentAll = "OFF";
     format = "WORD";
     [cal,preText] = mock_preamble(mockWaveform,cfg.sampleRateHz,volts,format);
@@ -89,6 +92,11 @@ dsoConn = struct('visaAddress',addr,'writeLine',@write_line,'query',@query, ...
             mustBeMember(mode,["RTIM","SEGMENTED","SEGM"]);
             if mode == "SEGMENTED", mode = "SEGM"; end
             segmentIndex = 1;
+            rtimShots = 0;
+        elseif cmd == ":SINGLE" && mode == "RTIM" && size(volts,2) > 1
+            assert(rtimShots < size(volts,2),'hil:DsoMockRange','模拟波形不足 %d 帧。',rtimShots+1);
+            rtimShots = rtimShots+1;
+            segmentIndex = rtimShots;
         elseif startsWith(cmd,":ACQUIRE:SEGMENTED:COUNT ")
             segmentCount = str2double(extractAfter(cmd," "));
             validateattributes(segmentCount,{'double'},{'scalar','positive','integer','finite'});
@@ -219,7 +227,7 @@ function volts = mock_segments(wave,cfg)
 % 功能说明：普通行向量仍视为单条记录，分段元胞按输入次序拼接。
 % 输入参数：wave、cfg 为 1×1 struct，分别为模拟波形和示波器配置。
 % 输出参数：volts 为 M×N single 或 double，单位 V，M 为每段点数。
-if isfield(wave,'segments')
+if isfield(wave,'segments') && iscell(wave.segments)
     segments = wave.segments;
     validateattributes(segments,{'cell'},{'vector','nonempty'});
     for k = 1:numel(segments)
@@ -231,7 +239,11 @@ if isfield(wave,'segments')
     end
     volts = cat(2,segments{:});
 else
-    volts = wave.voltageV;
+    if isfield(wave,'segments')
+        volts = wave.segments;
+    else
+        volts = wave.voltageV;
+    end
     validateattributes(volts,{'double','single'},{'real','finite','2d','nonempty','nonsparse'});
     if isrow(volts) && ~(isfield(cfg,'segmentCount') && isequal(cfg.segmentCount,numel(volts)))
         volts = volts(:);

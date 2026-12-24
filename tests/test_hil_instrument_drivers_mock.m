@@ -252,12 +252,145 @@ cfg.dso.triggerSource = "AUX";
 conn = hil_dso_connect(cfg,struct('voltageV',zeros(2,18)));
 release = onCleanup(@() conn.close());
 c = hil_dso_capture(conn,cfg,struct('rawOutput',true));
+tc.verifyFalse(isfield(c,'segmentTimeOriginsSec'));
 config = startsWith(c.scpiLog,[":ACQuire:POINts",":ACQuire:MODE", ...
     ":ACQuire:SEGMented:COUNt",":ACQuire:SRATe",":TIMebase:RANGe"]);
 tc.verifyEqual(c.scpiLog(config),[":ACQuire:POINts:ANALog:AUTO ON"; ...
     ":ACQuire:MODE SEGMented";":ACQuire:SEGMented:COUNt 18"; ...
     ":ACQuire:SRATe:ANALog:AUTO OFF";":ACQuire:SRATe:ANALog 200000000"; ...
     ":TIMebase:RANGe 0.0013";":ACQuire:MODE RTIM"]);
+end
+
+function test_scope_rtim_loop(tc)
+%TEST_SCOPE_RTIM_LOOP 验证四帧循环单发的触发顺序、波形和主机时间戳。
+% 功能说明：模拟独立触发的亚样点偏移，核对 WORD 和 BYTE 的逐帧时间原点，
+%           并验证其余时基、点数和垂直定标仍须一致。
+% 输入参数：tc 为 1×1 matlab.unittest.TestCase。
+% 输出参数：无，核对逐帧数据、时间戳 (s) 和 SCPI 日志。
+cfg = tc.TestData.cfg;
+cfg.dso.multiFrameMode = "rtim_loop";
+cfg.dso.segmentCount = 4;
+cfg.dso.sampleRateHz = 200e6;
+cfg.dso.captureDurationSec = 2e-7;
+cfg.dso.triggerSource = "IMMEDIATE";
+codes = reshape(-80:79,40,4);
+wave = struct('segments',codes/128,'yinc',1/128,'xref',3,'segmentTimestampsSec',(9:12).');
+xinc = 1/cfg.dso.sampleRateHz;
+xorgSec = [0; 0.25; -0.25; 0.125]*xinc;
+expectedOriginsSec = xorgSec - wave.xref*xinc;
+conn = hil_dso_connect(cfg,wave);
+release = onCleanup(@() conn.close());
+original = conn.query;
+mismatchField = [];
+conn.query = @frame_query;
+c = hil_dso_capture(conn,cfg);
+tc.verifyEqual(c.multiFrameMode,"rtim_loop");
+tc.verifyEqual(c.segmentCount,4);
+tc.verifyEqual(c.voltageV,single(wave.segments));
+tc.verifySize(c.segmentTimeOriginsSec,[4 1]);
+tc.verifyClass(c.segmentTimeOriginsSec,'double');
+tc.verifyEqual(c.segmentTimeOriginsSec,expectedOriginsSec);
+tc.verifyEqual(c.timeOriginSec,expectedOriginsSec(1));
+times = c.segmentTimestampsSec;
+tc.verifySize(times,[4 1]);
+tc.verifyClass(times,'double');
+tc.verifyEqual(times(1),0);
+tc.verifyTrue(isreal(times) && all(isfinite(times)) && all(times >= 0) && all(diff(times) >= 0));
+tc.verifyGreaterThan(times(end),0);
+tc.verifyFalse(any(contains(upper(c.scpiLog),["SEGM","TTAG"])));
+setup = [":ACQuire:MODE RTIM";":ACQuire:POINts:ANALog:AUTO OFF"; ...
+    ":ACQuire:POINts:ANALog 40";":TRIGger:SWEep AUTO";":WAVeform:SOURce CHANnel1"; ...
+    ":WAVeform:FORMat WORD";":WAVeform:BYTeorder LSBFirst";":WAVeform:STReaming OFF"];
+frame = [":SINGle";":TRIGger:FORCe";"*OPC?";":ADER?";":PDER?";":WAVeform:PREamble?"; ...
+    ":WAVeform:DATA? 1,19";":WAVeform:DATA? 20,19";":WAVeform:DATA? 39,2"];
+expected = [setup;repmat(frame,4,1)];
+tc.verifyEqual(c.scpiLog(ismember(c.scpiLog,expected)),expected);
+cfg.dso.waveformFormat = "BYTE";
+raw = hil_dso_capture(conn,cfg,struct('rawOutput',true));
+tc.verifyEqual(raw.rawWord,uint8(mod(codes,256)));
+tc.verifyEqual(raw.segmentTimeOriginsSec,expectedOriginsSec);
+tc.verifyFalse(any(contains(upper(conn.getLog()),["SEGM","TTAG"])));
+
+% 同样的 xorg 偏移在硬件分段模式下仍须报错。
+segCfg = cfg;
+segCfg.dso.multiFrameMode = "segmented";
+segCfg.dso.triggerSource = "AUX";
+tc.verifyError(@() hil_dso_capture(conn,segCfg),'hil:DsoPreamble');
+
+% 第二帧分别改变 points、xinc、xref、yinc、yorg、yref，保持各字段单独合法。
+for mismatchField = [3 5 7 8 9 10]
+    conn = hil_dso_connect(cfg,wave);
+    original = conn.query;
+    conn.query = @frame_query;
+    tc.verifyError(@() hil_dso_capture(conn,cfg),'hil:DsoPreamble');
+end
+
+    function reply = frame_query(cmd)
+        %FRAME_QUERY 按帧替换模拟波形头中的时间原点及指定字段。
+        % 功能说明：保留原始查询日志，复用连接时每四帧重复一次偏移序列。
+        % 输入参数：cmd 为 SCPI 命令文本标量。
+        % 输出参数：reply 为 1×1 string，模拟仪器响应。
+        reply = original(cmd);
+        if ~strcmp(cmd,':WAVeform:PREamble?'), return; end
+        idx = mod(nnz(conn.getLog() == string(cmd))-1,numel(xorgSec))+1;
+        fields = split(reply,",");
+        fields(6) = sprintf('%.17g',xorgSec(idx));
+        if idx == 2 && ~isempty(mismatchField)
+            fields(mismatchField) = "2";
+        end
+        reply = join(fields,",");
+    end
+end
+
+function test_scope_rtim_loop_errors(tc)
+%TEST_SCOPE_RTIM_LOOP_ERRORS 验证模式校验和第二帧异常时的清理。
+% 功能说明：模拟块损坏、处理超时和定标变化，确认停止采集、断开且不切换模式。
+% 输入参数：tc 为 1×1 matlab.unittest.TestCase。
+% 输出参数：无，核对异常标识和停止命令。
+cfg = tc.TestData.cfg;
+cfg.dso.segmentCount = 3;
+cfg.dso.captureDurationSec = 1e-6;
+cfg.dso.timeoutSec = 0.01;
+cfg.dso.multiFrameMode = "invalid";
+conn = hil_dso_connect(cfg);
+tc.verifyError(@() hil_dso_capture(conn,cfg),'MATLAB:validators:mustBeMember');
+cfg.dso.multiFrameMode = "rtim_loop";
+tc.verifyError(@() hil_dso_capture(conn,cfg,struct('configureInstrument',false)),'hil:DsoCaptureMode');
+tc.verifyEmpty(conn.getLog());
+% 模拟损坏的块头，未读完的响应会让 mock 拒绝 STOP，仍须保留块错误并断开。
+conn.readBytes = damaged_reader(uint8('#0'));
+tc.verifyError(@() hil_dso_capture(conn,cfg),'hil:DsoBlockHeader');
+log = conn.getLog();
+tc.verifyEqual(log(end),":STOP");
+tc.verifyFalse(any(contains(upper(log),["SEGM","TTAG"])));
+tc.verifyError(@() conn.query('*OPC?'),'hil:DsoClosed');
+for fault = ["hil:DsoTimeout","hil:DsoPreamble"]
+    conn = hil_dso_connect(cfg,struct('voltageV',zeros(4,3),'yinc',1));
+    original = conn.query;
+    conn.query = @second_frame_fault;
+    tc.verifyError(@() hil_dso_capture(conn,cfg),fault);
+    log = conn.getLog();
+    tc.verifyEqual(nnz(log == ":SINGle"),2);
+    tc.verifyEqual(nnz(startsWith(log,":WAVeform:DATA?")),1);
+    tc.verifyEqual(nnz(log == ":ACQuire:MODE RTIM"),1);
+    tc.verifyFalse(any(contains(upper(log),["SEGM","TTAG"])));
+    tc.verifyEqual(log(end),":STOP");
+    tc.verifyError(@() conn.query('*OPC?'),'hil:DsoClosed');
+end
+
+    function reply = second_frame_fault(cmd)
+        %SECOND_FRAME_FAULT 在第二帧注入指定故障。
+        % 功能说明：保留真实查询日志，仅覆盖第二帧的处理状态或波形头。
+        % 输入参数：cmd 为 SCPI 命令文本标量。
+        % 输出参数：reply 为 1×1 string，模拟仪器响应。
+        reply = original(cmd);
+        if nnz(conn.getLog() == ":SINGle") ~= 2, return; end
+        if fault == "hil:DsoTimeout" && strcmp(cmd,':PDER?')
+            reply = "0";
+        elseif fault == "hil:DsoPreamble" && strcmp(cmd,':WAVeform:PREamble?')
+            reply = "2,1,4,1,1e-9,0,0,2,0,0";
+        end
+    end
 end
 
 function test_scope_single_channel_config(tc)

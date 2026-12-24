@@ -748,13 +748,12 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
         end
 
         function test_uxr_cycle_archive(tc)
-            %TEST_UXR_CYCLE_ARCHIVE 验证 CH1 连续长记录和 CH2 三段原码归档。
+            %TEST_UXR_CYCLE_ARCHIVE 验证 CH1 连续长记录和 CH2 三次 RTIM 单发归档。
             % 功能说明：按实测点数跨块读取，核对触发、定标、原码与 JSON 清单。
             % 输入参数：tc 为 1×1 测试实例，使用临时会话目录。
             % 输出参数：无，通过测试断言检查两路 MAT 文件。
-            tags = [0;0.033201;0.066399];
             rv = struct('voltageV',repmat([-0.25 0.125 0.5],260000,1), ...
-                'yinc',1/1024,'yorg',0.125,'yref',-10,'segmentTimestampsSec',tags);
+                'yinc',1/1024,'yorg',0.125,'yref',-10);
             rv.voltageV(end,:) = [0.5 -0.25 0];
             % 只在块边界和末点写标记，避免构造整条 double 参考波形。
             markers = [1;4000000;4000001;33200000];
@@ -776,11 +775,15 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             tc.verifyEqual([ch.segmentDurationSec],[0.664 0.0013],'AbsTol',1e-12);
             tc.verifyEqual([ch.durationSec],[0.664 0.0039],'AbsTol',1e-12);
             tc.verifyEmpty(ch(1).segmentTimestampsSec);
-            tc.verifyEqual(ch(2).segmentTimestampsSec,tags,'AbsTol',1e-14);
+            times = ch(2).segmentTimestampsSec;
+            tc.verifySize(times,[3 1]);
+            tc.verifyEqual(times(1),0);
+            tc.verifyTrue(isreal(times) && all(isfinite(times)) && all(diff(times) >= 0));
             summary = jsondecode(fileread(out.jsonPath));
             tc.verifyTrue(summary.cycleEcho && summary.rawOutput);
             tc.verifyEqual(summary.cycleFrames,3);
-            tc.verifyEqual(summary.channels(2).segmentTimestampsSec,tags,'AbsTol',1e-14);
+            tc.verifyEmpty(summary.channels(1).segmentTimestampsSec);
+            tc.verifyEqual(summary.channels(2).segmentTimestampsSec,times,'AbsTol',1e-12);
             for k = 1:2
                 item = summary.channels(k);
                 tc.verifyTrue(item.cycleEcho && item.rawOutput);
@@ -791,6 +794,10 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
                 tc.verifyGreaterThanOrEqual(item.bytes,2*item.samples);
                 tc.verifyEqual(item.segmentCount,ch(k).segmentCount);
                 tc.verifyEqual(item.samples,ch(k).samples);
+                tc.verifyEqual(item.samplesPerSegment,ch(k).samplesPerSegment);
+                tc.verifyEqual(item.sampleRateHz,ch(k).sampleRateHz,'AbsTol',1e-5);
+                tc.verifyEqual(item.segmentDurationSec,ch(k).segmentDurationSec,'AbsTol',1e-12);
+                tc.verifyEqual(item.durationSec,ch(k).durationSec,'AbsTol',1e-12);
             end
 
             c = load(ch(1).matPath,'capture').capture;
@@ -803,26 +810,30 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
                 [":CHANnel2:DISPlay OFF";":CHANnel1:DISPlay ON"]);
             tc.verifyTrue(all(ismember([":ACQuire:MODE RTIM",":ACQuire:SRATe:ANALog 50000000", ...
                 ":TIMebase:RANGe 0.664",":TIMebase:POSition 0",":ACQuire:POINts:ANALog 33200000"],c.scpiLog)));
-            tc.verifyFalse(any(contains(c.scpiLog,"SEGMented")));
+            tc.verifyEqual(c.segmentCount,1);
+            tc.verifyEmpty(c.segmentTimestampsSec);
+            tc.verifyEqual(nnz(c.scpiLog == ":SINGle"),1);
+            tc.verifyFalse(any(contains(upper(c.scpiLog),["SEGM","TTAG"])));
             c = load(ch(2).matPath,'capture').capture;
             tc.verifyFalse(isfield(c,'voltageV'));
             tc.verifyClass(c.rawWord,'int16');
             tc.verifySize(c.rawWord,[260000 3]);
             tc.verifyEqual([c.yinc c.yorg c.yref],[rv.yinc rv.yorg rv.yref]);
             tc.verifyEqual((double(c.rawWord)-c.yref)*c.yinc+c.yorg,rv.voltageV);
+            tc.verifyEqual(c.multiFrameMode,"rtim_loop");
             tc.verifyEqual(c.segmentCount,3);
-            tc.verifyEqual(c.segmentTimestampsSec,tags,'AbsTol',1e-14);
+            tc.verifyEqual(c.segmentTimestampsSec,times);
+            tc.verifyFalse(any(contains(upper(c.scpiLog),["SEGM","TTAG"])));
+            frame = [":SINGle";"*OPC?";":ADER?";":PDER?"; ...
+                ":WAVeform:PREamble?";":WAVeform:DATA? 1,260000"];
             seq = [":CHANnel1:DISPlay OFF";":CHANnel2:DISPlay ON"; ...
-                ":ACQuire:POINts:ANALog:AUTO ON"; ...
-                ":ACQuire:MODE SEGMented";":ACQuire:SEGMented:COUNt 3"; ...
+                ":ACQuire:POINts:ANALog:AUTO ON";":ACQuire:MODE RTIM"; ...
                 ":ACQuire:SRATe:ANALog 200000000";":TIMebase:RANGe 0.0013"; ...
-                ":TIMebase:REFerence LEFT";":TIMebase:POSition 0";":TRIGger:EDGE:SOURce AUX"; ...
-                ":SINGle";"*OPC?";":ADER?";":PDER?";":WAVeform:SEGMented:ALL OFF"];
-            for idx = 1:3
-                seq(end+1:end+4,1) = [":ACQuire:SEGMented:INDex "+idx; ...
-                    ":WAVeform:SEGMented:TTAG?";":WAVeform:PREamble?";":WAVeform:DATA? 1,260000"];
-            end
-            seq(end+1) = ":ACQuire:MODE RTIM";
+                ":TIMebase:REFerence LEFT";":TIMebase:POSition 0"; ...
+                ":ACQuire:POINts:ANALog:AUTO OFF";":ACQuire:POINts:ANALog 260000"; ...
+                ":TRIGger:MODE EDGE";":TRIGger:SWEep TRIGgered";":TRIGger:EDGE:SOURce AUX"; ...
+                ":WAVeform:SOURce CHANnel2";":WAVeform:FORMat WORD"; ...
+                ":WAVeform:BYTeorder LSBFirst";":WAVeform:STReaming OFF";repmat(frame,3,1)];
             tc.verifyEqual(c.scpiLog(ismember(c.scpiLog,seq)),seq);
             tc.verifyFalse(any(c.scpiLog == ":TRIGger:FORCe"));
         end
@@ -866,14 +877,18 @@ classdef test_bench_matlab_wrappers < matlab.unittest.TestCase
             cfg.doAssess = false;
             cfg.processMode = "isar";
             tc.verifyError(@() bench_uxr_capture(cfg),'bench:CycleEchoMode');
-            % 只采 CH2 时，30 帧仍按 30 个短段归档，不受 CH1 连续窗限制。
+            % 只采 CH2 时，循环单发 30 帧，不受 CH1 连续窗限制。
             cfg.processMode = "none";
             cfg.channels = "CH2";
-            cfg.mockWaveforms.CH2 = struct('voltageV',zeros(2,30), ...
-                'segmentTimestampsSec',(0:29).'*0.0332);
+            cfg.mockWaveforms.CH2 = struct('voltageV',zeros(2,30));
             out = bench_uxr_capture(cfg);
             tc.verifyEqual(out.channels.segmentCount,30);
             tc.verifyEqual(out.channels.sampleRateHz,200e6,'AbsTol',1e-5);
+            c = load(out.channels.matPath,'capture').capture;
+            tc.verifyEqual(c.multiFrameMode,"rtim_loop");
+            tc.verifySize(c.rawWord,[2 30]);
+            tc.verifyEqual(nnz(c.scpiLog == ":SINGle"),30);
+            tc.verifyFalse(any(contains(upper(c.scpiLog),["SEGM","TTAG"])));
         end
 
         function test_uxr_segment_driver(tc)

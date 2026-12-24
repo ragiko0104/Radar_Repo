@@ -91,6 +91,8 @@ function Start-CacheBuild {
         if ([IO.File]::Exists("$Folder\.cache.stop")) { Remove-Item -LiteralPath "$Folder\.cache.stop" }
         $proc = if ($Foreground) { Start-Process @launch } else { Start-BenchCacheProcess $launch }
         try {
+            # Windows PowerShell 5.1 needs the handle cached before exit to read ExitCode.
+            if ($Foreground) { $null = $proc.Handle }
             $record = @{pid=$proc.Id; start_time_utc=$proc.StartTime.ToUniversalTime().ToString('o'); executable=$proc.Path
                 config=$config; targetCount=$truth.targets.Count; foreground=[bool]$Foreground
                 stdout_log=$launch.RedirectStandardOutput; stderr_log=$launch.RedirectStandardError}
@@ -106,8 +108,10 @@ function Start-CacheBuild {
     Write-Host ".\bench\exp.ps1 awg-cache status -LibraryDir `"$Folder`""
     if ($Foreground) {
         $proc.WaitForExit()
+        $exitCode = $proc.ExitCode
         Get-Content -LiteralPath $launch.RedirectStandardOutput -Tail 30
-        if ($proc.ExitCode -ne 0 -or !(Select-String -LiteralPath $launch.RedirectStandardOutput -Pattern '^AWG_CACHE_DONE ' -Quiet)) {
+        if ($null -eq $exitCode) { throw "Cache build exit code unavailable. See $base.stderr.log" }
+        if ($exitCode -ne 0 -or !(Select-String -LiteralPath $launch.RedirectStandardOutput -Pattern '^AWG_CACHE_DONE ' -Quiet)) {
             throw "Cache build did not complete. See $base.stderr.log"
         }
     }

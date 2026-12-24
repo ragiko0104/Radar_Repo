@@ -615,6 +615,17 @@ function Test-AwgCacheOffline {
     $SubCommand = 'stop'
     Invoke-AwgCache
     Assert-Result ([IO.File]::Exists("$folder\.cache.stop") -and [IO.File]::Exists("$folder\frame_0002_0p2000s.bin.part")) 'cooperative stop preserves data'
+
+    # Keep the real Start-Process and redirected logs to exercise ExitCode on Windows PowerShell 5.1.
+    $LibraryDir = "$root\foreground cache"; $SubCommand = 'start'; $Foreground = $true
+    function Join-BenchArguments { "-NoProfile -NonInteractive -Command `"$stubCommand`"" }
+    $stubCommand = "Write-Output 'AWG_CACHE_DONE stub'; exit 0"
+    $result = Invoke-AwgCache 6>$null
+    Assert-Result ($result -eq 'AWG_CACHE_DONE stub') 'foreground cache accepts exit 0 with completion marker'
+    $stubCommand = "Write-Output 'AWG_CACHE_DONE stub'; exit 7"
+    Assert-Rejected { Invoke-AwgCache 6>$null } 'Cache build did not complete'
+    $stubCommand = "Write-Output 'incomplete'; exit 0"
+    Assert-Rejected { Invoke-AwgCache 6>$null } 'Cache build did not complete'
 }
 
 function Test-DetachedAwgOffline {

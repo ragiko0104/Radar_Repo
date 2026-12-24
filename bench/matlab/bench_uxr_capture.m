@@ -7,7 +7,8 @@ function result = bench_uxr_capture(cfg)
 %   CH1 从静默窗后逐 PRI 估计谱峰相对噪声底的 SNR，CH2 统计整段 RV。
 %   全周期归档按单通道依次采集，仅保存原码。DSOZ592A (OPT 050) 每路
 %   上限 50 Mpts。CH1 连续记录，自动取可用最高档 200、100 或 50 MSa/s；
-%   CH2 逐帧触发，每段 1.3 ms、200 MSa/s。
+%   方案 2（-CycleEcho）的 CH2 RV 采用循环单发 RTIM，每帧 1.3 ms、200 MSa/s，
+%   绕开 DSOZ592A 固件 06.70.00001 在 SEGM 模式查询 TTAG 时的崩溃问题。
 %
 % 输入参数：
 %   cfg - JSON 路径或标量 struct。sessionDir 为会话目录，channels 默认
@@ -29,6 +30,7 @@ function result = bench_uxr_capture(cfg)
 %            processing.isar 含逐目标质量指标及可选预览图路径。
 %            全周期 channels 记录实际文件字节数、段数、时间戳 (s)、总点数
 %            和累计采样时长 (s，不含段间间隔)，另列每段点数和时长。
+%            CH2 多帧时间戳为主机观察到的完成时刻相对首帧的间隔，帧间可能跳过触发。
 
 if ~isstruct(cfg)
     mustBeTextScalar(cfg);
@@ -132,8 +134,10 @@ if ~isfolder(outDir), mkdir(outDir); end
 stem = fullfile(outDir,"uxr_" + string(datetime('now','Format','yyyyMMdd_HHmmss_SSS')) + "_" + key);
 records = repmat(struct('channel',"",'matPath',"",'sampleRateHz',0,'samples',0, ...
     'durationSec',0,'assessment',[]),1,numel(channels));
+baseDso = h.dso;
 for k = 1:numel(channels)
     channel = channels(k);
+    h.dso = baseDso;
     h.dso.channel = str2double(extractAfter(channel,"CH"));
     switch channel
         case "CH1"
@@ -151,6 +155,7 @@ for k = 1:numel(channels)
             h.dso.captureDurationSec = 1.3e-3;
             if cfg.cycleEcho
                 h.dso.segmentCount = cfg.cycleFrames;
+                h.dso.multiFrameMode = "rtim_loop";
                 h.dso.sampleRateHz = 200e6;
             end
     end
