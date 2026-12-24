@@ -19,6 +19,8 @@ function uploadInfo = hil_awg_stream_upload(awgConn, stream, hilCfg, options)
 %             默认 "continuous"，"single" 在启动后发送一次软件触发。
 %             sequenceEntries 可选，K 元 struct 向量，segId 为一基段号，
 %             segLoop 为 1 至 2^32-1 的段循环次数，默认每段依次播放一次。
+%             prepareMarkersOnly 默认 false。为 true 时仅使能 CH3/CH4，
+%             保持 CH1 关闭，连续序列由调用方另行启动。
 %
 % 输出参数：
 %   uploadInfo - 标量结构，含采样点数、纯载荷字节数、源块及传输块数、
@@ -30,6 +32,8 @@ if nargin < 4 || isempty(options)
     options = struct();
 end
 validateattributes(options, {'struct'}, {'scalar'});
+% prepareMarkersOnly stages CH3/CH4 with CH1 disabled. The caller owns INIT.
+prepareMarkersOnly = isfield(options,'prepareMarkersOnly') && options.prepareMarkersOnly;
 if ~isfield(options,'playbackMode'), options.playbackMode = "arb"; end
 if ~isfield(options,'sequenceLoopMode'), options.sequenceLoopMode = "continuous"; end
 mustBeTextScalar(options.playbackMode);
@@ -48,6 +52,11 @@ cfg = hilCfg.awg;
 mode = string(cfg.markerMode);
 mustBeMember(mode, ["none","ch3","ch3_ch4"]);
 marker = mode ~= "none";
+if prepareMarkersOnly
+    assert(sequence && mode=="ch3_ch4" && loopMode=="continuous" && ...
+        isstruct(stream) && isfield(stream,'packedInt16') && stream.packedInt16, ...
+        'hil:MarkerPrepare','Expected a packed continuous two-marker sequence.');
+end
 bytesPerSample = 1 + double(marker);
 plan = stream.plan;
 total = plan.totalSamplesAwg;
@@ -174,6 +183,7 @@ active = channels(1:1+double(marker)+double(mode=="ch3_ch4"));
 try
     for idx = 1:numel(active)
         ch = active(idx);
+        if prepareMarkersOnly && ch==1, continue, end
         awgConn.writeLine(sprintf(':VOLTage%d:AMPLitude %.15g',ch,cfg.amplitudeVpp(idx)));
         awgConn.writeLine(sprintf(':VOLTage%d:OFFSet %.15g',ch,cfg.offsetV(idx)));
         awgConn.writeLine(sprintf(':OUTPut%d ON',ch));
@@ -181,7 +191,9 @@ try
     if mode == "ch3"
         awgConn.writeLine(':OUTPut4 OFF');
     end
-    awgConn.writeLine(':INIT:IMM');
+    if ~prepareMarkersOnly
+        awgConn.writeLine(':INIT:IMM');
+    end
     if sequence && loopMode == "single"
         awgConn.writeLine(':TRIG:BEG');
     end

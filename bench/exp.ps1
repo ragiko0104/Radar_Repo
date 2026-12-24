@@ -1,10 +1,11 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Position=0)][ValidateSet('help','init','preflight','boot','bias','arm','fft-scale','dds','dds-push','lo-eval','dryrun','rv-error','capture','ila','uxr','eval-single','eval-latency','awg','awg-cache','eval-md','run-preset')]
+    [Parameter(Position=0)][ValidateSet('help','init','preflight','boot','bias','arm','fft-scale','dds','dds-push','lo-eval','dryrun','rv-error','capture','ila','uxr','eval-single','eval-latency','awg','awg-cache','eval-md','run-preset','raw')]
     [string]$Command = 'help',
     [Parameter(Position=1)][Alias('Action')][string]$SubCommand,
     [string]$Profile,
+    [string]$RawRoot, [string]$TxMatlab, [ValidateRange(1,9007199254740991)][long]$Sid,
     [string]$SessionRoot, [string]$Session, [string]$Tag,
     [ValidateNotNullOrEmpty()][string[]]$Sessions,
     [ValidateSet('last','all','cyclic')][string]$BatchFrameSelection = 'last', [double]$TrackGateM,
@@ -87,6 +88,12 @@ foreach ($module in 'BenchCommon','BenchParsers','BenchProcess') {
 @help 全局使用 .\exp.ps1 命令 [动作] [-Profile 路径] [-Session 目录] [-Mode A|B] [-DryRun]
 模式 A 默认移动本振、固定窗、半径 250。模式 B 固定本振、移窗、半径 80。
 -DryRun 只预演，不操作硬件或写入文件。dryrun 命令本身会收包。用 help 命令名查看示例。
+@raw 单 LFM 连续采集。先看 docs/RAW_ADC_ISAR_EXPERIMENT_GUIDE.md。
+.\exp.ps1 raw prepare [-RawRoot 目录] [-DryRun]
+.\exp.ps1 raw boot|status|abort [-RawRoot 目录] [-DryRun]  （abort 需要 -Sid）
+.\exp.ps1 raw run [-ColdBoot] [-Sid 正整数] [-ModelFile 标定路径] [-TxMatlab 目录] [-DryRun]
+.\exp.ps1 raw stop    手动停 AWG。成功采集后 AWG 继续循环。
+.\exp.ps1 raw verify -Session 会话目录
 @init 创建唯一会话并更新当前指针。后续可传 -Session 或使用同一 -SessionRoot。
 .\exp.ps1 init -Mode A -Tag zxt4
 .\exp.ps1 init -TargetIndices "1,3,5"  或  .\exp.ps1 init -TargetsJson .\motion.json
@@ -691,6 +698,7 @@ function Invoke-BoardBoot {
             $code = "& { $reader } '$port' '$($uartLog.Replace("'","''"))' $UartWatchSec '$eventName'"
             $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
             $worker = Start-Process "$PSHOME\powershell.exe" -ArgumentList "-NoProfile -NonInteractive -EncodedCommand $encoded" -WindowStyle Hidden -PassThru
+            $null = $worker.Handle  # Keep the exit code available after the UART reader exits.
             $until = [datetime]::UtcNow.AddSeconds(10)
             while (![IO.File]::Exists($uartLog)) {
                 if ($worker.HasExited -or [datetime]::UtcNow -gt $until) { throw "Cannot open $port" }
@@ -1024,6 +1032,11 @@ function Resolve-SelfTestSession {
 
 $Command = $Command.ToLowerInvariant()
 $SubCommand = $SubCommand.ToLowerInvariant()
+if ($Command -eq 'raw') {
+    . "$PSScriptRoot\lib\BenchRaw.ps1"
+    Invoke-RawExperiment $PSBoundParameters
+    return
+}
 if ($Command -eq 'capture') {
     if ($SubCommand -notin 'start','wait','stop','status','logs') { throw 'Use capture start|wait|stop|status|logs' }
 } elseif ($Command -eq 'awg-cache') {
