@@ -549,14 +549,21 @@ end
 
 function verify_playback(tc,folder,paths,manifest,session)
 %VERIFY_PLAYBACK 检查单帧 ARB 和三段 Sequence 直传。
-% 功能说明：核对实际 Mock 内存、开输出命令、序列标志和计划内容。
+% 功能说明：核对 JSON 传输覆盖、默认分块、Mock 内存、开输出命令、序列标志和计划内容。
 % 输入参数：tc 为测试用例，folder、session 为路径，paths 为帧路径行向量，manifest 为清单。
 % 输出参数：无。
 cfg = struct('fromCacheDir',folder,'useMock',true,'epochSec',0.3);
 tc.verifyError(@() bench_awg_tx(cfg),'bench:CacheEpoch');
 cfg.epochSec = 0.2+5e-10;
-log = evalc('[result,snapshot] = bench_awg_tx(cfg);');
+cfg.visaAddress = "TCPIP0::awg.example::inst0::INSTR";
+cfg.binblockChunkSamples = 512000;
+inputPath = fullfile(session,'awg_tx.json');
+writelines(string(jsonencode(cfg)),inputPath,'Encoding','UTF-8');
+log = evalc('[result,snapshot] = bench_awg_tx(inputPath);');
 tc.verifyTrue(contains(log,'AWG_TX_DONE'));
+tc.verifyEqual(result.awg.visaAddress,cfg.visaAddress);
+tc.verifyEqual(result.awg.binblockChunkSamples,cfg.binblockChunkSamples);
+tc.verifyEqual([snapshot.blocks.offsetSamples],0:cfg.binblockChunkSamples:manifest.frameSamplesAwg-1);
 tc.verifyEqual(result.epochSec,0.2);
 tc.verifyLessThanOrEqual(abs(result.epochSec-cfg.epochSec),1e-9);
 tc.verifyEqual(result.upload.playbackMode,"arb");
@@ -590,6 +597,7 @@ tc.verifyEqual(snapshot.scpiLog(startsWith(snapshot.scpiLog,":STAB:DATA")), ...
     [":STAB:DATA 0,285212672,1,1,1,0,#hFFFFFFFF"; ":STAB:DATA 1,16777216,1,1,2,0,#hFFFFFFFF"; ...
     ":STAB:DATA 2,1627389952,1,1,3,0,#hFFFFFFFF"]);
 for index = 1:3
+    tc.verifyEqual([snapshot.segments(index).blocks.offsetSamples],0:8*1024*1024:manifest.frameSamplesAwg-1);
     compare_bytes(tc,paths(index),snapshot.segments(index).segmentBytes);
 end
 cfg.frameEpochsSec(2) = 0.25;

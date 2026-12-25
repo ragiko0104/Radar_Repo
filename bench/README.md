@@ -420,6 +420,8 @@ Get-Content -LiteralPath "$s21\awg_cyclic_batch.json" -Raw -Encoding UTF8 | Conv
 
 ### 阶段 2 · M8195A 16G MARK 重叠循环与自动合并
 
+M8195A 默认使用 Raw Socket（`TCPIP0::<ip>::5025::SOCKET`），每块最多 8,388,608 点（双标记 16 MiB）。可在 `bench_awg_tx` 的输入 JSON 顶层分别指定 `visaAddress` 和 `binblockChunkSamples`。例如，使用 `"visaAddress":"TCPIP0::192.168.1.3::inst0::INSTR"` 和 `"binblockChunkSamples":512000` 可回退到原配置。
+
 每批新建同一模式、同一目标配置的会话，重启中继以重锁 `.1`。下例 `$k` 依次取 1 到 5，记下每批 `$bk` 路径为 `$b1` 至 `$b5`。需要 FEKO RCS 时各批均改用 `-TargetModel rcs10`。
 
 ```powershell

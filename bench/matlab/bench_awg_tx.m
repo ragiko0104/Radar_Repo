@@ -19,7 +19,9 @@ function [result,mockSnapshot] = bench_awg_tx(cfg)
 %         10 个目标），非空为一基索引。也可用 targetsJson 路径或
 %         customTargets 结构数组指定 1..10 个目标。在线 bodyRotationMode
 %         默认 coneSpin，perTarget 要求每项指定模式。缓存以清单为准。
-%         ipAddress 默认 192.168.1.3。
+%         ipAddress 默认 192.168.1.3。可选顶层字段 visaAddress（文本标量）
+%         和 binblockChunkSamples（正整数点数，256 的倍数）分别覆盖
+%         HIL 默认连接（Raw Socket，端口 5025）和传输块上限（8 MSa）。
 %         useMock 默认 false，true 时使用模拟连接并将复合帧缩短为一个 ISAR 脉冲。
 %         fromCacheDir 默认 ""。非空时按 epochSec 直传缓存单帧，或用
 %         cyclicSequence 循环播放全库/指定历元子集（默认 sequence），
@@ -52,7 +54,7 @@ defaults = struct('waveform',"zxt4",'targetModel',"zxt4",'sessionDir',"", ...
     'targetIndices',[],'targetsJson',"",'customTargets',[],'bodyRotationMode',"coneSpin", ...
     'ipAddress',"192.168.1.3",'resultJsonPath',"");
 % 仅接收白名单配置，避免隐藏在 awg 或 hilCfg 子树中的电平/驱动覆盖。
-extra = setdiff(fieldnames(cfg),[fieldnames(defaults);{'mode'}]);
+extra = setdiff(provided,[fieldnames(defaults);{'mode';'visaAddress';'binblockChunkSamples'}]);
 assert(isempty(extra),'bench:AwgConfig','不允许覆盖台架设置或传入未知字段 %s。',strjoin(extra,', '));
 if isfield(cfg,'cyclicSequence')
     validateattributes(cfg.cyclicSequence,{'logical','numeric'},{'scalar','binary'});
@@ -97,6 +99,14 @@ end
 awg = struct('ipAddress',string(cfg.ipAddress),'useMock',logical(cfg.useMock), ...
     'timeoutSec',240,'markerMode',"ch3_ch4",'ch3MarkerType',"frame_sync", ...
     'ch4MarkerType',"frame_sync",'amplitudeVpp',[0.5 0.8 1.0],'offsetV',[0 0.4 0.5]);
+if isfield(cfg,'visaAddress')
+    mustBeTextScalar(cfg.visaAddress);
+    awg.visaAddress = string(cfg.visaAddress);
+end
+if isfield(cfg,'binblockChunkSamples')
+    validateattributes(cfg.binblockChunkSamples,{'double'},{'scalar','real','integer','positive','finite'});
+    awg.binblockChunkSamples = cfg.binblockChunkSamples;
+end
 if cached
     assert(~cfg.stopOutput && ~cfg.applyMicroMotion && isempty(cfg.targetIndices) && ...
         isempty(cfg.customTargets) && strlength(string(cfg.targetsJson))==0, ...

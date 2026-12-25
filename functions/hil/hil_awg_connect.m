@@ -7,8 +7,9 @@ function awgConn = hil_awg_connect(hilCfg)
 %
 % 输入参数：
 %   hilCfg - 1×1 struct，使用 awg.visaAddress 或 ipAddress、timeoutSec (s)
-%            及 useMock。显式 VISA 地址优先。mockSegmentByteLimit 可选，
-%            为 Mock 每段保留原始字节的上限（默认 16 MiB）。
+%            及 useMock。visaAddress 为空时使用 TCPIP0::<ip>::5025::SOCKET
+%            （Raw Socket），显式地址优先，可指定 VXI-11 或 HiSLIP。
+%            mockSegmentByteLimit 可选，为 Mock 每段保留原始字节的上限（默认 16 MiB）。
 %
 % 输出参数：
 %   awgConn - 1×1 struct，含 visaAddress、writeLine(cmd)、query(cmd)、
@@ -24,7 +25,7 @@ cfg = hilCfg.awg;
 addr = strip(string(cfg.visaAddress));
 if strlength(addr) == 0
     mustBeNonzeroLengthText(cfg.ipAddress);
-    addr = "TCPIP0::" + strip(string(cfg.ipAddress)) + "::inst0::INSTR";
+    addr = "TCPIP0::" + strip(string(cfg.ipAddress)) + "::5025::SOCKET";
 end
 validateattributes(cfg.timeoutSec, {'numeric'}, {'scalar','real','positive','finite'});
 validateattributes(cfg.useMock, {'logical','numeric'}, {'scalar','binary'});

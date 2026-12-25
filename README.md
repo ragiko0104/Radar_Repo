@@ -92,7 +92,7 @@ run("code/multiuav_iasr_fullpath.m")
 | `rv_bb_200m` | 200 MSa/s 软件复基带的实部，经 320 倍插值 | 基带，可直接连线回环 |
 | `isar_if_200m` | 200 MSa/s 软件总拍频的实部，经 320 倍插值 | 拍频，可直接连线回环 |
 
-32 GB 主机按 `hil_plan_waveforms` 的计划逐块生成 64 GSa/s 样本。RF 流按需合成，200 MSa/s 流用带边界护卫点的原生重采样。默认源块为 16,384,000 点，SCPI 子块为 512,000 点，整段对齐 256 点。CH1 为有符号 8-bit DAC，启用 Marker 时每个样本打包为 16 位，低字节为模拟量。默认 CH3 标记帧头，CH4 标记 PRI。全程无需落盘大波形。计划中的 `estimatedPeakRamMB` 估计流式工作数组，MATLAB、本地场景和可选黄金参考另占内存。
+32 GB 主机按 `hil_plan_waveforms` 的计划逐块生成 64 GSa/s 样本。RF 流按需合成，200 MSa/s 流用带边界护卫点的原生重采样。默认源块为 16,384,000 点，AWG 的 SCPI 子块上限为 8,388,608 点（双标记时 16 MiB），整段对齐 256 点。CH1 为有符号 8-bit DAC，启用 Marker 时每个样本打包为 16 位，低字节为模拟量。默认 CH3 标记帧头，CH4 标记 PRI。全程无需落盘大波形。计划中的 `estimatedPeakRamMB` 估计流式工作数组，MATLAB、本地场景和可选黄金参考另占内存。
 
 ### 三步实采
 
@@ -103,7 +103,7 @@ startup_project
 hilCfg = hil_default_config();
 hilCfg.tx.waveformType = "rv_bb_200m";
 hilCfg.simCfg.targets.targetIndices = [1 2];
-hilCfg.awg.ipAddress = "169.254.213.173";   % 按台架修改，非空 visaAddress 优先
+hilCfg.awg.ipAddress = "169.254.213.173";   % 默认 Raw Socket 端口 5025，非空 visaAddress 优先
 hilCfg.awg.markerMode = "ch3_ch4";          % "ch3" 或 "none" 也可用
 hilCfg.dso.ipAddress = "169.254.0.10";
 hilCfg.dso.channel = 1;

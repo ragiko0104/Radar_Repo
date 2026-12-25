@@ -146,10 +146,30 @@ stream = struct('plan',plan,'numChunks',4,'getChunk',@take,'peakScale',1.25);
     end
 end
 
+function test_awg_transport_defaults(tc)
+%TEST_AWG_TRANSPORT_DEFAULTS 验证 M8195A 默认传输配置及 VXI-11 回退。
+% 功能说明：检查 IP 去空白、Raw Socket 地址、默认分块及显式覆盖。
+% 输入参数：tc - 1×1 matlab.unittest.TestCase 测试实例。
+% 输出参数：无，由测试框架记录断言结果。
+awg = struct('useMock',true,'ipAddress'," 192.168.1.4 ");
+cfg = hil_default_config(struct('awg',awg));
+conn = hil_awg_connect(cfg);
+tc.addTeardown(conn.close);
+tc.verifyEqual(conn.visaAddress,"TCPIP0::192.168.1.4::5025::SOCKET");
+tc.verifyEqual(cfg.awg.binblockChunkSamples,8 * 1024 * 1024);
+
+awg.visaAddress = "TCPIP0::awg.example::inst0::INSTR";
+awg.binblockChunkSamples = 512000;
+cfg = hil_default_config(struct('awg',awg));
+legacy = hil_awg_connect(cfg);
+tc.addTeardown(legacy.close);
+tc.verifyEqual(legacy.visaAddress,awg.visaAddress);
+tc.verifyEqual(cfg.awg.binblockChunkSamples,awg.binblockChunkSamples);
+end
+
 function test_awg_reuse_and_minimum_blocks(tc)
 cfg = tc.TestData.cfg;
 conn = hil_awg_connect(cfg);
-tc.verifyEqual(conn.visaAddress,"TCPIP0::"+cfg.awg.ipAddress+"::inst0::INSTR");
 stream = rmfield(sample_stream(),'peakScale');
 cfg.awg.binblockChunkSamples = 256;
 conn.enqueueError('-224,"Segment 1 does not exist"');

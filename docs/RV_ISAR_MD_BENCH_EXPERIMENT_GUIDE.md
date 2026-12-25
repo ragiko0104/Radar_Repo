@@ -111,7 +111,7 @@ count 已验证的交付件位于 `D:\FPGAproj\count_rvudp_vio\deliverables`，�
 
 常用嵌套参数为 `hilCfg.tx.rvIsarGapSec`、`interFrameGapSec`（均默认 0 s，分别在同帧两个段之间、同批相邻帧之间）。`fsAwgHz=64e9`、`fsBasebandHz=200e6`、`chunkSamples=16384000`，`normalizationMode="exactScan"`（另有 `"marginEstimate"`），`peakHeadroom=1.05`。通用 `tx` 还含 `rfInterpSampleRateHz=1e6, resampleHalfFilterLen=10, resamplePadSamplesIn=16, saveToDisk=false`。批脚本逐批写入 `tx.frameEpochsSec`。
 
-台架批脚本默认 `ipAddress="192.168.1.102"`、`markerMode="ch3_ch4"`，CH3、CH4 均为 `frame_sync`，对应第 2 节的模式 A。下面两个实验示例使用本振单次模式，因此显式将 CH3 改为 `isar_frame_sync`。按 CH1/3/4 顺序设置 `amplitudeVpp=[0.5 0.8 1.0]` V、`offsetV=[0 0.4 0.5]` V。`markerPulseWidthSec=1e-6`、`visaAddress=""`、`timeoutSec=120`、`binblockChunkSamples=512000`、`useMock=false`。通用 `hil_default_config()` 保留 CH4 的 `pri_sync`、三个 0.5 Vpp 和零偏置。
+台架批脚本默认 `ipAddress="192.168.1.102"`、`markerMode="ch3_ch4"`，CH3、CH4 均为 `frame_sync`，对应第 2 节的模式 A。下面两个实验示例使用本振单次模式，因此显式将 CH3 改为 `isar_frame_sync`。按 CH1/3/4 顺序设置 `amplitudeVpp=[0.5 0.8 1.0]` V、`offsetV=[0 0.4 0.5]` V。`markerPulseWidthSec=1e-6`、`visaAddress=""`（默认 `TCPIP0::<ip>::5025::SOCKET`，显式地址优先）、`timeoutSec=120`、`binblockChunkSamples=8388608`（双标记满块 16 MiB）、`useMock=false`。通用 `hil_default_config()` 保留 CH4 的 `pri_sync`、三个 0.5 Vpp 和零偏置。
 
 |CH3、CH4 可独立选择的 Marker 类型|脉冲起点|
 |---|---|
