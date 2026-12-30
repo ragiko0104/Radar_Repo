@@ -76,6 +76,24 @@ fprintf('  [PASS] Step 6: isarpath_align_profiles (RCMC, max|shift|=%.2f bins)\n
 assert(isequal(size(phaseComp1), [16, p.hrrfBins]));
 assert(isequal(size(phaseCorr1), [16, 1]));
 assert(phaseInfo1.mode == "VARIANCE_UNIT");
+assert(phaseInfo1.valid && phaseInfo1.referencePowerDb >= p.phaseMinPowerDb);
+assert(p.phaseMinPowerDb == -6 && phaseInfo1.minPowerDb == p.phaseMinPowerDb);
+[~,directCorrection,point] = radar.phase_cmp(aligned1,p.phaseThreshold,p.phaseMinPowerDb);
+assert(phaseInfo1.referenceBin == point.referenceBin && isequal(phaseCorr1,directCorrection));
+
+% 旧场景按默认功率门限补齐。多通道沿用第一通道的校正因子。
+legacyScene = scene;
+legacyScene.isarSettings = rmfield(scene.isarSettings,'phaseMinPowerDb');
+legacyScene.cfgISAR.postprocess = rmfield(scene.cfgISAR.postprocess,'phaseMinPowerDb');
+rebuilt = isarpath_build_scene(legacyScene);
+assert(rebuilt.sharedParameters.phaseMinPowerDb == -6);
+twoChannels = cat(3,aligned1,1i*aligned1);
+[multiComp,multiCorr,multiInfo] = isarpath_phase_compensate(twoChannels,legacyScene.isarSettings);
+assert(isequal(multiCorr,phaseCorr1) && multiInfo.referenceBin == phaseInfo1.referenceBin);
+assert(isequal(multiComp,twoChannels.*phaseCorr1));
+[noRef,unitCorr,invalid] = isarpath_phase_compensate(zeros(16,3),p);
+assert(invalid.mode == "NONE_INVALID_REFERENCE" && ~invalid.valid);
+assert(isequal(noRef,zeros(16,3)) && isequal(unitCorr,ones(16,1)));
 
 pModelCv = p;
 pModelCv.phaseCompensationMode = "MODEL_CV";
@@ -143,6 +161,7 @@ fprintf('\n=== 3. 验证本振左右偏置、可配置 RCMC 半径与 MODEL_CA =
 cfgRightLo = simCfg;
 cfgRightLo.isar.frequencyBiasHz = [-20e6; -45e6];
 cfgRightLo.isar.postprocess.rcmcSearchRadiusBins = 32;
+cfgRightLo.isar.postprocess.phaseMinPowerDb = -11;
 sceneRightLo = rv_isar_build_scene(cfgRightLo);
 assert(isequal(sceneRightLo.cfgISAR.frequencyBiasHz, [-20e6; -45e6]));
 assert(sceneRightLo.isarSettings.rcmcSearchRadiusBins == 32);
@@ -151,6 +170,9 @@ isarResRight = isarpath_run(sceneRightLo);
 tauEcho = 2 .* sceneRightLo.truth.R0 ./ sceneRightLo.constants.c;
 assert(all(isarResRight.scene.referenceStartTimeSec > tauEcho));
 assert(isarResRight.post.parameters.rcmcSearchRadiusBins == 32);
+assert(sceneRightLo.cfgISAR.postprocess.phaseMinPowerDb == -11);
+assert(isarResRight.post.parameters.phaseMinPowerDb == -11);
+assert(isarResRight.post.phaseReferenceDiagnostics{1}.minPowerDb == -11);
 assert(size(isarResRight.post.rcmcCorrelationScore{1}, 2) == 2 * 32 + 1);
 assert(all(isarResRight.post.valid));
 fprintf('  [PASS] 负拍频偏置（右侧本振）与可配置 rcmcSearchRadiusBins=32 验证通过\n');

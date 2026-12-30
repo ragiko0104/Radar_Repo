@@ -83,6 +83,7 @@ classdef test_hil_hrrp_udp_eval < matlab.unittest.TestCase
             tc.verifyEqual(truthOrder,(1:3).');
             tc.verifyEqual(hrrpPostCfg.phaseCompensationMode,"VARIANCE_UNIT");
             tc.verifyEqual(hrrpPostCfg.phaseThreshold,0.12);
+            tc.verifyEqual(hrrpPostCfg.phaseMinPowerDb,-6);
             tc.verifyEqual(hrrpPostCfg.windowType,"NO");
             tc.verifyEqual(hrrpPostCfg.slowTimeZeroPaddingFactor,8);
             tc.verifyEqual(hrrpEvalTable.Properties.VariableNames, ...
@@ -110,6 +111,8 @@ classdef test_hil_hrrp_udp_eval < matlab.unittest.TestCase
                 tc.verifyEqual(post.crossAxisM{t},isarScene.crossAxisM{t});
                 tc.verifyEqual(post.hrrfAligned{t},originalIq(:,:,t));
                 tc.verifyEqual(post.phaseReferenceDiagnostics{t}.mode,"VARIANCE_UNIT");
+                tc.verifyEqual(post.phaseReferenceDiagnostics{t}.referenceBin,focused.DominantBin(t));
+                tc.verifyEqual(post.phaseReferenceDiagnostics{t}.minNormVar,focused.MinNormVar(t));
                 ref = originalIq(:,peakBins(t),t);
                 tc.verifyEqual(post.phaseCorrection{t},conj(ref)./abs(ref),'AbsTol',1e-12);
                 tc.verifyEqual(post.phaseCompensatedHrrf{t}(:,peakBins(t)),abs(ref),'AbsTol',1e-8);
@@ -143,11 +146,13 @@ classdef test_hil_hrrp_udp_eval < matlab.unittest.TestCase
             tc.verifyGreaterThan(focused.ImagePslr2dDb-hrrpEvalTable.ImagePslr2dDb,5);
             phaseCompMode = 'variance_unit';
             phaseThreshold = 0.08;
+            phaseMinPowerDb = -12;
             windowType = 'HANN';
             slowTimeZeroPaddingFactor = 4;
             run(tc.sections(3));
             tc.verifyEqual(hrrpPostCfg.windowType,"HANNING");
             tc.verifyEqual(hrrpPostCfg.phaseThreshold,phaseThreshold);
+            tc.verifyEqual(hrrpPostCfg.phaseMinPowerDb,phaseMinPowerDb);
             tc.verifySize(hrrpIsarRes.post.image{3},[128 1024]);
             tc.verifyEqual(hrrpIsarRes.post.crossAxisM{3},post.crossAxisM{3}(1:2:end),'AbsTol',1e-12);
             tc.verifyTrue(all(hrrpEvalTable.Valid));
@@ -317,6 +322,7 @@ classdef test_hil_hrrp_udp_eval < matlab.unittest.TestCase
             tc.verifyFalse(hrrpEvalTable.Valid);
             tc.verifyTrue(isnan(hrrpEvalTable.HrrpSnrDb));
             tc.verifyEqual(hrrpEvalTable.PhaseMode,"NONE_INVALID_REFERENCE");
+            tc.verifyTrue(isnan(hrrpEvalTable.DominantBin) && isnan(hrrpEvalTable.MinNormVar));
             tc.verifyTrue(contains(axIsarImage.Title.String,'无效'));
         end
 

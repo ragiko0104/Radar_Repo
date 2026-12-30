@@ -31,6 +31,9 @@ proc commit_hw_vio {probe} {
             set v(status) 0x783
             set v(events) $early
             set v(samples) 0
+            if {$early==4} {
+                array set v {status 0x78f samples 20100000 accepted 1 rejected 0 gaps 0}
+            }
         }
     }
 }
@@ -59,4 +62,32 @@ raw_execute dev abort 733
 if {$v(control)!=0 || !($v(status)&64)} {error "Abort failed"}
 set v(network_status) 0x1f
 reject {raw_execute dev arm 734}
+set v(network_status) 0x3f
+set early 0
+reject {raw_execute dev arm 735 1024 0}
+reject {raw_execute dev arm 735 0 0}
+reject {raw_execute dev arm 735 18 11}
+foreach {count lead} {1 0 2 10 18 0 18 1200 520 0 1023 1200} {
+    incr id
+    raw_execute dev arm $id $count $lead
+    set period [expr {200*(32000+$lead)}]
+    set n [expr {wide($count)*$period}]
+    if {$v(min_in)!=$n-$period/2 || $v(max_in)!=$n+$period/2} {error "Custom duration"}
+    set v(status) 0x7b4
+    set v(samples) $n
+    set v(events) $count
+    reject {raw_execute dev finish $id $count $lead}
+    incr v(events)
+    raw_execute dev finish $id $count $lead
+}
+incr id
+reject {raw_execute dev arm_live $id 152 0}
+reject {raw_execute dev arm_live $id 152 1000}
+raw_execute dev abort $id
+set early 4
+incr id
+raw_execute dev arm_live $id 152 1000
+if {$v(min_in)!=999900000 || $v(max_in)!=1006500000} {error "Live arm duration"}
+array set v {status 0x7b4 samples 1003200000 events 153}
+raw_execute dev finish $id 152 1000
 puts RAW_VIO_TEST_PASS

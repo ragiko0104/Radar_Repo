@@ -14,6 +14,7 @@
     MatlabResearchLibRoot = 'M:\MatlabProj\lms\FPGA_HRRP_UDP_opticalInjection\matlab_research_lib'
 
     HostIp = '192.168.10.100'
+    OeoAwgIp = '192.168.1.4'
     AwgIp = '192.168.1.3'
     AwgMaxBatchSamplesMark = 8000000000L
     UxrIp = '192.168.1.2'
@@ -22,7 +23,7 @@
     DsoTriggerLevelV = 0.4
     Dds = @{
         Ip = '192.168.10.1'; Mac = '02:00:00:00:00:01'; BoardId = 1
-        Port = 5000; HostPort = 12000 # SD only
+        Port = 5000; HostPort = 12000 # .1 is loaded separately on the local PC
     }
     Hrrp = @{
         Ip = '192.168.10.2'; Mac = '02:00:00:00:00:02'; BoardId = 2

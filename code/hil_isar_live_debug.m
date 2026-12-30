@@ -348,6 +348,7 @@ if ~exist('motionRangeOffsetM','var'), motionRangeOffsetM = 0; end % 仅叠加�
 if ~exist('rcmcRadiusBins','var'),     rcmcRadiusBins = []; end % 显式值 > 会话半径 > A 250 / B 80
 % auto 沿用场景默认值。可选 VARIANCE_UNIT（特显点）、MODEL_CV（匀速）、MODEL_CA（匀加速）、NONE。
 if ~exist('phaseCompMode','var'),      phaseCompMode = 'auto'; end
+if ~exist('phaseMinPowerDb','var'),    phaseMinPowerDb = []; end % 特显点相对功率下限，[] 沿用场景
 if ~exist('cropWindowMode','var'),     cropWindowMode = ''; end % FIXED_FIRST_PULSE / MOVING_VELOCITY
 % 本振可选 FIXED_FIRST_PULSE / MOVING_QUANTIZED_400MHZ / MOVING_VELOCITY（后端名 MOVING_CONTINUOUS）。
 if ~exist('loTrackingMode','var'),     loTrackingMode = ''; end
@@ -388,6 +389,7 @@ if string(cropWindowMode) ~= "", isarPostCfg.cropWindowMode = upper(string(cropW
 if string(loTrackingMode) ~= "", isarPostCfg.loTrackingMode = upper(string(loTrackingMode)); end
 if isarPostCfg.loTrackingMode == "MOVING_VELOCITY", isarPostCfg.loTrackingMode = "MOVING_CONTINUOUS"; end
 if ~strcmpi(phaseCompMode,'auto'), isarPostCfg.phaseCompensationMode = upper(string(phaseCompMode)); end
+if ~isempty(phaseMinPowerDb), isarPostCfg.phaseMinPowerDb = phaseMinPowerDb; end
 if isarPostCfg.phaseCompensationMode == "MODEL_CA"
     % 中继只提供距速，沿用 bench_uxr_capture 的 ISAR 历元场景加速度。
     isarScene.cfgISAR.priorAccelerationMps2 = isarScene.truth.a_radial;

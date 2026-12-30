@@ -1,5 +1,9 @@
 # 三机箱实验脚本速查
 
+单根 LFM 的 [14.8 GHz 镜像抑制](../docs/LO_MIRROR_GUIDE.md) 使用 `exp.ps1 help mirror`。提供 `prepare`、`calibrate`、`verify` 和 `simulate` 四个离线动作。
+
+双机箱无人机实验使用 [replay 和 raw 指南](../docs/RAW_ADC_REPLAY_GUIDE.md)。`exp.ps1 help replay` 查看命令，`raw run` 支持 `-CpiCount` 和 `-LeadUs`。
+
 在服务器的 RV_ISAR_Path 仓库根目录使用 Windows PowerShell 5.1。接线、上电和模式对应关系见[完整指南](../docs/THREE_CHASSIS_END_TO_END_EXPERIMENT_GUIDE.md)。先运行下面的预演，核对路径、板卡和参数后再去掉 `-DryRun`。
 > [三机箱参数化联调完整流程与注意事项](../docs/THREE_CHASSIS_SCRIPTED_EXPERIMENT_WORKFLOW.md) · RV 误差校准、实时 ISAR 成像与多帧回放。
 

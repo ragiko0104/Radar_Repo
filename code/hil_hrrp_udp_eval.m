@@ -217,6 +217,7 @@ isarScene = isarpath_build_scene(hrrpScene);
 %% 3. 特显点相位补偿、方位 FFT 成像与聚焦评估（同帧可反复执行）
 if ~exist('phaseCompMode','var'),             phaseCompMode = 'VARIANCE_UNIT'; end % VARIANCE_UNIT / NONE
 if ~exist('phaseThreshold','var'),            phaseThreshold = 0.12; end % radar.phase_cmp 超门限仍补偿
+if ~exist('phaseMinPowerDb','var'),          phaseMinPowerDb = []; end % [] 沿用场景，非正 dB
 if ~exist('windowType','var'),                windowType = 'NO'; end % NO / HAMMING / HANN(ING) / BLACKMAN
 if ~exist('slowTimeZeroPaddingFactor','var'), slowTimeZeroPaddingFactor = 8; end % 32 × 8 = 256 点
 if ~exist('plotTargetIndex','var'),           plotTargetIndex = 1; end % 1 / 1:10 / [1 3 5] / 'all'
@@ -242,6 +243,7 @@ assert(isnumeric(slowTimeZeroPaddingFactor) && isreal(slowTimeZeroPaddingFactor)
 % 由工程统一解析后处理参数。零填充倍率改变时重建方位轴，不重读 BIN 或生成仿真回波。
 hrrpScene.cfgISAR.postprocess.phaseCompensationMode = phaseMode;
 hrrpScene.cfgISAR.postprocess.phaseThreshold = double(phaseThreshold);
+if ~isempty(phaseMinPowerDb), hrrpScene.cfgISAR.postprocess.phaseMinPowerDb = phaseMinPowerDb; end
 hrrpScene.cfgISAR.postprocess.windowType = slowWindow;
 hrrpScene.cfgISAR.postprocess.slowTimeZeroPaddingFactor = double(slowTimeZeroPaddingFactor);
 hrrpPostCfg = isarpath_settings(hrrpScene.cfgISAR);
@@ -277,11 +279,11 @@ for k = 1:nTargets
         hrrpPeakBin(k) = peakBin;
         hrrpSnrDb(k) = 10*log10(peakPower/max(median(binPower),eps(peakPower)));
     end
-    % 仅记录 radar.phase_cmp 的两点平滑判据，零能量单元用 realmin 防止 0/0。
-    sigma = var(magnitude,0,1)./max(binPower,realmin);
-    sigma = filter([0.5 0.5],1,sigma);
-    [minNormVar(k),dominantBin(k)] = min(sigma);
     [phased,correction,phaseInfo] = isarpath_phase_compensate(h,hrrpPostCfg);
+    if phaseInfo.mode == "VARIANCE_UNIT"
+        dominantBin(k) = phaseInfo.referenceBin;
+        minNormVar(k) = phaseInfo.minNormVar;
+    end
     [hrrpPost.image{k},hrrpPost.valid(k)] = isarpath_azimuth_fft(phased,hrrpPostCfg);
     hrrpPost.hrrfAligned{k} = h;
     hrrpPost.phaseCompensatedHrrf{k} = phased;
@@ -387,7 +389,7 @@ profileBar.Label.String = '相对幅度 (dB)';
 imageBar.Label.String = '相对幅度 (dB)';
 if isscalar(plotTargets)
     % 两条距离像共用整帧峰值归一化，在幅度域求慢时间均值。
-    if isfinite(hrrpEvalTable.HrrpPeakBin(targetIdx))
+    if isfinite(hrrpEvalTable.DominantBin(targetIdx))
         refBin = hrrpEvalTable.DominantBin(targetIdx);
         xline(axProfile,rangeM(refBin),'--w',sprintf('特显点 %d',refBin), ...
             'LineWidth',1.3,'Tag','HrrpDominantBin');

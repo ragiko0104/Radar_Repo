@@ -1,12 +1,19 @@
 #requires -Version 5.1
 [CmdletBinding(PositionalBinding=$false)]
 param(
-    [Parameter(Position=0)][ValidateSet('help','init','preflight','boot','bias','arm','fft-scale','dds','dds-push','lo-eval','dryrun','rv-error','capture','ila','uxr','eval-single','eval-latency','awg','awg-cache','eval-md','run-preset','raw')]
+    [Parameter(Position=0)][ValidateSet('help','init','preflight','boot','bias','arm','fft-scale','dds','dds-push','lo-eval','dryrun','rv-error','capture','ila','uxr','eval-single','eval-latency','awg','awg-cache','eval-md','run-preset','raw','replay','oeo','mirror')]
     [string]$Command = 'help',
     [Parameter(Position=1)][Alias('Action')][string]$SubCommand,
     [string]$Profile,
+    [ValidateRange(0,800)][double]$StartUs = 0,
+    [double]$AuxStartUs = 46.075, [double]$AuxStopUs = 46.425,
+    [double]$ProbeGain = 0.25, [double]$MaxAuxGain = 1,
+    [ValidateNotNullOrEmpty()][string]$CaptureManifest,
     [string]$RawRoot, [string]$TxMatlab, [ValidateRange(1,9007199254740991)][long]$Sid,
     [string]$SessionRoot, [string]$Session, [string]$Tag,
+    [ValidateRange(1,1023)][int]$CpiCount, [ValidateRange(0,1200)][int]$LeadUs,
+    [string]$EchoCache, [switch]$LaserConfirmed, [double]$PhaseMinPowerDb = -6,
+    [ValidateSet('Robust','Legacy')][string]$ReplayFocus = 'Robust',
     [ValidateNotNullOrEmpty()][string[]]$Sessions,
     [ValidateSet('last','all','cyclic')][string]$BatchFrameSelection = 'last', [double]$TrackGateM,
     [ValidateNotNullOrEmpty()][string]$TargetsJson, [ValidateNotNullOrEmpty()][string]$TargetIndices,
@@ -88,10 +95,33 @@ foreach ($module in 'BenchCommon','BenchParsers','BenchProcess') {
 @help 全局使用 .\exp.ps1 命令 [动作] [-Profile 路径] [-Session 目录] [-Mode A|B] [-DryRun]
 模式 A 默认移动本振、固定窗、半径 250。模式 B 固定本振、移窗、半径 80。
 -DryRun 只预演，不操作硬件或写入文件。dryrun 命令本身会收包。用 help 命令名查看示例。
+@mirror 单根 100 µs LFM 的 DAC0 镜像抵消。全部离线，不收发 UDP，不操作设备。见 docs/LO_MIRROR_GUIDE.md。
+.\exp.ps1 mirror simulate [-ModelFile 路径] [-TxMatlab 目录] [-SessionRoot 目录]
+.\exp.ps1 mirror prepare [-AuxStartUs 46.075 -AuxStopUs 46.425 -ProbeGain 0.25 -MaxAuxGain 1]
+.\exp.ps1 mirror calibrate -Session 准备目录 -CaptureManifest 五组采集.json
+.\exp.ps1 mirror verify -Session 标定目录 -CaptureManifest 复测采集.json
+@replay 无人机/角反双机箱回放。先读 docs/RAW_ADC_REPLAY_GUIDE.md。replay run 会更换 AWG 序列。
+.\exp.ps1 replay check [-TxMatlab 目录]  离线检查 4.5 µs 扫频限制和 100 µs 驱动
+.\exp.ps1 replay prepare -LibraryDir 新目录 [-EchoCache 复 HRRP 缓存目录]  重建 100 µs 波形
+.\exp.ps1 replay simulate -LibraryDir 波形目录 [-SessionRoot 目录] [-ReplayFocus Robust|Legacy]  离线生成 MARK 并仿真至 ISAR，预留 8 GB
+.\exp.ps1 replay lo  只用帧标记，LO 经衰减接 CH2，输出 LO 自测目录
+.\exp.ps1 raw boot  复用 a4_r2 接收镜像（首次先 raw prepare）
+.\exp.ps1 replay calibrate -DdsSelfTestSession 目录 -LaserConfirmed [-LeadUs 0]
+.\exp.ps1 replay run -CalibrationJson 标定文件 -LibraryDir 波形目录 -LaserConfirmed [-CpiCount 18] [-LeadUs 0] [-NoEval] [-ReplayFocus Robust|Legacy]
+.\exp.ps1 replay eval -Session 采集目录 [-ReplayFocus Robust|Legacy]
+默认 Robust 用 1–4 段稳健对齐、整窗相位和 Hamming 窗；Legacy 复算旧版，支持 -PhaseMinPowerDb -6。
+.\exp.ps1 replay stop   停 AWG 并清 .1 队列。采集过程仍用 raw status|abort|verify。
+各步支持 -DryRun、-Profile 和 -SessionRoot。激光器和 COM23 由现场人工确认。
+@oeo Mirror 方案 A，12–18 GHz，200 µs，PRI 1 ms。先读 docs/OEO_A.md，实机前配置外参考。AWG 只启动一次，CH3 和 CH4 同沿。
+.\exp.ps1 oeo run [-StartUs 0..800] [-TxMatlab Mirror目录] [-ModelFile 路径] [-Profile 路径] [-SessionRoot 目录] [-DryRun]
+先在本机单独加载 .1，在 AMD495 准备 .2。运行中输入本振绝对起点（µs），输入 capture 采 152 组或 quit 停止。
+.\exp.ps1 oeo verify -Session 目录
+.\exp.ps1 oeo eval -Session 目录 [-AdcDelayUs 0]
+.\exp.ps1 oeo stop    清 .1 并停 AWG。接收中止用 raw abort -Sid 当轮编号。
 @raw 单 LFM 连续采集。先看 docs/RAW_ADC_ISAR_EXPERIMENT_GUIDE.md。
 .\exp.ps1 raw prepare [-RawRoot 目录] [-DryRun]
 .\exp.ps1 raw boot|status|abort [-RawRoot 目录] [-DryRun]  （abort 需要 -Sid）
-.\exp.ps1 raw run [-ColdBoot] [-Sid 正整数] [-ModelFile 标定路径] [-TxMatlab 目录] [-DryRun]
+.\exp.ps1 raw run [-CpiCount 1..1023] [-LeadUs 1200] [-ColdBoot] [-Sid 正整数] [-ModelFile 标定路径] [-TxMatlab 目录] [-DryRun]
 .\exp.ps1 raw stop    手动停 AWG。成功采集后 AWG 继续循环。
 .\exp.ps1 raw verify -Session 会话目录
 @init 创建唯一会话并更新当前指针。后续可传 -Session 或使用同一 -SessionRoot。
@@ -105,7 +135,7 @@ awg、dds-push、lo-eval、启用处理的 uxr、dryrun、rv-error、capture sta
 .\exp.ps1 preflight -Preset selftest_count [-WithIla] [-SkipAwg]
 .\exp.ps1 preflight -Preset selftest_dds [-SkipAwg]
 selftest_dds 默认检查 AWG 和 UXR，-SkipAwg 仅检查 UXR。
-@boot 仅启动 count 和 hrrp。.1 手工确认 SD 卡冷启动，.2 COM23 仅手动调偏。
+@boot 仅启动 count 和 hrrp。.1 在本机单独加载，.2 COM23 仅手动调偏。
 .\exp.ps1 boot -Target all -BootSettleSec 15 -UartWatchSec 65 [-SkipUartCheck] [-Image fixg5_d2|dly_d3|6us_d1]
 @bias 仅显式控制 .3 COM13。支持 start 和 stop。
 .\exp.ps1 bias start
@@ -1032,11 +1062,45 @@ function Resolve-SelfTestSession {
 
 $Command = $Command.ToLowerInvariant()
 $SubCommand = $SubCommand.ToLowerInvariant()
-if ($Command -eq 'raw') {
+if ($Command -eq 'mirror') {
     . "$PSScriptRoot\lib\BenchRaw.ps1"
-    Invoke-RawExperiment $PSBoundParameters
+    . "$PSScriptRoot\lib\BenchMirror.ps1"
+    $priorJava = $env:MATLAB_JAVA
+    try { Invoke-MirrorExperiment $PSBoundParameters }
+    finally { $env:MATLAB_JAVA = $priorJava }
     return
 }
+foreach ($key in 'AuxStartUs','AuxStopUs','ProbeGain','MaxAuxGain','CaptureManifest') {
+    if ($PSBoundParameters.ContainsKey($key)) { throw "-$key requires mirror" }
+}
+if ($Command -eq 'oeo') {
+    . "$PSScriptRoot\lib\BenchRaw.ps1"
+    . "$PSScriptRoot\lib\BenchOeo.ps1"
+    $priorJava = $env:MATLAB_JAVA
+    try { Invoke-OeoExperiment $PSBoundParameters }
+    finally { $env:MATLAB_JAVA = $priorJava }
+    return
+}
+if ($PSBoundParameters.ContainsKey('StartUs')) { throw '-StartUs requires oeo run' }
+if ($Command -eq 'replay') {
+    . "$PSScriptRoot\lib\BenchRaw.ps1"
+    . "$PSScriptRoot\lib\BenchReplay.ps1"
+    $priorJava = $env:MATLAB_JAVA
+    try { Invoke-ReplayExperiment $PSBoundParameters $PSCommandPath }
+    finally { $env:MATLAB_JAVA = $priorJava }
+    return
+}
+foreach ($key in 'EchoCache','LaserConfirmed','PhaseMinPowerDb','ReplayFocus') {
+    if ($PSBoundParameters.ContainsKey($key)) { throw "-$key is for replay only" }
+}
+if ($Command -eq 'raw') {
+    . "$PSScriptRoot\lib\BenchRaw.ps1"
+    $priorJava = $env:MATLAB_JAVA
+    try { Invoke-RawExperiment $PSBoundParameters }
+    finally { $env:MATLAB_JAVA = $priorJava }
+    return
+}
+if ($PSBoundParameters.ContainsKey('CpiCount') -or $PSBoundParameters.ContainsKey('LeadUs')) { throw 'CPI timing is for raw run and replay only' }
 if ($Command -eq 'capture') {
     if ($SubCommand -notin 'start','wait','stop','status','logs') { throw 'Use capture start|wait|stop|status|logs' }
 } elseif ($Command -eq 'awg-cache') {
@@ -1401,7 +1465,7 @@ switch ($Command) {
     }
     { $_ -in 'boot','arm' } {
         $targets = if ($Target -eq 'all') { 'count','hrrp' } else { $Target.ToLowerInvariant() }
-        if ($Command -eq 'boot') { Write-Host 'Manually confirm .1 SD BOOT.BIN and .2 COM23 manual bias.' }
+        if ($Command -eq 'boot') { Write-Host 'Confirm .1 startup separately on the local PC and .2 COM23 manual bias.' }
         $opts = @{RcmcRadius=$RcmcRadius; DelayUs=$DelayUs; Samples=$Samples; StatusOnly=$StatusOnly}
         if ($Command -eq 'arm') {
             $opts.BiasKhz = $BiasKhz

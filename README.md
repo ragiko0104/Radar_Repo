@@ -83,6 +83,22 @@ simCfg.isar.echoMode = "fastTimeExact";
 run("code/multiuav_iasr_fullpath.m")
 ```
 
+### ISAR 特显点相位补偿
+
+```matlab
+simCfg.isar.postprocess.phaseCompensationMode = "VARIANCE_UNIT";
+simCfg.isar.postprocess.phaseMinPowerDb = -6;
+```
+
+`phaseMinPowerDb` 是每个目标内相对最强距离格的慢时间平均功率下限，取有限非正 dB 值。
+默认 −6 dB 约为最强功率的 25.1%，−12 dB 放宽筛选，0 dB 只保留并列最强格。
+候选格每个脉冲的幅度均须非零。仅在前一格也合格时对两格归一化方差取平均，首格使用自身得分。
+`phaseThreshold` 仍为方差诊断门限，超限时仍补偿。没有合格格时保留原信号并记录 `NONE_INVALID_REFERENCE`。
+
+在 `isarRes.post.phaseReferenceDiagnostics{k}` 查看 `referenceBin`（从 1 起）、`referencePowerDb`、
+`candidateCount`、`minNormVar` 和 `varianceThresholdExceeded`。离线 HRRP-UDP 和拍频调试脚本也可设置
+工作区变量 `phaseMinPowerDb`。本功能需使用同步更新的 `matlab_research_lib`。
+
 ## M8195A / UXR 半实物测试
 
 | `hilCfg.tx.waveformType` | M8195A CH1 内容 | UXR CH1 应采集的信号 |

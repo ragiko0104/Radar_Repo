@@ -14,6 +14,7 @@ import time
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("tx_matlab", type=Path)
+    parser.add_argument("--replay", action="store_true", help="stage pilot RF plus markers with the loopback peer")
     args = parser.parse_args()
     tx = args.tx_matlab.resolve()
     bench = Path(__file__).resolve().parents[1]
@@ -33,7 +34,11 @@ def main():
                "bench_raw_capture('config.json');")
     with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         root = Path(tmp)
-        (root/"config.json").write_text(json.dumps(dict(action="loopback", sid="731", sessionDir=tmp)))
+        cfg = dict(action="loopback", sid="731", sessionDir=tmp)
+        if args.replay:
+            # The external peer checks descriptor timing at a zero origin.
+            cfg["replay"] = dict(kind="calibrate", startUs=0, maxSamples=8_000_000_000)
+        (root/"config.json").write_text(json.dumps(cfg))
         sock.bind(("127.0.0.1", 5000))
         sock.settimeout(.25)
         proc = subprocess.Popen(["matlab", "-batch", command], cwd=root)
@@ -68,7 +73,11 @@ def main():
             with (root/"tx_frames.csv").open(encoding="utf-8-sig") as f:
                 frames = list(csv.DictReader(f))
             assert len(frames) == 151 and len({row["Sequence"] for row in frames}) == 151
-            print("RAW_AWG_TX_LOOPBACK_PASS")
+            if args.replay:
+                plan = json.loads((root/"awg.json").read_text(encoding="utf-8-sig"))
+                assert plan["segmentCount"] == 5 and plan["totalSamples"] == 14_720_000
+                assert len((root/"slots.csv").read_text().splitlines()) == 33
+            print("REPLAY_TX_LOOPBACK_PASS" if args.replay else "RAW_AWG_TX_LOOPBACK_PASS")
         finally:
             if proc.poll() is None:
                 (root/"cancel.txt").touch()

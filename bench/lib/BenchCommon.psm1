@@ -41,7 +41,7 @@ function Import-BenchProfile {
         if ($binding -cne $expected[$name]) { throw "Unsafe JTAG mapping: $binding" }
     }
     if ($p.Dds.BoardId -ne 1 -or $p.Dds.Ip -ne '192.168.10.1' -or $p.Dds.ContainsKey('JtagSn')) {
-        throw 'DDS .1 is SD only. JTAG forbidden.'
+        throw 'DDS .1 is loaded separately. No .1 JTAG binding on AMD495.'
     }
     $p
 }
@@ -332,11 +332,22 @@ function Get-BenchRelayArguments {
 
 function Get-BenchMatlabArguments {
     param([hashtable]$Profile, [string]$Session,
-          [ValidateSet('bench_raw_capture','bench_config_dds','bench_uxr_capture','bench_eval_single_frame','bench_awg_tx','bench_awg_cache_build','bench_eval_md_zt','bench_lo_eval','hil_hrrp_udp_eval')][string]$Entry,
+          [ValidateSet('bench_mirror','bench_replay','bench_raw_capture','bench_config_dds','bench_uxr_capture','bench_eval_single_frame','bench_awg_tx','bench_awg_cache_build','bench_eval_md_zt','bench_lo_eval','hil_hrrp_udp_eval')][string]$Entry,
           [hashtable]$Config, [switch]$DryRun)
     $paths = @([IO.Path]::GetFullPath("$PSScriptRoot\..\matlab"))
     $batch = ''
-    if ($Entry -eq 'bench_raw_capture') {
+    if ($Entry -eq 'bench_mirror') {
+        if ($Config['txMatlab']) { $paths += @($Config.txMatlab,"$($Config.txMatlab)\reference") }
+    } elseif ($Entry -eq 'bench_replay') {
+        $root = [IO.Path]::GetFullPath("$PSScriptRoot\..\..")
+        $paths += @("$root\functions","$root\functions\hil","$root\config")
+        if ($Config['txMatlab']) { $paths += @($Config.txMatlab,"$($Config.txMatlab)\reference") }
+        if ($Config.action -in 'eval','simulate') {
+            $library = "$($Profile.MatlabResearchLibRoot)\lib"
+            if ([IO.File]::Exists("$root\bench\raw\lib\+radar\phase_cmp.m")) { $library = "$root\bench\raw\lib" }
+            $paths += $library
+        }
+    } elseif ($Entry -eq 'bench_raw_capture') {
         $paths += [IO.Path]::GetFullPath("$PSScriptRoot\..\..\functions\hil")
         if ($Config.action -ne 'stop') { $paths += @($Config.txMatlab,"$($Config.txMatlab)\reference") }
     } elseif ($Entry -eq 'bench_config_dds') {
@@ -368,6 +379,8 @@ function Get-BenchMatlabArguments {
     $names = @{bench_config_dds='dds'; bench_uxr_capture='uxr'; bench_eval_single_frame='eval-single'
                bench_awg_tx='awg'; bench_awg_cache_build='awg-cache'; bench_eval_md_zt='eval-md'; bench_lo_eval='lo-eval'}
     $names['bench_raw_capture'] = 'raw'
+    $names['bench_replay'] = 'replay'
+    $names['bench_mirror'] = 'mirror'
     $suffix = $names[$Entry] + '_' + (Get-Date -Format yyyyMMdd_HHmmssfff) + '_' + [guid]::NewGuid().ToString('N').Substring(0,8)
     $path = "$Session\logs\matlab_cfg_$suffix.json"
     if ($Entry -in 'bench_config_dds','bench_awg_tx') { $Config.resultJsonPath = "$Session\logs\result_$suffix.json" }

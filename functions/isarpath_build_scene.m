@@ -99,6 +99,11 @@ dechirpChainMode = string(get_opt(options, 'dechirpChainMode', "ANALYTIC_IF"));
 %% 1. 获取由 rv_isar_build_scene 统一解析的后处理与 RCMC 参数
 if isfield(scene, 'isarSettings') && isstruct(scene.isarSettings) && ~isempty(fieldnames(scene.isarSettings))
     sharedParameters = scene.isarSettings;
+    if ~isfield(sharedParameters,'phaseMinPowerDb')
+        % 旧缓存场景只有方差门限，按当前配置补齐功率门限。
+        settings = isarpath_settings(cfgISAR);
+        sharedParameters.phaseMinPowerDb = settings.phaseMinPowerDb;
+    end
 else
     sharedParameters = isarpath_settings(cfgISAR);
 end

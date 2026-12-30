@@ -141,7 +141,8 @@ simCfg.isar = struct( ...
         'rcmcCorrelationPoints',         2048, ...                % 必须等于 2*hrrfBins
         'rcmcSearchRadiusBins',          16, ...                  % RCMC 允许的最大搜索位移半径 (±bins，可按需调整)
         'phaseCompensationMode',         "VARIANCE_UNIT", ...     % "VARIANCE_UNIT" | "MODEL_CV" | "MODEL_CA" | "NONE"
-        'phaseThreshold',                0.12, ...                % 特显点归一化幅度方差门限
+        'phaseThreshold',                0.12, ...                % 特显点归一化幅度方差诊断门限
+        'phaseMinPowerDb',               -6, ...                  % 特显点平均功率下限，相对最强格 (dB，≤0)
         'dispersionCompensationEnabled', true, ...                % 是否启用脉内多普勒色散补偿
         'windowType',                    "NO", ...                % 方位维加窗类型
         'slowTimeZeroPaddingFactor',     8), ...                  % 慢时间零填充倍数

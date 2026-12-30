@@ -331,7 +331,7 @@ $hrrp = (.\bench\exp.ps1 init -Mode A -Tag hrrp) -replace '^SESSION=', ''
 [`code/hil_hrrp_udp_eval.m`](../code/hil_hrrp_udp_eval.m) 读取上位机保存的完整 CPI 帧（`32×1024×N`，脉冲×距离单元×目标），逐目标补偿相位、成像并评估聚焦质量。
 
 - `sessionDir` 填会话绝对路径或 `results` 下短名。`binFile` 可直接指定 `.bin` 文件，留空时按 `binFrameIndex` 从会话的 `cpi_*.bin` 中选帧。默认 `'last'` 取最新完整帧，正整数按写入时间从早到晚计数，从 1 开始。
-- 默认用 `phaseCompMode='VARIANCE_UNIT'` 做特显点补偿，设为 `'NONE'` 可对比未补偿结果。特显点判据门限 `phaseThreshold` 默认 `0.12`，方位窗 `windowType` 默认 `'NO'`（不加窗）。
+- 默认用 `phaseCompMode='VARIANCE_UNIT'` 做特显点补偿，设为 `'NONE'` 可对比未补偿结果。特显点最低平均功率 `phaseMinPowerDb` 默认相对最强格 `-6` dB，方差诊断门限 `phaseThreshold` 默认 `0.12`（超限仍补偿），方位窗 `windowType` 默认 `'NO'`（不加窗）。
 - `plotTargetIndex` 可取 `1`、`1:10`、`[1 3 5]` 或 `'all'`。`plotRangeHalfWidthM=[]` 时单目标显示全轴，多目标网格按各自主峰 `±3 m` 放大。`Inf` 显示全轴，正标量指定半宽（米）。缩放仅作用于二维 ISAR 图。
 
 **桌面 MATLAB**　脚本沿用工作区变量，从直采脚本切换时建议使用新工作区。设置 `sessionDir` 后按 `Ctrl+Enter` 逐节运行第 1–4 节。选中新赋值按 `F9`，同帧改补偿或窗函数只重跑第 3、4 节，仅改显示只重跑第 4 节。
@@ -1443,6 +1443,10 @@ fprintf('MD_ZT_SESSION_EVAL_DONE\n');
 | **`md_zt_eval_measured_session` 返回 `INSUFFICIENT_FRAMES`** | 微动模式识别要求单目标至少 `9` 个有效历元帧，请检查 `allFrameEpochsSec` 数量与 `cpi_*.bin` 完整性。 |
 
 ## 第 12 节 双机箱宽带回放
+
+100 µs、12–18 GHz 本振在 14.8 GHz 换路前的镜像排查和新版单根 LFM 实验见 [DAC0 辅助扫频与四相标定](LO_MIRROR_GUIDE.md)。`mirror` 只做文件编译、标定和验证，不改变本手册中的在用配置。
+
+**短本振前置检查**　当前 AMD495 单根 LFM 驱动和同版 compileDac 对 4.5 µs 扫频返回 `MultiLFM:DacSlope`。后文是有匹配 DDS 支持时的设计条件。只修改脉宽或 Python 参数无法通过这项校验。无人机实测数据走 [Raw ADC 回放流程](RAW_ADC_REPLAY_GUIDE.md)，使用 100 µs 重建波形。
 
 **适用条件**　回放源提供 6 µs / 10–18 GHz 回波，目标初距和径向速度已知。上位机直接给 `.1` 推本振时延表、给 `.2` 推距离和速度，免去 `.3` 测速测距及 UDP 12002 接收。跳过 `.3` 烧录、调偏和 RV 验包，也不要启动第 7 节窗口 2 的常规中继。`bench/exp.ps1` 的 A/B 预设仍对应原三机箱帧。
 

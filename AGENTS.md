@@ -39,3 +39,9 @@
     - `+radar`：CFAR、距离徙动对齐（如 `radar.range_migration_alignment`）、本地参考去斜、LFM 回波合成（`radar.echo_generate_target_lfm`）、相位/多普勒补偿、质量评估等；
     - `+scatterermodel` / `+uavmodel`：散射体、微动模型（如 `scatterermodel.createConicalMicroMotion`）与 UAV 目标模型；
     - `+signal` / `+fpga` / `+tcp` / `+plotting` / `+utils`：对应领域的通用工具与算子。
+
+## 3. OEO 现场采集台账
+
+- 进行 OEO 或匹配滤波机箱的实采前，先查阅 [OEO 回波采集台账](docs/OEO_CAPTURE_LOG.md)。每次实采、重采、失败或取消后，在同一文档追加本次记录。同条件的连续短测可汇总并列出各次编号。
+- 记录采集时间、会话与路径、设备和通道、采样参数、触发与本振设置、实采总跨度、脉冲数、CPI、接线及目标状态。将用户说明的自旋、进动、摆动和散射点配置与数据观察分开填写，未知项写未确认。
+- 补记质量检查、可用性及结果链接。复算不重复登记为新采集。按用户授权清理原码时同步更新两端保留状态、原因和删除清单，保留历史记录。

@@ -37,6 +37,7 @@ switch lower(string(targetModel))
             % simCfg.isar.echoMode                            = "stopAndGo";        % "fastTimeExact" | "stopAndGo"
             % simCfg.isar.frequencyBiasHz                     = [20e6, 45e6];       % 正=本振在目标左侧，负=右侧
             simCfg.isar.postprocess.rcmcSearchRadiusBins    = 80;                 % RCMC 最大搜索位移半径 (±bins)
+            % simCfg.isar.postprocess.phaseMinPowerDb         = -6;                  % 特显点最低平均功率，相对最强格 (dB)
             % simCfg.isar.postprocess.phaseCompensationMode   = "VARIANCE_UNIT";    % "VARIANCE_UNIT" | "MODEL_CV" | "MODEL_CA" | "NONE"
             %
             % 旋转与微动模式设置（按需取消注释）：
